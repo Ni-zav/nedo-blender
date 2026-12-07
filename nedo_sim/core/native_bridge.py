@@ -5,15 +5,16 @@ import ctypes
 from pathlib import Path
 import platform
 import subprocess
-import sys
 
 import numpy as np
 
+from .collision import ContactPairs, ContactSnapshot
 from .network import History, LearnedOptimizer, MeshGraph
 
 
 _C_F32_P = ctypes.POINTER(ctypes.c_float)
 _C_I32_P = ctypes.POINTER(ctypes.c_int32)
+_C_I64_P = ctypes.POINTER(ctypes.c_int64)
 _C_U8_P = ctypes.POINTER(ctypes.c_uint8)
 
 
@@ -39,7 +40,7 @@ def compile_native_library() -> tuple[bool, str]:
     sys_name = platform.system()
     if sys_name == "Darwin":
         cmd = [
-            "clang", "-O3", "-ffast-math", "-shared", "-fPIC",
+            "clang", "-O3", "-ffast-math", "-fblocks", "-shared", "-fPIC",
             str(src), "-o", str(dst),
             "-framework", "Accelerate", "-lm",
         ]
@@ -71,6 +72,15 @@ class NativeBackend:
         self.lib.nedo_backend_info.restype = ctypes.c_char_p
         self.name = self.lib.nedo_backend_info().decode("utf-8", errors="replace")
 
+        self.lib.nedo_vertex_grad.argtypes = [
+            ctypes.c_int, _C_F32_P, _C_F32_P, _C_F32_P, _C_F32_P,
+            ctypes.c_float, _C_F32_P, _C_F32_P,
+            ctypes.c_int, _C_F32_P, _C_F32_P, _C_F32_P,
+            ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+            _C_F32_P,
+        ]
+        self.lib.nedo_vertex_grad.restype = None
+
         self.lib.nedo_cloth_elasticity_grad.argtypes = [
             _C_F32_P, ctypes.c_int, _C_I32_P, _C_F32_P, _C_F32_P,
             ctypes.c_int, _C_I32_P, _C_F32_P,
@@ -85,6 +95,34 @@ class NativeBackend:
         ]
         self.lib.nedo_tet_elasticity_grad.restype = None
 
+        self.lib.nedo_detect_self_contacts.argtypes = [
+            ctypes.c_int, _C_F32_P,
+            ctypes.c_int, _C_I32_P,
+            ctypes.c_int, _C_I32_P,
+            ctypes.c_int, _C_I64_P,
+            ctypes.c_int, _C_I64_P,
+            ctypes.c_float, ctypes.c_int,
+            _C_I32_P, _C_I32_P, _C_I32_P, _C_I32_P, _C_I32_P,
+        ]
+        self.lib.nedo_detect_self_contacts.restype = None
+
+        self.lib.nedo_cloth_contact_grad.argtypes = [
+            _C_F32_P, _C_F32_P, _C_I32_P, _C_I32_P,
+            ctypes.c_int, _C_I32_P, _C_I32_P,
+            ctypes.c_int, _C_I32_P, _C_I32_P,
+            ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+            ctypes.c_float, ctypes.c_float, _C_F32_P,
+        ]
+        self.lib.nedo_cloth_contact_grad.restype = None
+
+        self.lib.nedo_dat_project.argtypes = [
+            ctypes.c_int, _C_F32_P, _C_F32_P, _C_F32_P, _C_I32_P, _C_I32_P,
+            ctypes.c_int, _C_I32_P, _C_I32_P,
+            ctypes.c_int, _C_I32_P, _C_I32_P,
+            ctypes.c_float, ctypes.c_float, _C_F32_P,
+        ]
+        self.lib.nedo_dat_project.restype = ctypes.c_int
+
         self.lib.nedo_network_forward_d1.argtypes = [
             ctypes.c_int, ctypes.c_int,
             _C_F32_P, _C_F32_P, _C_F32_P, _C_F32_P, _C_U8_P,
@@ -94,16 +132,74 @@ class NativeBackend:
         ]
         self.lib.nedo_network_forward_d1.restype = ctypes.c_int
 
+        # Reusable contact candidate buffers
+        self._max_pairs = 65536
+        self._vt_v_buf = np.empty(self._max_pairs, dtype=np.int32)
+        self._vt_f_buf = np.empty(self._max_pairs, dtype=np.int32)
+        self._ee_a_buf = np.empty(self._max_pairs, dtype=np.int32)
+        self._ee_b_buf = np.empty(self._max_pairs, dtype=np.int32)
+        self._counts_buf = np.zeros(2, dtype=np.int32)
+
     @staticmethod
-    def _f32(arr: np.ndarray) -> ctypes.POINTER(ctypes.c_float):
+    def _f32(arr: np.ndarray | None) -> ctypes.POINTER(ctypes.c_float):
+        if arr is None or arr.size == 0:
+            return ctypes.cast(0, _C_F32_P)
         return arr.ctypes.data_as(_C_F32_P)
 
     @staticmethod
-    def _i32(arr: np.ndarray) -> ctypes.POINTER(ctypes.c_int32):
+    def _i32(arr: np.ndarray | None) -> ctypes.POINTER(ctypes.c_int32):
+        if arr is None or arr.size == 0:
+            return ctypes.cast(0, _C_I32_P)
         return arr.ctypes.data_as(_C_I32_P)
+
+    @staticmethod
+    def _i64(arr: np.ndarray | None) -> ctypes.POINTER(ctypes.c_int64):
+        if arr is None or arr.size == 0:
+            return ctypes.cast(0, _C_I64_P)
+        return arr.ctypes.data_as(_C_I64_P)
 
     def supports_network(self, net: LearnedOptimizer) -> bool:
         return net.depth == 1
+
+    def vertex_gradient(
+        self,
+        x: np.ndarray,
+        inertial: np.ndarray,
+        current: np.ndarray,
+        mass: np.ndarray,
+        dt: float,
+        gravity_vec: np.ndarray,
+        wind_force: np.ndarray | None,
+        body_points: np.ndarray | None,
+        body_disp: np.ndarray | None,
+        body_normals: np.ndarray | None,
+        body_radius: float,
+        body_stiffness: float,
+        friction: float,
+        friction_eps: float,
+        out_grad: np.ndarray,
+    ) -> None:
+        if body_points is not None and body_points.size > 0:
+            if body_points.ndim == 2:
+                bp = np.ascontiguousarray(body_points[:, None, :], dtype=np.float32)
+                bd = np.ascontiguousarray(body_disp[:, None, :], dtype=np.float32)
+                bn = np.ascontiguousarray(body_normals[:, None, :], dtype=np.float32)
+                k = 1
+            else:
+                bp = np.ascontiguousarray(body_points, dtype=np.float32)
+                bd = np.ascontiguousarray(body_disp, dtype=np.float32)
+                bn = np.ascontiguousarray(body_normals, dtype=np.float32)
+                k = bp.shape[1]
+        else:
+            bp = bd = bn = None
+            k = 0
+        self.lib.nedo_vertex_grad(
+            len(x), self._f32(x), self._f32(inertial), self._f32(current), self._f32(mass),
+            float(dt), self._f32(gravity_vec), self._f32(wind_force),
+            k, self._f32(bp), self._f32(bd), self._f32(bn),
+            float(body_radius), float(body_stiffness), float(friction), float(friction_eps),
+            self._f32(out_grad),
+        )
 
     def cloth_elasticity_gradient(
         self,
@@ -120,17 +216,9 @@ class NativeBackend:
     ) -> None:
         self.lib.nedo_cloth_elasticity_grad(
             self._f32(x),
-            len(faces),
-            self._i32(faces),
-            self._f32(dm_inv),
-            self._f32(area),
-            len(hinges),
-            self._i32(hinges),
-            self._f32(bending_weight),
-            float(mu),
-            float(bulk),
-            float(slope),
-            self._f32(grad),
+            len(faces), self._i32(faces), self._f32(dm_inv), self._f32(area),
+            len(hinges), self._i32(hinges), self._f32(bending_weight),
+            float(mu), float(bulk), float(slope), self._f32(grad),
         )
 
     def tet_gradient(
@@ -144,15 +232,83 @@ class NativeBackend:
         grad: np.ndarray,
     ) -> None:
         self.lib.nedo_tet_elasticity_grad(
-            self._f32(x),
-            len(tets),
-            self._i32(tets),
-            self._f32(dm_inv),
-            self._f32(volume),
-            float(mu),
-            float(lam),
-            self._f32(grad),
+            self._f32(x), len(tets), self._i32(tets), self._f32(dm_inv), self._f32(volume),
+            float(mu), float(lam), self._f32(grad),
         )
+
+    def detect_self_contacts(
+        self,
+        positions: np.ndarray,
+        faces: np.ndarray,
+        edges: np.ndarray,
+        vt_filter: np.ndarray,
+        ee_filter: np.ndarray,
+        query_radius: float,
+    ) -> ContactPairs:
+        self.lib.nedo_detect_self_contacts(
+            len(positions), self._f32(positions),
+            len(faces), self._i32(faces),
+            len(edges), self._i32(edges),
+            len(vt_filter), self._i64(vt_filter),
+            len(ee_filter), self._i64(ee_filter),
+            float(query_radius), self._max_pairs,
+            self._i32(self._vt_v_buf), self._i32(self._vt_f_buf),
+            self._i32(self._ee_a_buf), self._i32(self._ee_b_buf),
+            self._i32(self._counts_buf),
+        )
+        n_vt = int(self._counts_buf[0])
+        n_ee = int(self._counts_buf[1])
+        return ContactPairs(
+            self._vt_v_buf[:n_vt].copy(),
+            self._vt_f_buf[:n_vt].copy(),
+            self._ee_a_buf[:n_ee].copy(),
+            self._ee_b_buf[:n_ee].copy(),
+        )
+
+    def cloth_contact_gradient(
+        self,
+        x: np.ndarray,
+        current: np.ndarray,
+        faces: np.ndarray,
+        edges: np.ndarray,
+        pairs: ContactPairs,
+        radius: float,
+        stiffness: float,
+        friction: float,
+        friction_eps: float,
+        dt: float,
+        edge_eps: float,
+        grad: np.ndarray,
+    ) -> None:
+        self.lib.nedo_cloth_contact_grad(
+            self._f32(x), self._f32(current), self._i32(faces), self._i32(edges),
+            len(pairs.vertex_ids), self._i32(pairs.vertex_ids), self._i32(pairs.face_ids),
+            len(pairs.edge_a), self._i32(pairs.edge_a), self._i32(pairs.edge_b),
+            float(radius), float(stiffness), float(friction), float(friction_eps),
+            float(dt), float(edge_eps), self._f32(grad),
+        )
+
+    def dat_project(
+        self,
+        snapshot: ContactSnapshot,
+        proposed: np.ndarray,
+        current: np.ndarray,
+        faces: np.ndarray,
+        edges: np.ndarray,
+        query_radius: float,
+        gamma: float,
+    ) -> tuple[np.ndarray, bool]:
+        out = np.empty_like(current, dtype=np.float32)
+        pairs = snapshot.contacts
+        refresh = self.lib.nedo_dat_project(
+            len(current),
+            self._f32(snapshot.reference), self._f32(proposed), self._f32(current),
+            self._i32(faces), self._i32(edges),
+            len(pairs.vertex_ids), self._i32(pairs.vertex_ids), self._i32(pairs.face_ids),
+            len(pairs.edge_a), self._i32(pairs.edge_a), self._i32(pairs.edge_b),
+            float(query_radius), float(gamma), self._f32(out),
+        )
+        return out, bool(refresh)
 
     def network_forward(
         self,

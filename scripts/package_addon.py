@@ -15,7 +15,7 @@ def package_addon() -> Path:
     src_dir = root / "nedo_sim"
     dist_dir = root / "dist"
     dist_dir.mkdir(parents=True, exist_ok=True)
-    out_zip = dist_dir / "nedo_sim-1.1.0.zip"
+    out_zip = dist_dir / "nedo_sim-1.2.0.zip"
 
     count = 0
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:

@@ -199,14 +199,25 @@ class NedoSolver:
         cfg = self.config
         if not cfg.enable_self_collision or cfg.cloth_contact_stiffness <= 0.0:
             return ContactSnapshot(reference.copy(), self._empty_pairs)
-        pairs = detect_self_contacts_numpy(
-            reference,
-            self.model.faces,
-            self.model.edges,
-            self.model.vt_filter,
-            self.model.ee_filter,
-            cfg.query_radius,
-        )
+        native = self._native if cfg.use_native else None
+        if native is not None:
+            pairs = native.detect_self_contacts(
+                reference,
+                self.model.faces,
+                self.model.edges,
+                self.model.vt_filter,
+                self.model.ee_filter,
+                cfg.query_radius,
+            )
+        else:
+            pairs = detect_self_contacts_numpy(
+                reference,
+                self.model.faces,
+                self.model.edges,
+                self.model.vt_filter,
+                self.model.ee_filter,
+                cfg.query_radius,
+            )
         return ContactSnapshot(reference.copy(), pairs)
 
     def _predict(self, state: SimState, control: SimControl) -> tuple[np.ndarray, np.ndarray]:
@@ -272,25 +283,44 @@ class NedoSolver:
         g_vec = np.asarray(cfg.gravity_dir, dtype=np.float32) * np.float32(cfg.gravity)
         wind_f = self._compute_wind_force(candidate)
 
-        vertex_gradient_numpy(
-            candidate,
-            inertial,
-            current,
-            self.vertex_mass,
-            cfg.dt,
-            g_vec,
-            wind_f,
-            control.body_points,
-            control.body_disp,
-            control.body_normals,
-            cfg.body_contact_radius,
-            cfg.body_contact_stiffness,
-            cfg.friction,
-            cfg.friction_eps,
-            grad,
-        )
-
         native = self._native if cfg.use_native else None
+
+        if native is not None:
+            native.vertex_gradient(
+                candidate,
+                inertial,
+                current,
+                self.vertex_mass,
+                cfg.dt,
+                g_vec,
+                wind_f,
+                control.body_points,
+                control.body_disp,
+                control.body_normals,
+                cfg.body_contact_radius,
+                cfg.body_contact_stiffness,
+                cfg.friction,
+                cfg.friction_eps,
+                grad,
+            )
+        else:
+            vertex_gradient_numpy(
+                candidate,
+                inertial,
+                current,
+                self.vertex_mass,
+                cfg.dt,
+                g_vec,
+                wind_f,
+                control.body_points,
+                control.body_disp,
+                control.body_normals,
+                cfg.body_contact_radius,
+                cfg.body_contact_stiffness,
+                cfg.friction,
+                cfg.friction_eps,
+                grad,
+            )
 
         if self.is_volumetric:
             mu, lam = lame_parameters(cfg.young_modulus, cfg.poisson_ratio, cfg.lame_shift)
@@ -341,20 +371,36 @@ class NedoSolver:
 
         if cfg.enable_self_collision and cfg.cloth_contact_stiffness > 0.0:
             if len(pairs.vertex_ids) > 0 or len(pairs.edge_a) > 0:
-                cloth_contact_gradient_numpy(
-                    candidate,
-                    current,
-                    self.model.faces,
-                    self.model.edges,
-                    pairs,
-                    cfg.cloth_contact_radius,
-                    cfg.cloth_contact_stiffness,
-                    cfg.cloth_friction,
-                    cfg.friction_eps,
-                    cfg.dt,
-                    cfg.edge_eps,
-                    grad,
-                )
+                if native is not None:
+                    native.cloth_contact_gradient(
+                        candidate,
+                        current,
+                        self.model.faces,
+                        self.model.edges,
+                        pairs,
+                        cfg.cloth_contact_radius,
+                        cfg.cloth_contact_stiffness,
+                        cfg.cloth_friction,
+                        cfg.friction_eps,
+                        cfg.dt,
+                        cfg.edge_eps,
+                        grad,
+                    )
+                else:
+                    cloth_contact_gradient_numpy(
+                        candidate,
+                        current,
+                        self.model.faces,
+                        self.model.edges,
+                        pairs,
+                        cfg.cloth_contact_radius,
+                        cfg.cloth_contact_stiffness,
+                        cfg.cloth_friction,
+                        cfg.friction_eps,
+                        cfg.dt,
+                        cfg.edge_eps,
+                        grad,
+                    )
 
         return grad
 
@@ -414,15 +460,26 @@ class NedoSolver:
                 state.collision_snapshot = self._detect_contacts(state.positions)
             candidate = state.positions.copy()
             for _ in range(4):
-                candidate, refresh = dat_project_numpy(
-                    state.collision_snapshot,
-                    target,
-                    candidate,
-                    self.model.faces,
-                    self.model.edges,
-                    cfg.query_radius,
-                    cfg.dat_gamma,
-                )
+                if native is not None:
+                    candidate, refresh = native.dat_project(
+                        state.collision_snapshot,
+                        target,
+                        candidate,
+                        self.model.faces,
+                        self.model.edges,
+                        cfg.query_radius,
+                        cfg.dat_gamma,
+                    )
+                else:
+                    candidate, refresh = dat_project_numpy(
+                        state.collision_snapshot,
+                        target,
+                        candidate,
+                        self.model.faces,
+                        self.model.edges,
+                        cfg.query_radius,
+                        cfg.dat_gamma,
+                    )
                 if not refresh:
                     break
                 state.collision_snapshot = self._detect_contacts(candidate)
@@ -458,15 +515,26 @@ class NedoSolver:
                 proposed[self.pin_indices] = control.pin_targets
 
             if cfg.enable_dat and cfg.enable_self_collision:
-                projected, refresh = dat_project_numpy(
-                    state.collision_snapshot,
-                    proposed,
-                    candidate,
-                    self.model.faces,
-                    self.model.edges,
-                    cfg.query_radius,
-                    cfg.dat_gamma,
-                )
+                if native is not None:
+                    projected, refresh = native.dat_project(
+                        state.collision_snapshot,
+                        proposed,
+                        candidate,
+                        self.model.faces,
+                        self.model.edges,
+                        cfg.query_radius,
+                        cfg.dat_gamma,
+                    )
+                else:
+                    projected, refresh = dat_project_numpy(
+                        state.collision_snapshot,
+                        proposed,
+                        candidate,
+                        self.model.faces,
+                        self.model.edges,
+                        cfg.query_radius,
+                        cfg.dat_gamma,
+                    )
                 if refresh:
                     state.collision_snapshot = self._detect_contacts(projected)
             else:

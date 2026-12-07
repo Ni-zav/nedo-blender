@@ -4,7 +4,7 @@ from __future__ import annotations
 bl_info = {
     "name": "NeDO Neural Physics",
     "author": "NeDO Blender Integration (based on Zhou et al. / NVIDIA & DUT)",
-    "version": (1, 1, 0),
+    "version": (1, 2, 0),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar (N) > NeDO",
     "description": "Fast, penetration-free neural cloth & volumetric soft-body simulator (113K-param NeDO)",

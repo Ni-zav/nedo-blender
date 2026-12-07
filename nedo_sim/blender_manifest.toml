@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "nedo_sim"
-version = "1.1.0"
+version = "1.2.0"
 name = "NeDO Neural Physics"
 tagline = "Fast neural cloth & soft-body simulator powered by NeDO"
 maintainer = "Ni-zav"
