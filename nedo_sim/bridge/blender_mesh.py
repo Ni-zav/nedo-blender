@@ -115,6 +115,74 @@ def extract_cloth_from_object(
     return model, local_rest
 
 
+def extract_merged_cloth_from_objects(
+    objs: list[bpy.types.Object],
+    filter_rings: int = 2,
+) -> tuple[ClothModel, list[tuple[str, int, int, np.ndarray]]]:
+    """Merge multiple CLOTH objects into a single unified ClothModel for penetration-free multi-layer sim.
+
+    Returns (merged_model, slices) where each slice is (obj_name, v_start, v_end, local_rest).
+    """
+    rest_parts: list[np.ndarray] = []
+    face_parts: list[np.ndarray] = []
+    pin_parts: list[np.ndarray] = []
+    stitch_idx_parts: list[np.ndarray] = []
+    stitch_rat_parts: list[np.ndarray] = []
+    slices: list[tuple[str, int, int, np.ndarray]] = []
+
+    v_offset = 0
+    for obj in objs:
+        mesh = obj.data
+        mesh.calc_loop_triangles()
+        n_verts = len(mesh.vertices)
+        local_rest = np.empty(n_verts * 3, dtype=np.float32)
+        mesh.vertices.foreach_get("co", local_rest)
+        local_rest = local_rest.reshape(n_verts, 3)
+
+        world_z = _get_world_verts_z_up(obj)
+        rest_y = blender_to_nedo(world_z)
+
+        n_tris = len(mesh.loop_triangles)
+        tri_verts = np.empty(n_tris * 3, dtype=np.int32)
+        mesh.loop_triangles.foreach_get("vertices", tri_verts)
+        faces = tri_verts.reshape(n_tris, 3)
+
+        used_edges = set()
+        for a, b, c in faces.tolist():
+            used_edges.add((a, b) if a < b else (b, a))
+            used_edges.add((b, c) if b < c else (c, b))
+            used_edges.add((c, a) if c < a else (a, c))
+        for e in mesh.edges:
+            u, v = e.vertices[0], e.vertices[1]
+            key = (u, v) if u < v else (v, u)
+            if key not in used_edges:
+                stitch_idx_parts.append(np.array([[u + v_offset, v + v_offset, v + v_offset]], dtype=np.int32))
+                stitch_rat_parts.append(np.zeros(1, dtype=np.float32))
+
+        pinned = _get_pin_mask(obj, obj.nedo_obj.pin_group, n_verts)
+        rest_parts.append(rest_y)
+        face_parts.append(faces + v_offset)
+        pin_parts.append(pinned)
+        slices.append((obj.name, v_offset, v_offset + n_verts, local_rest))
+        v_offset += n_verts
+
+    all_rest = np.concatenate(rest_parts, axis=0)
+    all_faces = np.concatenate(face_parts, axis=0)
+    all_pinned = np.concatenate(pin_parts, axis=0)
+    stitches = None
+    if stitch_idx_parts:
+        stitches = (np.concatenate(stitch_idx_parts, axis=0), np.concatenate(stitch_rat_parts, axis=0))
+
+    model = build_cloth_model(
+        all_rest,
+        all_faces,
+        pinned=all_pinned,
+        stitches=stitches,
+        filter_rings=filter_rings,
+    )
+    return model, slices
+
+
 def extract_softbody_from_object(
     obj: bpy.types.Object,
     pin_group: str = "",
@@ -336,32 +404,26 @@ def evaluate_pin_targets(
 
 
 class ColliderManager:
-    """Manages Blender C++ BVHTree colliders with motion tracking for accurate friction."""
+    """Manages Blender C++ BVHTree colliders with static caching and substep linear interpolation."""
 
     def __init__(self) -> None:
         self._prev_verts: dict[str, np.ndarray] = {}
+        self._static_cache: dict[str, tuple[np.ndarray, np.ndarray, BVHTree, np.ndarray, np.ndarray]] = {}
+        self._frame_data: list[tuple[str, np.ndarray, np.ndarray, np.ndarray, bool, BVHTree | None]] = []
 
     def reset(self) -> None:
         self._prev_verts.clear()
+        self._static_cache.clear()
+        self._frame_data.clear()
 
-    def query(
+    def begin_frame(
         self,
-        sim_verts_y: np.ndarray,
         collider_objects: list[bpy.types.Object],
         depsgraph: bpy.types.Depsgraph | None = None,
-        cull_radius: float = 0.08,
-    ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
-        """Query closest points, displacements, and outward normals across all active colliders."""
-        if not collider_objects:
-            return None, None, None
-
-        n = len(sim_verts_y)
-        k = len(collider_objects)
-        out_pts = np.empty((n, k, 3), dtype=np.float32)
-        out_disp = np.zeros((n, k, 3), dtype=np.float32)
-        out_nrm = np.empty((n, k, 3), dtype=np.float32)
-
-        for c_idx, col_obj in enumerate(collider_objects):
+    ) -> None:
+        """Extract all collider meshes once per frame and detect static vs moving colliders."""
+        self._frame_data.clear()
+        for col_obj in collider_objects:
             eval_obj = col_obj.evaluated_get(depsgraph) if depsgraph is not None else col_obj
             eval_mesh = eval_obj.to_mesh()
             try:
@@ -377,14 +439,73 @@ class ColliderManager:
 
             prev_y = self._prev_verts.get(col_obj.name)
             if prev_y is None or prev_y.shape != verts_y.shape:
-                prev_y = verts_y
-            disp_y = verts_y - prev_y
+                prev_y = verts_y.copy()
+                is_static = True
+            else:
+                is_static = bool(np.max(np.abs(verts_y - prev_y)) < 1e-6) if len(verts_y) else True
             self._prev_verts[col_obj.name] = verts_y.copy()
 
+            cached_bvh = None
+            if is_static and len(tris) > 0:
+                cached = self._static_cache.get(col_obj.name)
+                if (
+                    cached is not None
+                    and cached[0].shape == verts_y.shape
+                    and cached[1].shape == tris.shape
+                    and bool(np.max(np.abs(cached[0] - verts_y)) < 1e-6)
+                ):
+                    cached_bvh = cached[2]
+                else:
+                    cached_bvh = BVHTree.FromPolygons([Vector(p) for p in verts_y], tris.tolist())
+                    self._static_cache[col_obj.name] = (
+                        verts_y.copy(), tris.copy(), cached_bvh,
+                        verts_y.min(axis=0), verts_y.max(axis=0),
+                    )
+            else:
+                self._static_cache.pop(col_obj.name, None)
+
+            self._frame_data.append((col_obj.name, prev_y, verts_y, tris, is_static, cached_bvh))
+
+    def query(
+        self,
+        sim_verts_y: np.ndarray,
+        collider_objects: list[bpy.types.Object],
+        depsgraph: bpy.types.Depsgraph | None = None,
+        cull_radius: float = 0.08,
+        substep_alpha: float = 1.0,
+        inv_substeps: float = 1.0,
+    ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+        """Query closest points, substep displacements, and outward normals across all colliders."""
+        if not collider_objects:
+            return None, None, None
+        if len(self._frame_data) != len(collider_objects):
+            self.begin_frame(collider_objects, depsgraph)
+
+        n = len(sim_verts_y)
+        k = len(self._frame_data)
+        out_pts = np.empty((n, k, 3), dtype=np.float32)
+        out_disp = np.zeros((n, k, 3), dtype=np.float32)
+        out_nrm = np.empty((n, k, 3), dtype=np.float32)
+
+        far_offset = np.array([0.0, 1e6, 0.0], dtype=np.float32)
+        up_vec = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+
+        for c_idx, (_name, prev_y, curr_y, tris, is_static, cached_bvh) in enumerate(self._frame_data):
+            out_pts[:, c_idx, :] = sim_verts_y - far_offset
+            out_nrm[:, c_idx, :] = up_vec
+
             if len(tris) == 0:
-                out_pts[:, c_idx, :] = sim_verts_y - np.array([0.0, 1e6, 0.0], dtype=np.float32)
-                out_nrm[:, c_idx, :] = np.array([0.0, 1.0, 0.0], dtype=np.float32)
                 continue
+
+            if is_static:
+                verts_y = curr_y
+                disp_y = None
+                bvh = cached_bvh
+            else:
+                # Linearly interpolate animated collider across substeps for smooth contact & friction
+                verts_y = prev_y + np.float32(substep_alpha) * (curr_y - prev_y)
+                disp_y = (curr_y - prev_y) * np.float32(inv_substeps)
+                bvh = BVHTree.FromPolygons([Vector(p) for p in verts_y], tris.tolist())
 
             lo = verts_y.min(axis=0) - cull_radius
             hi = verts_y.max(axis=0) + cull_radius
@@ -393,38 +514,27 @@ class ColliderManager:
                 (sim_verts_y[:, 1] >= lo[1]) & (sim_verts_y[:, 1] <= hi[1]) &
                 (sim_verts_y[:, 2] >= lo[2]) & (sim_verts_y[:, 2] <= hi[2])
             )
-
-            # Default far-away plane for culled vertices
-            out_pts[:, c_idx, :] = sim_verts_y - np.array([0.0, 1e6, 0.0], dtype=np.float32)
-            out_nrm[:, c_idx, :] = np.array([0.0, 1.0, 0.0], dtype=np.float32)
-
             active_ids = np.nonzero(in_box)[0]
-            if len(active_ids) == 0:
+            if len(active_ids) == 0 or bvh is None:
                 continue
 
-            bvh = BVHTree.FromPolygons([Vector(p) for p in verts_y], tris.tolist())
             for v_id in active_ids.tolist():
                 pt = Vector(sim_verts_y[v_id])
-                loc, face_nrm, f_idx, dist = bvh.find_nearest(pt, cull_radius)
+                loc, face_nrm, f_idx, _dist = bvh.find_nearest(pt, cull_radius)
                 if loc is None:
                     continue
-                # Determine outward normal (flip if point is slightly inside)
                 rel = pt - loc
                 if rel.length > 1e-6:
-                    # Use face normal dot product to detect inside vs outside
-                    if rel.dot(face_nrm) >= 0.0:
-                        nrm = rel.normalized()
-                    else:
-                        nrm = face_nrm.normalized()
+                    nrm = rel.normalized() if rel.dot(face_nrm) >= 0.0 else face_nrm.normalized()
                 else:
                     nrm = face_nrm.normalized()
 
                 out_pts[v_id, c_idx] = (loc.x, loc.y, loc.z)
                 out_nrm[v_id, c_idx] = (nrm.x, nrm.y, nrm.z)
-                # Approximate collider point velocity from triangle vertices
-                t_verts = tris[f_idx]
-                out_disp[v_id, c_idx] = (
-                    disp_y[t_verts[0]] + disp_y[t_verts[1]] + disp_y[t_verts[2]]
-                ) * np.float32(1.0 / 3.0)
+                if disp_y is not None:
+                    t_verts = tris[f_idx]
+                    out_disp[v_id, c_idx] = (
+                        disp_y[t_verts[0]] + disp_y[t_verts[1]] + disp_y[t_verts[2]]
+                    ) * np.float32(1.0 / 3.0)
 
         return out_pts, out_disp, out_nrm

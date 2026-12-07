@@ -1,9 +1,8 @@
-"""Live viewport simulation session manager, timeline sync, and Shape Key baker."""
+"""Live viewport simulation session manager, multi-layer cloth unification, and Shape Key baker."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import time
-from typing import Any
 
 import numpy as np
 import bpy
@@ -24,6 +23,7 @@ from .blender_mesh import (
     blender_to_nedo,
     evaluate_pin_targets,
     extract_cloth_from_object,
+    extract_merged_cloth_from_objects,
     extract_softbody_from_object,
 )
 
@@ -31,11 +31,13 @@ from .blender_mesh import (
 @dataclass
 class ObjectSimEntry:
     obj_name: str
-    role: str  # "CLOTH" | "SOFTBODY"
+    role: str  # "CLOTH" | "SOFTBODY" | "CLOTH_MERGED"
     model: ClothModel | TetModel
     solver: NedoSolver
     state: SimState
     local_rest: np.ndarray
+    # For merged multi-layer cloth: list of (obj_name, v_start, v_end, local_rest)
+    member_slices: list[tuple[str, int, int, np.ndarray]] = field(default_factory=list)
 
 
 class SimulationSession:
@@ -66,7 +68,6 @@ class SimulationSession:
         substeps = max(1, int(s_props.substeps))
         dt = 1.0 / (fps * substeps)
 
-        # Convert Blender Z-up wind vector to NeDO Y-up
         wind_z = np.array([s_props.wind_dir[0], s_props.wind_dir[1], s_props.wind_dir[2]], dtype=np.float32)
         wind_y = blender_to_nedo(wind_z)
 
@@ -119,32 +120,81 @@ class SimulationSession:
             if o.type == "MESH" and o.nedo_obj.role == "COLLIDER" and not o.hide_viewport
         ]
 
+    def _iter_member_objects(self, scene: bpy.types.Scene):
+        """Yield (obj, local_rest) for every simulated Blender object (handles merged multi-layer cloth)."""
+        for entry in self.entries.values():
+            if entry.member_slices:
+                for m_name, _s, _e, m_rest in entry.member_slices:
+                    obj = scene.objects.get(m_name)
+                    if obj is not None and obj.type == "MESH":
+                        yield obj, m_rest
+            else:
+                obj = scene.objects.get(entry.obj_name)
+                if obj is not None and obj.type == "MESH":
+                    yield obj, entry.local_rest
+
     def initialize(self, scene: bpy.types.Scene) -> int:
-        """Build solvers for all Cloth and Soft Body objects in the scene."""
+        """Build solvers for all Cloth and Soft Body objects in the scene.
+
+        When Self-Collision is enabled and 2+ Cloth objects exist, merges them into a single
+        unified NeDO ClothModel so stacked garment layers collide penetration-free via DAT.
+        """
         self.reset(scene, restore_meshes=False)
         s_props = scene.nedo_scene
         net = self._get_network(s_props.weights_path)
         sim_objs = self._active_sim_objects(scene)
 
-        for obj in sim_objs:
-            o_props = obj.nedo_obj
-            if o_props.role == "CLOTH":
+        cloth_objs = [o for o in sim_objs if o.nedo_obj.role == "CLOTH"]
+        soft_objs = [o for o in sim_objs if o.nedo_obj.role == "SOFTBODY"]
+
+        if len(cloth_objs) >= 2 and s_props.enable_self_collision:
+            merged_model, slices = extract_merged_cloth_from_objects(
+                cloth_objs, filter_rings=s_props.filter_rings
+            )
+            cfg = self._build_config(scene, cloth_objs[0])
+            solver = NedoSolver(merged_model, net, cfg)
+            state = solver.create_state()
+            self.entries["__NeDO_MultiLayer_Cloth__"] = ObjectSimEntry(
+                obj_name=cloth_objs[0].name,
+                role="CLOTH_MERGED",
+                model=merged_model,
+                solver=solver,
+                state=state,
+                local_rest=np.empty((0, 3), dtype=np.float32),
+                member_slices=slices,
+            )
+            self.last_backend = solver.backend_name
+        else:
+            for obj in cloth_objs:
                 model, local_rest = extract_cloth_from_object(
-                    obj, pin_group=o_props.pin_group, filter_rings=s_props.filter_rings
+                    obj, pin_group=obj.nedo_obj.pin_group, filter_rings=s_props.filter_rings
                 )
-            else:
-                model, local_rest = extract_softbody_from_object(
-                    obj,
-                    pin_group=o_props.pin_group,
-                    resolution=o_props.tet_resolution,
-                    filter_rings=s_props.filter_rings,
+                cfg = self._build_config(scene, obj)
+                solver = NedoSolver(model, net, cfg)
+                state = solver.create_state()
+                self.entries[obj.name] = ObjectSimEntry(
+                    obj_name=obj.name,
+                    role="CLOTH",
+                    model=model,
+                    solver=solver,
+                    state=state,
+                    local_rest=local_rest,
                 )
+                self.last_backend = solver.backend_name
+
+        for obj in soft_objs:
+            model, local_rest = extract_softbody_from_object(
+                obj,
+                pin_group=obj.nedo_obj.pin_group,
+                resolution=obj.nedo_obj.tet_resolution,
+                filter_rings=s_props.filter_rings,
+            )
             cfg = self._build_config(scene, obj)
             solver = NedoSolver(model, net, cfg)
             state = solver.create_state()
             self.entries[obj.name] = ObjectSimEntry(
                 obj_name=obj.name,
-                role=o_props.role,
+                role="SOFTBODY",
                 model=model,
                 solver=solver,
                 state=state,
@@ -158,18 +208,40 @@ class SimulationSession:
 
     def reset(self, scene: bpy.types.Scene, restore_meshes: bool = True) -> None:
         if restore_meshes:
-            for name, entry in self.entries.items():
-                obj = scene.objects.get(name)
-                if obj is not None and obj.type == "MESH":
-                    if len(obj.data.vertices) == len(entry.local_rest):
-                        obj.data.vertices.foreach_set(
-                            "co", np.ascontiguousarray(entry.local_rest, dtype=np.float32).ravel()
-                        )
-                        obj.data.update()
+            for obj, local_rest in self._iter_member_objects(scene):
+                if len(obj.data.vertices) == len(local_rest):
+                    obj.data.vertices.foreach_set(
+                        "co", np.ascontiguousarray(local_rest, dtype=np.float32).ravel()
+                    )
+                    obj.data.update()
         self.entries.clear()
         self.colliders.reset()
         self.total_steps = 0
         self.last_frame_ms = 0.0
+
+    def _eval_entry_pins(self, scene: bpy.types.Scene, entry: ObjectSimEntry) -> np.ndarray | None:
+        if not entry.solver.has_pins:
+            return None
+        if not entry.member_slices:
+            obj = scene.objects.get(entry.obj_name)
+            if obj is None:
+                return None
+            return evaluate_pin_targets(obj, entry.local_rest, entry.model, entry.solver.pin_indices)
+
+        # Merged multi-layer cloth: assemble world-space pin targets across member objects
+        pin_idx = entry.solver.pin_indices
+        targets = entry.model.rest[pin_idx].copy()
+        for m_name, v_start, v_end, m_rest in entry.member_slices:
+            obj = scene.objects.get(m_name)
+            if obj is None:
+                continue
+            mask = (pin_idx >= v_start) & (pin_idx < v_end)
+            if np.any(mask):
+                local_ids = pin_idx[mask] - v_start
+                mat = np.array(obj.matrix_world, dtype=np.float32)
+                world_z = (m_rest[local_ids] @ mat[:3, :3].T) + mat[:3, 3]
+                targets[mask] = blender_to_nedo(world_z)
+        return targets
 
     def step_frame(self, context: bpy.types.Context) -> float:
         """Advance all simulated objects by one Blender frame (N substeps)."""
@@ -182,24 +254,28 @@ class SimulationSession:
         depsgraph = context.evaluated_depsgraph_get()
         colliders = self._active_colliders(scene)
         substeps = max(1, int(scene.nedo_scene.substeps))
+        inv_substeps = 1.0 / substeps
 
         t0 = time.perf_counter()
-        for name, entry in list(self.entries.items()):
-            obj = scene.objects.get(name)
-            if obj is None or obj.type != "MESH":
-                continue
-            # Live-sync user parameter changes without needing reset
-            entry.solver.config = self._build_config(scene, obj)
+        # Extract collider meshes once per frame (static BVHs cached, moving colliders interpolated)
+        self.colliders.begin_frame(colliders, depsgraph)
 
-            for _ in range(substeps):
-                pins = evaluate_pin_targets(
-                    obj, entry.local_rest, entry.model, entry.solver.pin_indices
-                )
+        for entry in list(self.entries.values()):
+            primary_obj = scene.objects.get(entry.obj_name)
+            if primary_obj is None or primary_obj.type != "MESH":
+                continue
+            entry.solver.config = self._build_config(scene, primary_obj)
+
+            for s in range(substeps):
+                alpha = (s + 1) * inv_substeps
+                pins = self._eval_entry_pins(scene, entry)
                 b_pts, b_disp, b_nrm = self.colliders.query(
                     entry.state.positions,
                     colliders,
                     depsgraph=depsgraph,
                     cull_radius=max(entry.solver.config.body_contact_radius * 6.0, 0.05),
+                    substep_alpha=alpha,
+                    inv_substeps=inv_substeps,
                 )
                 ctrl = SimControl(
                     pin_targets=pins,
@@ -209,7 +285,16 @@ class SimulationSession:
                 )
                 entry.solver.step(entry.state, ctrl)
 
-            apply_positions_to_object(obj, entry.state.positions, entry.model)
+            if entry.member_slices:
+                for m_name, v_start, v_end, _m_rest in entry.member_slices:
+                    m_obj = scene.objects.get(m_name)
+                    if m_obj is not None and m_obj.type == "MESH":
+                        apply_positions_to_object(
+                            m_obj, entry.state.positions[v_start:v_end], entry.model
+                        )
+            else:
+                apply_positions_to_object(primary_obj, entry.state.positions, entry.model)
+
             self.last_backend = entry.solver.backend_name
 
         self.total_steps += 1
@@ -229,12 +314,8 @@ class SimulationSession:
         if count == 0:
             return 0, 0.0
 
-        # Prepare Basis shape key on each simulated object
-        for name, entry in self.entries.items():
-            obj = scene.objects.get(name)
-            if obj is None:
-                continue
-            # Remove previous NeDO baked keys
+        member_objs = [obj for obj, _ in self._iter_member_objects(scene)]
+        for obj in member_objs:
             if obj.data.shape_keys:
                 for kb in list(obj.data.shape_keys.key_blocks):
                     if kb.name.startswith("NeDO_F"):
@@ -247,17 +328,13 @@ class SimulationSession:
             scene.frame_set(f)
             if f > frame_start:
                 self.step_frame(context)
-            for name, entry in self.entries.items():
-                obj = scene.objects.get(name)
-                if obj is None:
-                    continue
+            for obj in member_objs:
                 kb = obj.shape_key_add(name=f"NeDO_F{f:04d}", from_mix=False)
                 n_v = len(obj.data.vertices)
                 coords = np.empty(n_v * 3, dtype=np.float32)
                 obj.data.vertices.foreach_get("co", coords)
                 kb.data.foreach_set("co", coords)
 
-                # Keyframe crisp triangle-hat weight: 1.0 on frame f, 0.0 on f-1 and f+1
                 if f > frame_start:
                     kb.value = 0.0
                     kb.keyframe_insert("value", frame=f - 1)
@@ -268,7 +345,6 @@ class SimulationSession:
                     kb.keyframe_insert("value", frame=f + 1)
             frames_baked += 1
 
-        # Restore base mesh vertices to Basis so shape keys deform cleanly from rest
         self.reset(scene, restore_meshes=True)
         scene.frame_set(orig_frame)
         return frames_baked, (time.perf_counter() - t0)

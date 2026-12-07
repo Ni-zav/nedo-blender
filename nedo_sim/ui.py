@@ -61,6 +61,7 @@ class VIEW3D_PT_nedo_main(bpy.types.Panel):
         # EASY MODE: Simulation Controls
         # =====================================================================
         sim_box = layout.box()
+        sim_box.prop(s_props, "quality_preset", text="Quality")
         row = sim_box.row(align=True)
         row.scale_y = 1.35
         if session.is_live_playing:

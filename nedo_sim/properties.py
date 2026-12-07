@@ -28,6 +28,19 @@ SOFTBODY_PRESETS = {
     "SILICONE": {"tet_density": 1150.0, "young_modulus": 250000.0, "poisson_ratio": 0.46, "friction": 0.60},
 }
 
+QUALITY_PRESETS = {
+    "LIVE":     {"substeps": 4,  "iterations": 5},
+    "BALANCED": {"substeps": 6,  "iterations": 8},
+    "HIGH":     {"substeps": 10, "iterations": 15},
+}
+
+
+def _on_quality_preset_update(self, context):
+    preset = QUALITY_PRESETS.get(self.quality_preset)
+    if preset:
+        self.substeps = preset["substeps"]
+        self.iterations = preset["iterations"]
+
 
 def _on_cloth_preset_update(self, context):
     preset = CLOTH_PRESETS.get(self.cloth_preset)
@@ -133,6 +146,20 @@ class NedoObjectProperties(bpy.types.PropertyGroup):
 
 
 class NedoSceneProperties(bpy.types.PropertyGroup):
+    # --- Easy Mode Quality Preset ---
+    quality_preset: EnumProperty(
+        name="Quality",
+        description="Balance viewport speed vs NeDO solver convergence (substeps & iterations)",
+        items=[
+            ("LIVE", "Fast (Live)", "4 substeps × 5 iters — real-time viewport interaction"),
+            ("BALANCED", "Balanced", "6 substeps × 8 iters — crisp folds & stable contact"),
+            ("HIGH", "High (Paper)", "10 substeps (dt≈1/300) × 15 iters — NeDO paper accuracy for final bakes"),
+            ("CUSTOM", "Custom", "Manual substeps and iterations in Advanced"),
+        ],
+        default="LIVE",
+        update=_on_quality_preset_update,
+    )
+
     # --- UI Disclosure Toggles (Advanced hidden by default!) ---
     show_advanced: BoolProperty(
         name="Advanced",
