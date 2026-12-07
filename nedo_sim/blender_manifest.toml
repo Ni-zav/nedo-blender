@@ -1,0 +1,20 @@
+schema_version = "1.0.0"
+
+id = "nedo_sim"
+version = "1.0.0"
+name = "NeDO Neural Physics"
+tagline = "Fast neural cloth & soft-body simulator powered by NeDO"
+maintainer = "Ni-zav"
+type = "add-on"
+website = "https://github.com/Ni-zav/nedo-blender"
+
+blender_version_min = "4.2.0"
+
+license = [
+  "SPDX:Apache-2.0",
+]
+
+tags = ["Physics", "Animation", "3D View"]
+
+[permissions]
+files = "Load custom NeDO weight checkpoints (.npz / .pt)"

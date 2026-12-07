@@ -1,0 +1,243 @@
+"""Clean, Easy-First N-Panel UI with full complexity tucked neatly inside 'Advanced'."""
+from __future__ import annotations
+
+import bpy
+
+from .bridge import get_session
+from .core.native_bridge import get_native_backend
+
+
+class VIEW3D_PT_nedo_main(bpy.types.Panel):
+    bl_label = "NeDO Neural Physics"
+    bl_idname = "VIEW3D_PT_nedo_main"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "NeDO"
+
+    def draw(self, context):
+        layout = self.layout
+        scene = context.scene
+        s_props = scene.nedo_scene
+        obj = context.active_object
+        session = get_session()
+
+        # =====================================================================
+        # EASY MODE: 1-Click Role Setup
+        # =====================================================================
+        box = layout.box()
+        row = box.row(align=True)
+        row.label(text="Selected Object", icon="OBJECT_DATA")
+        if obj and obj.type == "MESH" and obj.nedo_obj.role != "NONE":
+            op = row.operator("nedo.set_role", text="", icon="X")
+            op.role = "NONE"
+
+        if obj and obj.type == "MESH":
+            o_props = obj.nedo_obj
+            row = box.row(align=True)
+            for role_id, label, icon in (
+                ("CLOTH", "Cloth", "MOD_CLOTH"),
+                ("SOFTBODY", "Soft Body", "MOD_SOFT"),
+                ("COLLIDER", "Collider", "MOD_PHYSICS"),
+            ):
+                op = row.operator(
+                    "nedo.set_role",
+                    text=label,
+                    icon=icon,
+                    depress=(o_props.role == role_id),
+                )
+                op.role = role_id
+
+            # Easy preset & pin group selector
+            if o_props.role == "CLOTH":
+                box.prop(o_props, "cloth_preset", text="Preset")
+                box.prop_search(o_props, "pin_group", obj, "vertex_groups", text="Pin Group")
+            elif o_props.role == "SOFTBODY":
+                box.prop(o_props, "softbody_preset", text="Preset")
+                box.prop_search(o_props, "pin_group", obj, "vertex_groups", text="Pin Group")
+        else:
+            box.label(text="Select a Mesh to assign Cloth / Soft Body / Collider", icon="INFO")
+
+        # =====================================================================
+        # EASY MODE: Simulation Controls
+        # =====================================================================
+        sim_box = layout.box()
+        row = sim_box.row(align=True)
+        row.scale_y = 1.35
+        if session.is_live_playing:
+            row.operator("nedo.play_live", text="Stop Live", icon="PAUSE", depress=True)
+        else:
+            row.operator("nedo.play_live", text="Play Live", icon="PLAY")
+        row.operator("nedo.step_once", text="", icon="FRAME_NEXT")
+        row.operator("nedo.reset_sim", text="", icon="LOOP_BACK")
+
+        # Bake row
+        row = sim_box.row(align=True)
+        row.prop(s_props, "bake_start", text="Start")
+        row.prop(s_props, "bake_end", text="End")
+        row = sim_box.row(align=True)
+        row.operator("nedo.bake_timeline", text="Bake Timeline", icon="REC")
+        row.operator("nedo.clear_bake", text="", icon="TRASH")
+
+        # Quick Demo Scene buttons
+        demo_row = layout.row(align=True)
+        demo_row.label(text="Demo:", icon="SHADERFX")
+        op1 = demo_row.operator("nedo.create_demo", text="Cloth")
+        op1.demo_type = "CLOTH_SPHERE"
+        op2 = demo_row.operator("nedo.create_demo", text="2-Layer")
+        op2.demo_type = "MULTI_LAYER"
+        op3 = demo_row.operator("nedo.create_demo", text="Soft Body")
+        op3.demo_type = "SQUISHY_BALL"
+
+        # Status pill
+        if session.last_frame_ms > 0.0:
+            fps_eff = 1000.0 / max(session.last_frame_ms, 1e-3)
+            layout.label(
+                text=f"{session.last_frame_ms:.1f} ms/frame ({fps_eff:.0f} fps) · {session.last_backend}",
+                icon="TIME",
+            )
+
+        # =====================================================================
+        # ADVANCED SECTION (Hidden / Collapsed by Default!)
+        # =====================================================================
+        layout.separator()
+        adv_row = layout.row()
+        adv_icon = "TRIA_DOWN" if s_props.show_advanced else "TRIA_RIGHT"
+        adv_row.prop(s_props, "show_advanced", text="Advanced", icon=adv_icon, emboss=False)
+
+        if not s_props.show_advanced:
+            return
+
+        # 1. Material & Elasticity
+        if obj and obj.type == "MESH" and obj.nedo_obj.role in ("CLOTH", "SOFTBODY"):
+            o_props = obj.nedo_obj
+            m_box = layout.box()
+            m_box.prop(
+                s_props, "adv_material",
+                icon="TRIA_DOWN" if s_props.adv_material else "TRIA_RIGHT",
+                emboss=False,
+            )
+            if s_props.adv_material:
+                col = m_box.column(align=True)
+                if o_props.role == "CLOTH":
+                    col.prop(o_props, "density")
+                    col.prop(o_props, "tri_ke")
+                    col.prop(o_props, "tri_ka")
+                    col.prop(o_props, "edge_ke")
+                    col.separator()
+                    col.prop(o_props, "friction")
+                    col.prop(o_props, "cloth_friction")
+                else:
+                    col.prop(o_props, "tet_resolution")
+                    col.prop(o_props, "tet_density")
+                    col.prop(o_props, "young_modulus")
+                    col.prop(o_props, "poisson_ratio")
+                    col.prop(o_props, "friction")
+
+        # 2. Physics & Wind
+        p_box = layout.box()
+        p_box.prop(
+            s_props, "adv_physics",
+            icon="TRIA_DOWN" if s_props.adv_physics else "TRIA_RIGHT",
+            emboss=False,
+        )
+        if s_props.adv_physics:
+            col = p_box.column(align=True)
+            col.prop(s_props, "sync_timeline")
+            col.prop(s_props, "substeps")
+            col.prop(s_props, "gravity")
+            col.prop(s_props, "damping_rate")
+            col.separator()
+            col.prop(s_props, "wind_strength")
+            if s_props.wind_strength > 0.0:
+                col.prop(s_props, "wind_dir", text="")
+
+        # 3. Collision & DAT
+        c_box = layout.box()
+        c_box.prop(
+            s_props, "adv_collision",
+            icon="TRIA_DOWN" if s_props.adv_collision else "TRIA_RIGHT",
+            emboss=False,
+        )
+        if s_props.adv_collision:
+            col = c_box.column(align=True)
+            col.prop(s_props, "body_contact_radius")
+            col.prop(s_props, "body_contact_stiffness")
+            col.separator()
+            col.prop(s_props, "enable_self_collision")
+            sub = col.column(align=True)
+            sub.enabled = s_props.enable_self_collision
+            sub.prop(s_props, "enable_dat")
+            sub.prop(s_props, "cloth_contact_radius")
+            sub.prop(s_props, "cloth_contact_stiffness")
+            sub.prop(s_props, "query_radius")
+            sub.prop(s_props, "dat_gamma")
+            sub.prop(s_props, "filter_rings")
+            sub.prop(s_props, "reuse_contacts")
+            col.prop(s_props, "friction_eps")
+
+        # 4. Stitching, Plasticity & Tearing
+        if obj and obj.type == "MESH" and obj.nedo_obj.role in ("CLOTH", "SOFTBODY"):
+            o_props = obj.nedo_obj
+            pl_box = layout.box()
+            pl_box.prop(
+                s_props, "adv_plasticity",
+                icon="TRIA_DOWN" if s_props.adv_plasticity else "TRIA_RIGHT",
+                emboss=False,
+            )
+            if s_props.adv_plasticity:
+                col = pl_box.column(align=True)
+                if o_props.role == "CLOTH":
+                    col.prop(o_props, "stitch_stiffness")
+                    col.separator()
+                    col.prop(o_props, "enable_tearing")
+                    if o_props.enable_tearing:
+                        col.prop(o_props, "tear_threshold")
+                    col.separator()
+                col.prop(o_props, "enable_plasticity")
+                if o_props.enable_plasticity:
+                    col.prop(o_props, "plastic_yield")
+                    col.prop(o_props, "plastic_rate")
+
+        # 5. Neural Solver & Engine
+        n_box = layout.box()
+        n_box.prop(
+            s_props, "adv_solver",
+            icon="TRIA_DOWN" if s_props.adv_solver else "TRIA_RIGHT",
+            emboss=False,
+        )
+        if s_props.adv_solver:
+            col = n_box.column(align=True)
+            col.prop(s_props, "iterations")
+            col.prop(s_props, "initialization")
+            col.prop(s_props, "backend")
+            col.prop(s_props, "weights_path")
+            native = get_native_backend()
+            if native is None:
+                col.separator()
+                col.operator("nedo.build_native", icon="PREFERENCES")
+            else:
+                col.label(text=f"Native: {native.name}", icon="CHECKMARK")
+
+        # 6. Diagnostics
+        d_box = layout.box()
+        d_box.prop(
+            s_props, "adv_diagnostics",
+            icon="TRIA_DOWN" if s_props.adv_diagnostics else "TRIA_RIGHT",
+            emboss=False,
+        )
+        if s_props.adv_diagnostics:
+            col = d_box.column(align=True)
+            col.label(text=f"Backend: {session.last_backend}")
+            col.label(text=f"Active Objects: {len(session.entries)}")
+            for name, entry in session.entries.items():
+                n_v = len(entry.model.rest)
+                n_e = len(entry.model.tets) if entry.model.is_volumetric else len(entry.model.faces)
+                kind = "tets" if entry.model.is_volumetric else "tris"
+                col.label(
+                    text=f"• {name}: {n_v}v / {n_e} {kind} | stretch {entry.state.max_edge_ratio:.2f}x"
+                )
+
+
+CLASSES = (
+    VIEW3D_PT_nedo_main,
+)
