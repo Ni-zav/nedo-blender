@@ -11,7 +11,7 @@ website = "https://github.com/Ni-zav/nedo-blender"
 blender_version_min = "4.2.0"
 
 license = [
-  "SPDX:Apache-2.0",
+  "SPDX:GPL-3.0-or-later",
 ]
 
 tags = ["Physics", "Animation", "3D View"]
