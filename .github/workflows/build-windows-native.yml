@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   build-windows-x64:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -26,24 +26,36 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install MinGW-w64 cross compiler
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y mingw-w64
+      # Provides cl/link environment; clang-cl is already present on windows-latest.
+      - uses: ilammy/msvc-dev-cmd@v1
 
       - name: Compile libnedo_core_amd64.dll
         run: |
-          x86_64-w64-mingw32-gcc \
-            -O3 -ffast-math -shared -static-libgcc \
-            -o nedo_sim/core/native/libnedo_core_amd64.dll \
-            nedo_sim/core/native/nedo_core.c \
-            -lm
-          file nedo_sim/core/native/libnedo_core_amd64.dll
+          $clang = (Get-Command clang-cl -ErrorAction SilentlyContinue).Source
+          if (-not $clang) { $clang = 'C:\Program Files\LLVM\bin\clang-cl.exe' }
+          if (-not (Test-Path $clang)) { throw "clang-cl not found: $clang" }
+          & $clang /nologo /O2 /LD /MT /D_CRT_SECURE_NO_WARNINGS `
+            nedo_sim\core\native\nedo_core.c `
+            /Fe:nedo_sim\core\native\libnedo_core_amd64.dll
+          if (-not (Test-Path nedo_sim\core\native\libnedo_core_amd64.dll)) { throw "DLL not produced" }
 
       - name: Verify exported symbols
         run: |
-          x86_64-w64-mingw32-objdump -p nedo_sim/core/native/libnedo_core_amd64.dll \
-            | grep -E 'nedo_(backend_info|vertex_grad|cloth_elasticity_grad|tet_elasticity_grad|detect_self_contacts|cloth_contact_grad|dat_project|network_forward_d1)'
+          $dll = 'nedo_sim\core\native\libnedo_core_amd64.dll'
+          $dump = dumpbin /exports $dll
+          $dump
+          foreach ($name in @(
+            'nedo_backend_info',
+            'nedo_vertex_grad',
+            'nedo_cloth_elasticity_grad',
+            'nedo_tet_elasticity_grad',
+            'nedo_detect_self_contacts',
+            'nedo_cloth_contact_grad',
+            'nedo_dat_project',
+            'nedo_network_forward_d1'
+          )) {
+            if (-not ($dump | Select-String -SimpleMatch $name)) { throw "Missing export: $name" }
+          }
 
       - name: Package addon including the Windows DLL
         run: python scripts/package_addon.py
