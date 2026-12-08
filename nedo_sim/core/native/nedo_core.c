@@ -1190,22 +1190,31 @@ static void layer_norm_range(
     }
 }
 
-static void parallel_for_chunks(int N, void (^body)(int start, int end)) {
 #if NEDO_USE_GCD
-    if (N >= 1024) {
-        const int chunks = 8;
-        int per = (N + chunks - 1) / chunks;
-        dispatch_apply((size_t)chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t c) {
-            int s = (int)c * per;
-            int e = s + per;
-            if (e > N) e = N;
-            if (s < e) body(s, e);
-        });
-        return;
-    }
+#define NEDO_PAR_FOR(N_TOTAL, S_VAR, E_VAR, ...) \
+    do { \
+        int _n_tot = (N_TOTAL); \
+        if (_n_tot >= 1024) { \
+            const int _chunks = 8; \
+            int _per = (_n_tot + _chunks - 1) / _chunks; \
+            dispatch_apply((size_t)_chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t _c) { \
+                int S_VAR = (int)_c * _per; \
+                int E_VAR = S_VAR + _per; \
+                if (E_VAR > _n_tot) E_VAR = _n_tot; \
+                if (S_VAR < E_VAR) { __VA_ARGS__ } \
+            }); \
+        } else { \
+            int S_VAR = 0, E_VAR = _n_tot; \
+            __VA_ARGS__ \
+        } \
+    } while (0)
+#else
+#define NEDO_PAR_FOR(N_TOTAL, S_VAR, E_VAR, ...) \
+    do { \
+        int S_VAR = 0, E_VAR = (N_TOTAL); \
+        __VA_ARGS__ \
+    } while (0)
 #endif
-    body(0, N);
-}
 
 NEDO_EXPORT int nedo_network_forward_d1(
     int N, int W,
@@ -1306,7 +1315,7 @@ NEDO_EXPORT int nedo_network_forward_d1(
     float *scl_mid = pooled + (size_t)W;
 
     float iu0 = inv_uscale[0], iu1 = inv_uscale[1], iu2 = inv_uscale[2];
-    parallel_for_chunks(N, ^(int s, int e) {
+    NEDO_PAR_FOR(N, s, e, {
         float iu[3] = { iu0, iu1, iu2 };
         for (int i = s; i < e; ++i) {
             float *f = feat + (size_t)i * 9;
@@ -1324,9 +1333,9 @@ NEDO_EXPORT int nedo_network_forward_d1(
 
     /* Input encoder */
     sgemm_nn(N, W, 9, feat, enc_w0, tmp1);
-    parallel_for_chunks(N, ^(int s, int e) { silu_range(s, e, W, tmp1, enc_b0, vforce_tmp); });
+    NEDO_PAR_FOR(N, s, e, { silu_range(s, e, W, tmp1, enc_b0, vforce_tmp); });
     sgemm_nn(N, W, W, tmp1, enc_w2, h);
-    parallel_for_chunks(N, ^(int s, int e) {
+    NEDO_PAR_FOR(N, s, e, {
         for (int i = s; i < e; ++i) {
             float *row = h + (size_t)i * W;
             for (int j = 0; j < W; ++j) row[j] += enc_b2[j];
@@ -1334,8 +1343,8 @@ NEDO_EXPORT int nedo_network_forward_d1(
     });
 
     /* Block 0: LayerNorm -> CSR Neighbor Mean -> Projection -> Residual */
-    parallel_for_chunks(N, ^(int s, int e) { layer_norm_range(s, e, W, h, b0_n1_w, b0_n1_b, tmp1); });
-    parallel_for_chunks(N, ^(int s, int e) {
+    NEDO_PAR_FOR(N, s, e, { layer_norm_range(s, e, W, h, b0_n1_w, b0_n1_b, tmp1); });
+    NEDO_PAR_FOR(N, s, e, {
         for (int i = s; i < e; ++i) {
             int start = row_ptr[i];
             int end = row_ptr[i + 1];
@@ -1354,7 +1363,7 @@ NEDO_EXPORT int nedo_network_forward_d1(
         }
     });
     sgemm_nn(N, W, W, tmp2, b0_proj_w, tmp1);
-    parallel_for_chunks(N, ^(int s, int e) {
+    NEDO_PAR_FOR(N, s, e, {
         for (int i = s; i < e; ++i) {
             float *hi = h + (size_t)i * W;
             const float *pi = tmp1 + (size_t)i * W;
@@ -1363,11 +1372,11 @@ NEDO_EXPORT int nedo_network_forward_d1(
     });
 
     /* Block 0 MLP */
-    parallel_for_chunks(N, ^(int s, int e) { layer_norm_range(s, e, W, h, b0_n2_w, b0_n2_b, tmp1); });
+    NEDO_PAR_FOR(N, s, e, { layer_norm_range(s, e, W, h, b0_n2_w, b0_n2_b, tmp1); });
     sgemm_nn(N, 4 * W, W, tmp1, b0_mlp_w0, mlp_mid);
-    parallel_for_chunks(N, ^(int s, int e) { gelu_range(s, e, 4 * W, mlp_mid, b0_mlp_b0, vforce_tmp); });
+    NEDO_PAR_FOR(N, s, e, { gelu_range(s, e, 4 * W, mlp_mid, b0_mlp_b0, vforce_tmp); });
     sgemm_nn(N, W, 4 * W, mlp_mid, b0_mlp_w2, tmp1);
-    parallel_for_chunks(N, ^(int s, int e) {
+    NEDO_PAR_FOR(N, s, e, {
         for (int i = s; i < e; ++i) {
             float *hi = h + (size_t)i * W;
             const float *mi = tmp1 + (size_t)i * W;
@@ -1376,11 +1385,11 @@ NEDO_EXPORT int nedo_network_forward_d1(
     });
 
     /* Output LayerNorm */
-    parallel_for_chunks(N, ^(int s, int e) { layer_norm_range(s, e, W, h, out_n_w, out_n_b, tmp1); });
+    NEDO_PAR_FOR(N, s, e, { layer_norm_range(s, e, W, h, out_n_w, out_n_b, tmp1); });
 
     /* Direction head */
     sgemm_nn(N, W, W, tmp1, dir_w0, tmp2);
-    parallel_for_chunks(N, ^(int s, int e) { silu_range(s, e, W, tmp2, dir_b0, vforce_tmp); });
+    NEDO_PAR_FOR(N, s, e, { silu_range(s, e, W, tmp2, dir_b0, vforce_tmp); });
     sgemm_nn(N, 3, W, tmp2, dir_w2, dir_out);
 
     /* Scale head on mean-pooled features */
@@ -1410,7 +1419,7 @@ NEDO_EXPORT int nedo_network_forward_d1(
         se0 = scale_exp[0]; se1 = scale_exp[1]; se2 = scale_exp[2];
     }
 
-    parallel_for_chunks(N, ^(int s, int e) {
+    NEDO_PAR_FOR(N, s, e, {
         float se[3] = { se0, se1, se2 };
         for (int i = s; i < e; ++i) {
             for (int c = 0; c < 3; ++c) {
