@@ -6,7 +6,7 @@ with optional native C99/Accelerate acceleration for real-time viewport performa
 from .weights import default_weights_path, load_weights
 from .network import LearnedOptimizer, MeshGraph, History
 from .geometry import ClothModel, TetModel, build_cloth_model, build_tet_model
-from .solver import NedoSolver, SimConfig, SimState, SimControl
+from .solver import CoupledSolverGroup, NedoSolver, SimConfig, SimState, SimControl
 
 __all__ = [
     "default_weights_path",
@@ -18,6 +18,7 @@ __all__ = [
     "TetModel",
     "build_cloth_model",
     "build_tet_model",
+    "CoupledSolverGroup",
     "NedoSolver",
     "SimConfig",
     "SimState",

@@ -20,21 +20,19 @@ Because the pretrained NeDO checkpoint (`2026-12-05.pt`) was trained on Y-up sce
 
 This guarantees 100% parity with the pretrained weights.
 
-## 3. Zero-Dependency Weight Loader
+## 3. Zero-Dependency Secure Weight Loader
 
-`nedo_sim/core/weights.py` reads both:
-- Bundled compressed NumPy archives (`nedo_sim/weights/nedo_2026_12_05.npz`, ~400 KB)
-- Official PyTorch `.pt` zip checkpoints directly via a custom `pickle.Unpickler` + raw storage buffer reader — **zero PyTorch dependency**.
+`nedo_sim/core/weights.py` exclusively loads non-executable `.npz` archives (`allow_pickle=False`) with strict schema/shape/finiteness validation and SHA-256 verification of the bundled weights (`nedo_sim/weights/nedo_2026_12_05.npz`). Upstream PyTorch `.pt` checkpoints are converted offline via the fail-closed converter `scripts/convert_weights.py` (no PyTorch dependency).
 
-## 4. Dual Compute Backend (Native C99 + Accelerate BLAS / Pure NumPy)
+## 4. Cross-Platform Compute Backends (Native C99 + Multi-Core / Pure NumPy)
 
 - **Native C99 Kernel (`nedo_sim/core/native/nedo_core.c`)**:
-  - `nedo_cloth_elasticity_grad`: Tight C99 loop for 2D Neo-Hookean stretching + dihedral bending (`0.11 ms` for 2,048 triangles on Apple M4).
-  - `nedo_tet_elasticity_grad`: Tight C99 loop for 3D Stable Neo-Hookean tetrahedral elasticity.
-  - `nedo_network_forward_d1`: Full 113K-parameter forward pass using Apple **Accelerate `cblas_sgemm`** (AMX) + **vForce SIMD (`vvexpf`, `vvtanhf`)** + persistent scratch buffer (`~1.0 ms` per iteration for 1,089 vertices).
+  - `nedo_cloth_elasticity_grad_ex`: Tight C99 loop for 2D Neo-Hookean stretching + dihedral bending supporting per-face stiffness scales and non-zero rest angles.
+  - `nedo_tet_elasticity_grad_ex`: Tight C99 loop for 3D Stable Neo-Hookean tetrahedral elasticity with per-tet stiffness scales.
+  - `nedo_network_forward_dn`: Arbitrary-depth graph neural forward pass using **Apple Accelerate `cblas_sgemm` + vForce SIMD + GCD** on macOS, **Win32 ThreadPool + `SRWLOCK` + Cache-Blocked `4×64×64` Tiled GEMM** on Windows, and **Persistent Pthread Pool + Tiled GEMM** on Linux.
 - **Pure NumPy Fallback**: Identical mathematical formulas verified to `< 1e-6` relative finite-difference error and `< 1e-9` NN parity against the C99 kernel.
 
 ## 5. Blender 4.2 LTS – 5.2+ LTS Compatibility
 
 - Ships with both `blender_manifest.toml` (Blender 4.2+/5.2 Extension format) and `bl_info` (legacy Add-on format).
-- Uses only stable bulk APIs: `mesh.vertices.foreach_get/set`, `mesh.calc_loop_triangles()`, `mathutils.bvhtree.BVHTree.FromPolygons`, `bpy.app.timers`, and `bpy.app.handlers.frame_change_post`.
+- Uses only stable bulk APIs: `mesh.vertices.foreach_get/set`, `mesh.calc_loop_triangles()`, `mathutils.bvhtree.BVHTree.FromPolygons`, `MESH_CACHE` (`.pc2`), `GeometryNodeDeleteGeometry` + `nedo_torn` attribute, `bpy.app.timers`, and `bpy.app.handlers.frame_change_post`.

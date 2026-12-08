@@ -1,6 +1,8 @@
 """Blender Mesh <-> NeDO Y-up array conversion, BVH colliders, and Soft-Body tetrahedralizer."""
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 
 import bpy
@@ -61,10 +63,43 @@ def _get_pin_mask(obj: bpy.types.Object, vg_name: str, num_verts: int) -> np.nda
     return pinned
 
 
+def _get_vertex_group_weights(
+    obj: bpy.types.Object, vg_name: str, num_verts: int, min_scale: float = 0.1
+) -> np.ndarray | None:
+    """Read Vertex Group weights [0..1] mapped to [min_scale..1.0], or None if unset."""
+    if not vg_name or vg_name not in obj.vertex_groups:
+        return None
+    vg_idx = obj.vertex_groups[vg_name].index
+    weights = np.zeros(num_verts, dtype=np.float32)
+    for v in obj.data.vertices:
+        for g in v.groups:
+            if g.group == vg_idx:
+                weights[v.index] = float(g.weight)
+                break
+    lo = float(np.clip(min_scale, 0.01, 1.0))
+    return (lo + (1.0 - lo) * np.clip(weights, 0.0, 1.0)).astype(np.float32)
+
+
+def extract_tri_to_poly(obj: bpy.types.Object) -> np.ndarray:
+    """Return mapping (n_tris,) from Blender loop_triangles index to polygon index."""
+    mesh = obj.data
+    mesh.calc_loop_triangles()
+    tri_poly = np.empty(len(mesh.loop_triangles), dtype=np.int32)
+    mesh.loop_triangles.foreach_get("polygon_index", tri_poly)
+    return tri_poly
+
+
 def extract_cloth_from_object(
     obj: bpy.types.Object,
     pin_group: str = "",
     filter_rings: int = 2,
+    preserve_rest_angles: bool = False,
+    density_group: str = "",
+    stiffness_group: str = "",
+    bending_group: str = "",
+    weight_min_scale: float = 0.1,
+    use_morton: bool = False,
+    freeze_pins: bool = True,
 ) -> tuple[ClothModel, np.ndarray]:
     """Extract a NeDO ClothModel (Y-up) and original local rest coords (Z-up) from a Blender Mesh."""
     mesh = obj.data
@@ -104,13 +139,28 @@ def extract_cloth_from_object(
         s_rat = np.zeros(len(stitch_rows), dtype=np.float32)
         stitches = (s_idx, s_rat)
 
-    pinned = _get_pin_mask(obj, pin_group, n_verts)
+    pinned = _get_pin_mask(obj, pin_group, n_verts) if freeze_pins else np.zeros(n_verts, dtype=bool)
+    density_scale = _get_vertex_group_weights(obj, density_group, n_verts, weight_min_scale)
+    stiff_v = _get_vertex_group_weights(obj, stiffness_group, n_verts, weight_min_scale)
+    bend_v = _get_vertex_group_weights(obj, bending_group, n_verts, weight_min_scale)
+    face_stiff = (
+        ((stiff_v[faces[:, 0]] + stiff_v[faces[:, 1]] + stiff_v[faces[:, 2]]) / 3.0).astype(np.float32)
+        if stiff_v is not None and len(faces) > 0
+        else None
+    )
+
     model = build_cloth_model(
         rest_y,
         faces,
         pinned=pinned,
         stitches=stitches,
         filter_rings=filter_rings,
+        preserve_rest_angles=preserve_rest_angles,
+        vertex_density_scale=density_scale,
+        face_tri_ke_scale=face_stiff,
+        face_tri_ka_scale=face_stiff,
+        vertex_bending_scale=bend_v,
+        use_morton=use_morton,
     )
     return model, local_rest
 
@@ -183,11 +233,42 @@ def extract_merged_cloth_from_objects(
     return model, slices
 
 
+def _surface_weights_to_tets(
+    orig_y: np.ndarray,
+    tet_rest: np.ndarray,
+    tets_arr: np.ndarray,
+    skin_tets: np.ndarray,
+    skin_weights: np.ndarray,
+    orig_scales: np.ndarray | None,
+) -> np.ndarray | None:
+    if orig_scales is None:
+        return None
+    n_nodes = len(tet_rest)
+    acc = np.zeros(n_nodes, dtype=np.float64)
+    wsum = np.zeros(n_nodes, dtype=np.float64)
+    w_abs = np.abs(skin_weights)
+    for c in range(4):
+        np.add.at(acc, skin_tets[:, c], orig_scales * w_abs[:, c])
+        np.add.at(wsum, skin_tets[:, c], w_abs[:, c])
+    has = wsum > 1e-8
+    node_scale = np.ones(n_nodes, dtype=np.float32)
+    node_scale[has] = (acc[has] / wsum[has]).astype(np.float32)
+    missing = np.nonzero(~has)[0]
+    if len(missing) > 0 and len(orig_y) > 0:
+        d2 = np.sum((tet_rest[missing, None, :] - orig_y[None, :, :]) ** 2, axis=-1)
+        node_scale[missing] = orig_scales[np.argmin(d2, axis=1)]
+    return node_scale[tets_arr].mean(axis=1).astype(np.float32)
+
+
 def extract_softbody_from_object(
     obj: bpy.types.Object,
     pin_group: str = "",
     resolution: int = 6,
     filter_rings: int = 2,
+    density_group: str = "",
+    stiffness_group: str = "",
+    weight_min_scale: float = 0.1,
+    freeze_pins: bool = True,
 ) -> tuple[TetModel, np.ndarray]:
     """Generate a volumetric tetrahedral cage around a Blender Mesh + barycentric skinning weights.
 
@@ -350,9 +431,14 @@ def extract_softbody_from_object(
     # Transfer pin vertex group to nearest tet cage vertices
     orig_pinned = _get_pin_mask(obj, pin_group, n_orig)
     tet_pinned = np.zeros(len(tet_rest), dtype=bool)
-    if np.any(orig_pinned):
+    if freeze_pins and np.any(orig_pinned):
         pinned_tet_nodes = skin_tets[orig_pinned].ravel()
         tet_pinned[pinned_tet_nodes] = True
+
+    dens_orig = _get_vertex_group_weights(obj, density_group, n_orig, weight_min_scale)
+    stiff_orig = _get_vertex_group_weights(obj, stiffness_group, n_orig, weight_min_scale)
+    tet_dens_scale = _surface_weights_to_tets(orig_y, tet_rest, tets_arr, skin_tets, skin_weights, dens_orig)
+    tet_stiff_scale = _surface_weights_to_tets(orig_y, tet_rest, tets_arr, skin_tets, skin_weights, stiff_orig)
 
     model = build_tet_model(
         tet_rest,
@@ -361,8 +447,55 @@ def extract_softbody_from_object(
         filter_rings=filter_rings,
         skin_tets=skin_tets,
         skin_weights=skin_weights,
+        tet_density_scale=tet_dens_scale,
+        tet_stiffness_scale=tet_stiff_scale,
     )
     return model, local_rest
+
+
+def extract_cloth_pin_indices(
+    obj: bpy.types.Object, model: ClothModel, pin_group: str
+) -> np.ndarray:
+    """Return ClothModel vertex indices mapped to vertices in pin_group (Morton-safe)."""
+    if not pin_group:
+        return np.empty(0, dtype=np.int32)
+    mask = _get_pin_mask(obj, pin_group, len(obj.data.vertices))
+    if not np.any(mask):
+        return np.empty(0, dtype=np.int32)
+    orig_ids = np.nonzero(mask)[0].astype(np.int32)
+    if model.vertex_inv_perm is not None:
+        return np.sort(model.vertex_inv_perm[orig_ids]).astype(np.int32)
+    return orig_ids
+
+
+def extract_softbody_pin_node_indices(
+    obj: bpy.types.Object, model: TetModel, pin_group: str
+) -> np.ndarray:
+    """Return unique tet cage node indices mapped to vertices in pin_group."""
+    if not pin_group or model.skin_tets is None:
+        return np.empty(0, dtype=np.int32)
+    mask = _get_pin_mask(obj, pin_group, len(model.skin_tets))
+    if not np.any(mask):
+        return np.empty(0, dtype=np.int32)
+    return np.unique(model.skin_tets[mask].ravel()).astype(np.int32)
+
+
+def positions_to_local_z_up(
+    obj: bpy.types.Object,
+    positions_y_up: np.ndarray,
+    model: ClothModel | TetModel,
+) -> np.ndarray:
+    """Convert simulated NeDO Y-up positions to object-local Blender Z-up coordinates."""
+    if isinstance(model, TetModel) and model.skin_tets is not None and model.skin_weights is not None:
+        surf_y = np.sum(positions_y_up[model.skin_tets] * model.skin_weights[..., None], axis=1)
+    elif isinstance(model, ClothModel) and model.vertex_inv_perm is not None:
+        surf_y = positions_y_up[model.vertex_inv_perm]
+    else:
+        surf_y = positions_y_up
+
+    world_z = nedo_to_blender(surf_y)
+    mat_inv = np.array(obj.matrix_world.inverted_safe(), dtype=np.float32)
+    return np.ascontiguousarray((world_z @ mat_inv[:3, :3].T) + mat_inv[:3, 3], dtype=np.float32)
 
 
 def apply_positions_to_object(
@@ -371,19 +504,194 @@ def apply_positions_to_object(
     model: ClothModel | TetModel,
 ) -> None:
     """Write simulated NeDO Y-up positions back to Blender object's mesh (fast bulk foreach_set)."""
-    if isinstance(model, TetModel) and model.skin_tets is not None and model.skin_weights is not None:
-        surf_y = np.sum(positions_y_up[model.skin_tets] * model.skin_weights[..., None], axis=1)
-    else:
-        surf_y = positions_y_up
-
-    world_z = nedo_to_blender(surf_y)
-    mat_inv = np.array(obj.matrix_world.inverted_safe(), dtype=np.float32)
-    local_z = (world_z @ mat_inv[:3, :3].T) + mat_inv[:3, 3]
-
+    local_z = positions_to_local_z_up(obj, positions_y_up, model)
     mesh = obj.data
     if len(local_z) == len(mesh.vertices):
-        mesh.vertices.foreach_set("co", np.ascontiguousarray(local_z, dtype=np.float32).ravel())
+        mesh.vertices.foreach_set("co", local_z.ravel())
         mesh.update()
+
+
+def _tri_barycentric(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarray:
+    v0, v1, v2 = b - a, c - a, p - a
+    d00 = float(np.dot(v0, v0))
+    d01 = float(np.dot(v0, v1))
+    d11 = float(np.dot(v1, v1))
+    d20 = float(np.dot(v2, v0))
+    d21 = float(np.dot(v2, v1))
+    denom = d00 * d11 - d01 * d01
+    if abs(denom) < 1e-12:
+        return np.array([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0], dtype=np.float32)
+    v = (d11 * d20 - d01 * d21) / denom
+    w = (d00 * d21 - d01 * d20) / denom
+    u = 1.0 - v - w
+    return np.array([u, v, w], dtype=np.float32)
+
+
+def _tri_frame(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarray:
+    e1 = b - a
+    n1 = float(np.linalg.norm(e1))
+    t1 = e1 / n1 if n1 > 1e-8 else np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    nrm = np.cross(e1, c - a)
+    nn = float(np.linalg.norm(nrm))
+    n_hat = nrm / nn if nn > 1e-8 else np.array([0.0, 0.0, 1.0], dtype=np.float32)
+    t2 = np.cross(n_hat, t1)
+    return np.stack([t1, t2, n_hat], axis=1).astype(np.float32)  # columns: basis vectors
+
+
+@dataclass
+class PinBinding:
+    """Evaluates animated pin/attachment targets (rigid transform, same-topo target, or Armature surface bind)."""
+    pin_indices: np.ndarray                  # (P,) int32 in model index space
+    mode: str                                # "RIGID" | "DIRECT_TARGET" | "SURFACE_TARGET"
+    target_obj_name: str = ""
+    init_world_inv: np.ndarray | None = None
+    orig_vert_ids: np.ndarray | None = None  # for Cloth RIGID / DIRECT_TARGET
+    bind_tris: np.ndarray | None = None      # (P, 3) int32 vertex ids on target_obj
+    bind_bary: np.ndarray | None = None      # (P, 3) float32
+    bind_local_off: np.ndarray | None = None # (P, 3) float32 offset in triangle frame
+    prev_target_verts_z: np.ndarray | None = None
+    curr_target_verts_z: np.ndarray | None = None
+
+    @classmethod
+    def build(
+        cls,
+        obj: bpy.types.Object,
+        model: ClothModel | TetModel,
+        pin_indices: np.ndarray,
+        depsgraph: bpy.types.Depsgraph | None = None,
+    ) -> "PinBinding":
+        init_inv = np.array(obj.matrix_world.inverted_safe(), dtype=np.float32)
+        orig_ids = (
+            model.vertex_perm[pin_indices]
+            if isinstance(model, ClothModel) and model.vertex_perm is not None
+            else pin_indices
+        )
+        t_obj = getattr(obj.nedo_obj, "pin_target_object", None)
+        if len(pin_indices) == 0 or t_obj is None or t_obj.type != "MESH":
+            return cls(pin_indices=pin_indices, mode="RIGID", init_world_inv=init_inv, orig_vert_ids=orig_ids)
+
+        eval_t = t_obj.evaluated_get(depsgraph) if depsgraph is not None else t_obj
+        eval_mesh = eval_t.to_mesh()
+        try:
+            eval_mesh.calc_loop_triangles()
+            t_verts_z = _get_world_verts_from_mesh(eval_mesh, eval_t.matrix_world)
+            n_t = len(t_verts_z)
+            n_tris = len(eval_mesh.loop_triangles)
+            tris = np.empty(n_tris * 3, dtype=np.int32)
+            eval_mesh.loop_triangles.foreach_get("vertices", tris)
+            tris = tris.reshape(n_tris, 3)
+        finally:
+            eval_t.to_mesh_clear()
+
+        # Same-topology fast path for Cloth
+        if not isinstance(model, TetModel) and n_t == len(obj.data.vertices):
+            return cls(
+                pin_indices=pin_indices,
+                mode="DIRECT_TARGET",
+                target_obj_name=t_obj.name,
+                orig_vert_ids=orig_ids,
+                prev_target_verts_z=t_verts_z.copy(),
+                curr_target_verts_z=t_verts_z.copy(),
+            )
+
+        if len(tris) == 0:
+            return cls(pin_indices=pin_indices, mode="RIGID", init_world_inv=init_inv, orig_vert_ids=orig_ids)
+
+        # General Armature / Deformer surface-binding path via BVHTree
+        bvh = BVHTree.FromPolygons([Vector(p) for p in t_verts_z], tris.tolist())
+        pin_world_z = nedo_to_blender(model.rest[pin_indices])
+        p_count = len(pin_indices)
+        bind_tris = np.empty((p_count, 3), dtype=np.int32)
+        bind_bary = np.empty((p_count, 3), dtype=np.float32)
+        bind_off = np.empty((p_count, 3), dtype=np.float32)
+
+        for i in range(p_count):
+            pz = pin_world_z[i]
+            loc, _nrm, f_idx, _dist = bvh.find_nearest(Vector(pz))
+            if loc is None or f_idx is None:
+                f_idx = 0
+                loc_np = t_verts_z[tris[0, 0]]
+            else:
+                loc_np = np.array([loc.x, loc.y, loc.z], dtype=np.float32)
+            tri = tris[f_idx]
+            a, b, c = t_verts_z[tri[0]], t_verts_z[tri[1]], t_verts_z[tri[2]]
+            bary = _tri_barycentric(loc_np, a, b, c)
+            frame = _tri_frame(a, b, c)
+            bind_tris[i] = tri
+            bind_bary[i] = bary
+            bind_off[i] = frame.T @ (pz - loc_np)
+
+        return cls(
+            pin_indices=pin_indices,
+            mode="SURFACE_TARGET",
+            target_obj_name=t_obj.name,
+            init_world_inv=init_inv,
+            orig_vert_ids=orig_ids,
+            bind_tris=bind_tris,
+            bind_bary=bind_bary,
+            bind_local_off=bind_off,
+            prev_target_verts_z=t_verts_z.copy(),
+            curr_target_verts_z=t_verts_z.copy(),
+        )
+
+    def begin_frame(self, scene: bpy.types.Scene, depsgraph: bpy.types.Depsgraph | None) -> None:
+        if self.mode == "RIGID" or not self.target_obj_name:
+            return
+        t_obj = scene.objects.get(self.target_obj_name)
+        if t_obj is None or t_obj.type != "MESH":
+            return
+        eval_t = t_obj.evaluated_get(depsgraph) if depsgraph is not None else t_obj
+        eval_mesh = eval_t.to_mesh()
+        try:
+            verts_z = _get_world_verts_from_mesh(eval_mesh, eval_t.matrix_world)
+        finally:
+            eval_t.to_mesh_clear()
+        if self.curr_target_verts_z is not None and self.curr_target_verts_z.shape == verts_z.shape:
+            self.prev_target_verts_z = self.curr_target_verts_z
+            self.curr_target_verts_z = verts_z
+        else:
+            self.prev_target_verts_z = verts_z.copy()
+            self.curr_target_verts_z = verts_z
+
+    def evaluate(
+        self,
+        obj: bpy.types.Object,
+        local_rest: np.ndarray,
+        model: ClothModel | TetModel,
+        substep_alpha: float = 1.0,
+    ) -> np.ndarray | None:
+        if len(self.pin_indices) == 0:
+            return None
+        if self.mode == "DIRECT_TARGET" and self.curr_target_verts_z is not None:
+            pv = self.prev_target_verts_z if self.prev_target_verts_z is not None else self.curr_target_verts_z
+            tv = pv + np.float32(substep_alpha) * (self.curr_target_verts_z - pv)
+            return blender_to_nedo(tv[self.orig_vert_ids])
+        if (
+            self.mode == "SURFACE_TARGET"
+            and self.curr_target_verts_z is not None
+            and self.bind_tris is not None
+            and self.bind_bary is not None
+            and self.bind_local_off is not None
+        ):
+            pv = self.prev_target_verts_z if self.prev_target_verts_z is not None else self.curr_target_verts_z
+            tv = pv + np.float32(substep_alpha) * (self.curr_target_verts_z - pv)
+            a = tv[self.bind_tris[:, 0]]
+            b = tv[self.bind_tris[:, 1]]
+            c = tv[self.bind_tris[:, 2]]
+            base = (
+                self.bind_bary[:, 0:1] * a
+                + self.bind_bary[:, 1:2] * b
+                + self.bind_bary[:, 2:3] * c
+            )
+            out_z = np.empty_like(base)
+            for i in range(len(base)):
+                frame = _tri_frame(a[i], b[i], c[i])
+                out_z[i] = base[i] + frame @ self.bind_local_off[i]
+            return blender_to_nedo(out_z)
+
+        return evaluate_pin_targets(
+            obj, local_rest, model, self.pin_indices, init_matrix_world_inv=self.init_world_inv
+        )
 
 
 def evaluate_pin_targets(
@@ -391,16 +699,90 @@ def evaluate_pin_targets(
     local_rest: np.ndarray,
     model: ClothModel | TetModel,
     pin_indices: np.ndarray,
+    init_matrix_world_inv: np.ndarray | None = None,
 ) -> np.ndarray | None:
     """Evaluate current world-space Y-up targets for pinned vertices (follows object transform)."""
     if len(pin_indices) == 0:
         return None
-    if isinstance(model, TetModel):
-        # Tet cage pinned nodes move with object transform delta relative to initial rest
-        return model.rest[pin_indices].copy()
     mat = np.array(obj.matrix_world, dtype=np.float32)
-    world_z = (local_rest[pin_indices] @ mat[:3, :3].T) + mat[:3, 3]
+    if isinstance(model, TetModel):
+        if init_matrix_world_inv is None:
+            return model.rest[pin_indices].copy()
+        world_init_z = nedo_to_blender(model.rest[pin_indices])
+        local_z = (world_init_z @ init_matrix_world_inv[:3, :3].T) + init_matrix_world_inv[:3, 3]
+        world_z = (local_z @ mat[:3, :3].T) + mat[:3, 3]
+        return blender_to_nedo(world_z)
+    orig_ids = model.vertex_perm[pin_indices] if model.vertex_perm is not None else pin_indices
+    world_z = (local_rest[orig_ids] @ mat[:3, :3].T) + mat[:3, 3]
     return blender_to_nedo(world_z)
+
+
+def sync_torn_faces_to_object(
+    obj: bpy.types.Object,
+    active_faces: np.ndarray,
+    tri_to_poly: np.ndarray,
+    face_perm: np.ndarray | None = None,
+) -> None:
+    """Hide torn cloth triangles visually via a BOOLEAN face attribute + Geometry Nodes Delete Geometry."""
+    mesh = obj.data
+    n_poly = len(mesh.polygons)
+    if n_poly == 0 or len(active_faces) == 0 or len(tri_to_poly) != len(active_faces):
+        return
+
+    torn_tri = ~active_faces
+    if face_perm is not None:
+        torn_orig = np.zeros(len(active_faces), dtype=bool)
+        torn_orig[face_perm] = torn_tri
+    else:
+        torn_orig = torn_tri
+
+    poly_torn = np.zeros(n_poly, dtype=bool)
+    if np.any(torn_orig):
+        np.logical_or.at(poly_torn, tri_to_poly, torn_orig)
+
+    attr = mesh.attributes.get("nedo_torn")
+    if attr is None or attr.domain != "FACE" or attr.data_type != "BOOLEAN":
+        if attr is not None:
+            mesh.attributes.remove(attr)
+        attr = mesh.attributes.new(name="nedo_torn", type="BOOLEAN", domain="FACE")
+    attr.data.foreach_set("value", poly_torn.tolist())
+
+    mod = obj.modifiers.get("NeDO_TearMask")
+    if mod is None or mod.type != "NODES":
+        mod = obj.modifiers.new(name="NeDO_TearMask", type="NODES")
+    if mod.node_group is None:
+        ng = bpy.data.node_groups.get("NeDO_TearMask_Tree")
+        if ng is None:
+            ng = bpy.data.node_groups.new("NeDO_TearMask_Tree", "GeometryNodeTree")
+            ng.interface.new_socket(name="Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+            ng.interface.new_socket(name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+            gin = ng.nodes.new("NodeGroupInput")
+            gout = ng.nodes.new("NodeGroupOutput")
+            del_n = ng.nodes.new("GeometryNodeDeleteGeometry")
+            del_n.domain = "FACE"
+            del_n.mode = "ALL"
+            attr_n = ng.nodes.new("GeometryNodeInputNamedAttribute")
+            attr_n.data_type = "BOOLEAN"
+            attr_n.inputs["Name"].default_value = "nedo_torn"
+            ng.links.new(gin.outputs["Geometry"], del_n.inputs["Geometry"])
+            attr_out = next(
+                (o for o in attr_n.outputs if o.enabled and o.name == "Attribute"),
+                attr_n.outputs[0],
+            )
+            ng.links.new(attr_out, del_n.inputs["Selection"])
+            ng.links.new(del_n.outputs["Geometry"], gout.inputs["Geometry"])
+        mod.node_group = ng
+    mesh.update()
+
+
+def clear_torn_faces_on_object(obj: bpy.types.Object) -> None:
+    """Reset nedo_torn attribute and remove NeDO_TearMask modifier."""
+    mod = obj.modifiers.get("NeDO_TearMask")
+    if mod is not None:
+        obj.modifiers.remove(mod)
+    attr = obj.data.attributes.get("nedo_torn")
+    if attr is not None and attr.domain == "FACE" and attr.data_type == "BOOLEAN":
+        attr.data.foreach_set("value", [False] * len(obj.data.polygons))
 
 
 class ColliderManager:
@@ -538,3 +920,35 @@ class ColliderManager:
                     ) * np.float32(1.0 / 3.0)
 
         return out_pts, out_disp, out_nrm
+
+    def combined_mesh_substep(
+        self, prev_alpha: float, curr_alpha: float
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        """Return (prev_verts_y, curr_verts_y, tris) concatenated across all active colliders."""
+        if not self._frame_data:
+            return None
+        prev_parts: list[np.ndarray] = []
+        curr_parts: list[np.ndarray] = []
+        tri_parts: list[np.ndarray] = []
+        v_off = 0
+        for _name, prev_y, curr_y, tris, is_static, _bvh in self._frame_data:
+            if len(tris) == 0 or len(curr_y) == 0:
+                continue
+            if is_static:
+                pv = curr_y
+                cv = curr_y
+            else:
+                delta = curr_y - prev_y
+                pv = prev_y + np.float32(prev_alpha) * delta
+                cv = prev_y + np.float32(curr_alpha) * delta
+            prev_parts.append(pv)
+            curr_parts.append(cv)
+            tri_parts.append(tris + v_off)
+            v_off += len(curr_y)
+        if not tri_parts:
+            return None
+        return (
+            np.ascontiguousarray(np.concatenate(prev_parts, axis=0), dtype=np.float32),
+            np.ascontiguousarray(np.concatenate(curr_parts, axis=0), dtype=np.float32),
+            np.ascontiguousarray(np.concatenate(tri_parts, axis=0), dtype=np.int32),
+        )

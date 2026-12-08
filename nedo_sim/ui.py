@@ -72,6 +72,7 @@ class VIEW3D_PT_nedo_main(bpy.types.Panel):
         row.operator("nedo.reset_sim", text="", icon="LOOP_BACK")
 
         # Bake row
+        sim_box.prop(s_props, "bake_mode", text="Bake")
         row = sim_box.row(align=True)
         row.prop(s_props, "bake_start", text="Start")
         row.prop(s_props, "bake_end", text="End")
@@ -124,6 +125,7 @@ class VIEW3D_PT_nedo_main(bpy.types.Panel):
                     col.prop(o_props, "tri_ke")
                     col.prop(o_props, "tri_ka")
                     col.prop(o_props, "edge_ke")
+                    col.prop(o_props, "preserve_rest_angles")
                     col.separator()
                     col.prop(o_props, "friction")
                     col.prop(o_props, "cloth_friction")
@@ -133,6 +135,18 @@ class VIEW3D_PT_nedo_main(bpy.types.Panel):
                     col.prop(o_props, "young_modulus")
                     col.prop(o_props, "poisson_ratio")
                     col.prop(o_props, "friction")
+                col.separator()
+                col.prop(o_props, "pin_target_object")
+                col.prop(o_props, "pin_mode")
+                if o_props.pin_mode == "ATTACH":
+                    col.prop(o_props, "attachment_stiffness")
+                col.separator()
+                col.prop_search(o_props, "stiffness_group", obj, "vertex_groups")
+                col.prop_search(o_props, "density_group", obj, "vertex_groups")
+                if o_props.role == "CLOTH":
+                    col.prop_search(o_props, "bending_group", obj, "vertex_groups")
+                if o_props.stiffness_group or o_props.density_group or o_props.bending_group:
+                    col.prop(o_props, "weight_min_scale")
 
         # 2. Physics & Wind
         p_box = layout.box()
@@ -174,7 +188,11 @@ class VIEW3D_PT_nedo_main(bpy.types.Panel):
             sub.prop(s_props, "dat_gamma")
             sub.prop(s_props, "filter_rings")
             sub.prop(s_props, "reuse_contacts")
+            col.separator()
+            col.prop(s_props, "enable_joint_body_dat")
             col.prop(s_props, "friction_eps")
+            if s_props.bake_mode == "POINT_CACHE":
+                col.prop(s_props, "cache_dir")
 
         # 4. Stitching, Plasticity & Tearing
         if obj and obj.type == "MESH" and obj.nedo_obj.role in ("CLOTH", "SOFTBODY"):

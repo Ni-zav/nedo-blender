@@ -18,7 +18,7 @@ Everything you need for 90% of simulations is right at the top of the **NeDO** s
    - **Play Live**: Real-time interactive simulation right in the viewport. You can move colliders or pinned cloth while it runs!
    - **Step 1 Frame (`▶|`)**: Advance one frame at a time.
    - **Reset (`↺`)**: Stop live playback and restore all meshes to their rest positions.
-   - **Bake Timeline**: Simulates `Start..End` and writes clean animated **Shape Keys** (`NeDO_F0001`, ...) so timeline scrubbing runs at 120 FPS and renders seamlessly in Cycles/Eevee.
+   - **Bake Timeline**: Simulates `Start..End` with interactive progress feedback (`ESC` to cancel) and writes either a compact **Point Cache (`.pc2`)** with a non-destructive `NeDO_Cache` modifier (`MESH_CACHE`) or classic animated **Shape Keys** (`NeDO_F0001`, ...).
    - **Demo Buttons**: One-click **Cloth**, **2-Layer**, and **Soft Body** test scenes.
 
 ---
@@ -28,8 +28,10 @@ Everything you need for 90% of simulations is right at the top of the **NeDO** s
 Click **`▸ Advanced`** to unlock full solver control:
 
 ### 1. Material & Elasticity
-- **Cloth**: `Density (kg/m²)`, `Stretch Stiffness (tri_ke)`, `Area Stiffness (tri_ka)`, `Bending Stiffness (edge_ke)`, `Body Friction`, `Self Friction`.
+- **Cloth**: `Density (kg/m²)`, `Stretch Stiffness (tri_ke)`, `Area Stiffness (tri_ka)`, `Bending Stiffness (edge_ke)`, `Preserve Rest Shape` (keeps non-flat rest dihedral angles), `Body Friction`, `Self Friction`.
 - **Soft Body**: `Tet Cage Resolution` (2–12; 4–6 is fast and smooth), `Density (kg/m³)`, `Young's Modulus (Pa)`, `Poisson Ratio` (0.0–0.49).
+- **Pin Target & Soft Attach**: Bind pinned vertices to an external animated/armature-deformed mesh (`Pin Target`) and choose between `Hard Pin` or spring-based `Soft Attach` (`Attach Stiffness`).
+- **Vertex Group Maps**: Paint `Stiffness Map`, `Density Map`, and `Bending Map` Vertex Groups to vary stiffness, mass, or bending rigidity smoothly across a garment or soft body.
 
 ### 2. Physics & Wind
 - **Sync with Timeline**: Steps NeDO automatically when scrubbing/playing Blender's timeline (resets on `frame_start`).
@@ -39,20 +41,22 @@ Click **`▸ Advanced`** to unlock full solver control:
 
 ### 3. Collision & DAT (Penetration-Free Contact)
 - **Body Contact Thickness & Stiffness**: Distance margin and penalty stiffness against Collider meshes.
-- **Self-Collision**: Enables spatial-hash Vertex-Triangle (VT) and Edge-Edge (EE) self-collision.
-- **Penetration-Free DAT**: Enables Divide-and-Truncate (DAT) step truncation to prevent cloth layers from passing through each other.
+- **Self-Collision**: Enables spatial-hash Vertex-Triangle (VT) and Edge-Edge (EE) collision across Cloth↔Cloth, SoftBody↔SoftBody, and Cloth↔SoftBody meshes while preserving each object's own material settings.
+- **Penetration-Free DAT**: Enables Divide-and-Truncate (DAT) step truncation to prevent layers from passing through each other.
+- **Joint Body DAT**: Jointly truncates fast-moving animated colliders against cloth (`JointBodyDAT`) and applies cross-contact forces to prevent tunneling.
 - **Broad-Phase Radius / DAT Gamma / Filter Rings / Reuse Contacts**: Fine-tune contact query radius, truncation safety factor (`0.85`), topological k-ring exclusion (`2`), and snapshot reuse.
+- **Cache Folder**: Optional output directory when `Bake Mode` is `Point Cache (.pc2)`.
 
 ### 4. Stitching, Plasticity & Tearing
-- **Stitch Stiffness**: Any **loose edges** (edges not belonging to a face, just like Blender's Cloth Sewing) automatically act as NeDO sewing/stitching springs!
-- **Enable Plasticity**: Permanently blends the rest shape (`Dm⁻¹`) when deformation strain exceeds `Yield Strain`, controlled by `Plastic Flow Rate`.
-- **Enable Tearing / Fracture**: Deactivates cloth triangles whose edge stretch exceeds `Tear Stretch Ratio`.
+- **Stitch Stiffness**: Any **loose edges** (edges not belonging to a face, just like Blender's Cloth Sewing) automatically act as NeDO sewing/stitching springs with stitch-aware contact exclusion!
+- **Enable Plasticity**: Permanently yields rest shapes (`dm_inv_runtime` for both Soft Body and Cloth stretch, plus dihedral `rest_angles_runtime` creases for Cloth) beyond `Yield Strain`, controlled by `Plastic Flow Rate`.
+- **Enable Tearing / Fracture**: Deactivates cloth triangles whose edge stretch exceeds `Tear Stretch Ratio` and hides torn faces visually via a `nedo_torn` face attribute + `NeDO_TearMask` Geometry Nodes modifier.
 
 ### 5. Neural Solver & Engine
 - **Solver Iterations**: Number of NeDO neural iterations per substep (`5–8` for fast cloth, `10–20` for stiff/volumetric precision).
 - **Initialization**: `Adaptive` (NeDO default), `Inertial`, or `Gravity`.
 - **Compute Backend**: `Auto (Native C99 + BLAS)` or `Pure NumPy`.
-- **Custom Weights (`.npz` / `.pt`)**: Drop in any future official or custom-trained NeDO PyTorch `.pt` checkpoint directly — no PyTorch installation needed!
+- **Custom Weights (`.npz`)**: Load non-executable `.npz` weight files verified with `allow_pickle=False`. Convert upstream `.pt` checkpoints offline via `python3 scripts/convert_weights.py`.
 - **Compile Native Accelerator**: One-click local compilation of `nedo_core.c` if running on a new OS/architecture.
 
 ### 6. Live Diagnostics

@@ -19,22 +19,45 @@
 #include <string.h>
 
 #ifdef __APPLE__
+#ifndef NEDO_FORCE_PORTABLE_BACKEND
 #define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
 #include <dispatch/dispatch.h>
-#include <pthread.h>
 #define NEDO_USE_ACCELERATE 1
 #define NEDO_USE_GCD 1
+#else
+#define NEDO_USE_ACCELERATE 0
+#define NEDO_USE_GCD 0
+#endif
+#include <pthread.h>
 #define NEDO_USE_PTHREAD 1
-#elif defined(__linux__)
+#define NEDO_USE_WIN32_TP 0
+#elif defined(_WIN32)
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#define NEDO_USE_ACCELERATE 0
+#define NEDO_USE_GCD 0
+#define NEDO_USE_PTHREAD 0
+#define NEDO_USE_WIN32_TP 1
+#elif defined(__linux__) || defined(__unix__)
 #include <pthread.h>
 #define NEDO_USE_ACCELERATE 0
 #define NEDO_USE_GCD 0
 #define NEDO_USE_PTHREAD 1
+#define NEDO_USE_WIN32_TP 0
 #else
 #define NEDO_USE_ACCELERATE 0
 #define NEDO_USE_GCD 0
 #define NEDO_USE_PTHREAD 0
+#define NEDO_USE_WIN32_TP 0
 #endif
 
 static inline int valid_idx(int32_t idx, int limit) {
@@ -163,7 +186,7 @@ NEDO_EXPORT void nedo_vertex_grad(
 /* =========================================================================
  * 2. Cloth 2D Neo-Hookean Stretching + Dihedral Bending Gradient
  * ========================================================================= */
-NEDO_EXPORT void nedo_cloth_elasticity_grad(
+NEDO_EXPORT void nedo_cloth_elasticity_grad_ex(
     int num_verts,
     const float *x,
     int num_faces,
@@ -176,9 +199,16 @@ NEDO_EXPORT void nedo_cloth_elasticity_grad(
     float mu,
     float bulk,
     float slope,
+    const float *face_mu,    /* nullable: per-face tri_ke */
+    const float *face_bulk,  /* nullable: per-face bulk */
+    const float *face_slope, /* nullable: per-face slope */
+    const float *rest_angle, /* nullable: per-hinge rest dihedral angle */
     float *grad
 ) {
     if (num_verts <= 0 || !x || !grad) return;
+    const float pi_f = 3.14159265358979323846f;
+    const float two_pi_f = 6.28318530717958647692f;
+
     for (int f = 0; f < num_faces; ++f) {
         float ar = area[f];
         if (ar <= 0.0f) continue;
@@ -187,6 +217,10 @@ NEDO_EXPORT void nedo_cloth_elasticity_grad(
         int i1 = faces[f * 3 + 1];
         int i2 = faces[f * 3 + 2];
         if (!valid_idx(i0, num_verts) || !valid_idx(i1, num_verts) || !valid_idx(i2, num_verts)) continue;
+
+        float f_mu = face_mu ? face_mu[f] : mu;
+        float f_bulk = face_bulk ? face_bulk[f] : bulk;
+        float f_slope = face_slope ? face_slope[f] : slope;
 
         const float *x0 = x + i0 * 3;
         const float *x1 = x + i1 * 3;
@@ -213,7 +247,7 @@ NEDO_EXPORT void nedo_cloth_elasticity_grad(
         cross3(f0, f1, cr);
         float det = dot3(cr, cr);
         float ratio = sqrtf(det > 1e-20f ? det : 1e-20f);
-        float deriv = (det < 1e-20f) ? slope : (bulk * (ratio - 1.0f) - mu) / (2.0f * ratio);
+        float deriv = (det < 1e-20f) ? f_slope : (f_bulk * (ratio - 1.0f) - f_mu) / (2.0f * ratio);
         float d2 = 2.0f * deriv;
 
         float f1xc[3], cxf0[3];
@@ -221,14 +255,14 @@ NEDO_EXPORT void nedo_cloth_elasticity_grad(
         cross3(cr, f0, cxf0);
 
         float p0[3] = {
-            ar * (mu * f0[0] + d2 * f1xc[0]),
-            ar * (mu * f0[1] + d2 * f1xc[1]),
-            ar * (mu * f0[2] + d2 * f1xc[2])
+            ar * (f_mu * f0[0] + d2 * f1xc[0]),
+            ar * (f_mu * f0[1] + d2 * f1xc[1]),
+            ar * (f_mu * f0[2] + d2 * f1xc[2])
         };
         float p1[3] = {
-            ar * (mu * f1[0] + d2 * cxf0[0]),
-            ar * (mu * f1[1] + d2 * cxf0[1]),
-            ar * (mu * f1[2] + d2 * cxf0[2])
+            ar * (f_mu * f1[0] + d2 * cxf0[0]),
+            ar * (f_mu * f1[1] + d2 * cxf0[1]),
+            ar * (f_mu * f1[2] + d2 * cxf0[2])
         };
 
         float g1[3] = {
@@ -303,10 +337,14 @@ NEDO_EXPORT void nedo_cloth_elasticity_grad(
         float cosine = dot3(n1, n2);
         float sine = dot3(tang, cr);
         float angle = atan2f(sine, cosine);
+        float theta0 = rest_angle ? rest_angle[h] : 0.0f;
+        float diff = angle - theta0;
+        if (diff > pi_f) diff -= two_pi_f;
+        else if (diff < -pi_f) diff += two_pi_f;
 
         float denom = cosine * cosine + sine * sine;
         if (denom < 1e-12f) denom = 1e-12f;
-        float scale = w * angle / denom;
+        float scale = w * diff / denom;
         float dc = -sine * scale;
         float ds = cosine * scale;
 
@@ -343,10 +381,32 @@ NEDO_EXPORT void nedo_cloth_elasticity_grad(
     }
 }
 
+NEDO_EXPORT void nedo_cloth_elasticity_grad(
+    int num_verts,
+    const float *x,
+    int num_faces,
+    const int32_t *faces,
+    const float *dm_inv,
+    const float *area,
+    int num_hinges,
+    const int32_t *hinges,
+    const float *bending_weight,
+    float mu,
+    float bulk,
+    float slope,
+    float *grad
+) {
+    nedo_cloth_elasticity_grad_ex(
+        num_verts, x, num_faces, faces, dm_inv, area,
+        num_hinges, hinges, bending_weight, mu, bulk, slope,
+        NULL, NULL, NULL, NULL, grad
+    );
+}
+
 /* =========================================================================
  * 3. Volumetric 3D Stable Neo-Hookean Tetrahedral Elasticity Gradient
  * ========================================================================= */
-NEDO_EXPORT void nedo_tet_elasticity_grad(
+NEDO_EXPORT void nedo_tet_elasticity_grad_ex(
     int num_verts,
     const float *x,
     int num_tets,
@@ -355,10 +415,12 @@ NEDO_EXPORT void nedo_tet_elasticity_grad(
     const float *volume,
     float mu,
     float lam,
+    const float *stiffness_scale, /* nullable */
+    const float *tet_mu,          /* nullable */
+    const float *tet_lam,         /* nullable */
     float *grad
 ) {
     if (num_verts <= 0 || !x || !grad) return;
-    float shift = 1.0f + mu / (lam > 1e-8f ? lam : 1e-8f);
     for (int t = 0; t < num_tets; ++t) {
         int i0 = tets[t * 4 + 0];
         int i1 = tets[t * 4 + 1];
@@ -366,6 +428,11 @@ NEDO_EXPORT void nedo_tet_elasticity_grad(
         int i3 = tets[t * 4 + 3];
         if (!valid_idx(i0, num_verts) || !valid_idx(i1, num_verts) ||
             !valid_idx(i2, num_verts) || !valid_idx(i3, num_verts)) continue;
+
+        float sc = stiffness_scale ? stiffness_scale[t] : 1.0f;
+        float mu_t = (tet_mu ? tet_mu[t] : mu) * sc;
+        float lam_t = (tet_lam ? tet_lam[t] : lam) * sc;
+        float shift = 1.0f + mu_t / (lam_t > 1e-8f ? lam_t : 1e-8f);
 
         const float *x0 = x + i0 * 3;
         const float *x1 = x + i1 * 3;
@@ -395,14 +462,14 @@ NEDO_EXPORT void nedo_tet_elasticity_grad(
         cross3(f2, f0, c1);
         cross3(f0, f1, c2);
 
-        float pressure = lam * (dot3(f0, c0) - shift);
+        float pressure = lam_t * (dot3(f0, c0) - shift);
         float vol = volume[t];
 
         float s[3][3];
         for (int r = 0; r < 3; ++r) {
-            s[r][0] = vol * (mu * f0[r] + pressure * c0[r]);
-            s[r][1] = vol * (mu * f1[r] + pressure * c1[r]);
-            s[r][2] = vol * (mu * f2[r] + pressure * c2[r]);
+            s[r][0] = vol * (mu_t * f0[r] + pressure * c0[r]);
+            s[r][1] = vol * (mu_t * f1[r] + pressure * c1[r]);
+            s[r][2] = vol * (mu_t * f2[r] + pressure * c2[r]);
         }
 
         float gj[3], gk[3], gl[3];
@@ -424,6 +491,23 @@ NEDO_EXPORT void nedo_tet_elasticity_grad(
             g3[r] += gl[r];
         }
     }
+}
+
+NEDO_EXPORT void nedo_tet_elasticity_grad(
+    int num_verts,
+    const float *x,
+    int num_tets,
+    const int32_t *tets,
+    const float *dm_inv,
+    const float *volume,
+    float mu,
+    float lam,
+    float *grad
+) {
+    nedo_tet_elasticity_grad_ex(
+        num_verts, x, num_tets, tets, dm_inv, volume,
+        mu, lam, NULL, NULL, NULL, grad
+    );
 }
 
 /* =========================================================================
@@ -1083,20 +1167,292 @@ NEDO_EXPORT int nedo_dat_project(
 /* =========================================================================
  * 5. Multi-Threaded Neural Network Forward Pass (113K-param LearnedOptimizer)
  * ========================================================================= */
+#define NEDO_MAX_WORKERS 8
+
+typedef void (*nedo_range_fn)(int start, int end, void *ctx);
+
+#if NEDO_USE_GCD
+
+static void nedo_parallel_for(int n_total, int min_par, nedo_range_fn fn, void *ctx) {
+    if (n_total <= 0) return;
+    if (n_total >= min_par) {
+        const int chunks = NEDO_MAX_WORKERS;
+        int per = (n_total + chunks - 1) / chunks;
+        dispatch_apply((size_t)chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t c) {
+            int s = (int)c * per;
+            int e = s + per;
+            if (e > n_total) e = n_total;
+            if (s < e) fn(s, e, ctx);
+        });
+    } else {
+        fn(0, n_total, ctx);
+    }
+}
+
+#elif NEDO_USE_WIN32_TP
+
+typedef struct {
+    nedo_range_fn fn;
+    void *ctx;
+    int start;
+    int end;
+} NedoWinTask;
+
+static VOID CALLBACK nedo_win_tp_cb(PTP_CALLBACK_INSTANCE inst, PVOID param, PTP_WORK work) {
+    (void)inst;
+    (void)work;
+    NedoWinTask *t = (NedoWinTask *)param;
+    if (t->start < t->end) {
+        t->fn(t->start, t->end, t->ctx);
+    }
+}
+
+static void nedo_parallel_for(int n_total, int min_par, nedo_range_fn fn, void *ctx) {
+    if (n_total <= 0) return;
+    if (n_total < min_par) {
+        fn(0, n_total, ctx);
+        return;
+    }
+    const int chunks = NEDO_MAX_WORKERS;
+    int per = (n_total + chunks - 1) / chunks;
+    NedoWinTask tasks[NEDO_MAX_WORKERS];
+    PTP_WORK works[NEDO_MAX_WORKERS];
+    int spawned = 0;
+    for (int c = 1; c < chunks; ++c) {
+        int s = c * per;
+        int e = s + per;
+        if (e > n_total) e = n_total;
+        if (s >= e) break;
+        tasks[spawned].fn = fn;
+        tasks[spawned].ctx = ctx;
+        tasks[spawned].start = s;
+        tasks[spawned].end = e;
+        works[spawned] = CreateThreadpoolWork(nedo_win_tp_cb, &tasks[spawned], NULL);
+        if (works[spawned]) {
+            SubmitThreadpoolWork(works[spawned]);
+            spawned++;
+        } else {
+            fn(s, e, ctx);
+        }
+    }
+    int e0 = per < n_total ? per : n_total;
+    if (0 < e0) fn(0, e0, ctx);
+    for (int c = 0; c < spawned; ++c) {
+        WaitForThreadpoolWorkCallbacks(works[c], FALSE);
+        CloseThreadpoolWork(works[c]);
+    }
+}
+
+#elif NEDO_USE_PTHREAD
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv_work;
+    pthread_cond_t cv_done;
+    pthread_t threads[NEDO_MAX_WORKERS - 1];
+    int initialized;
+    int active;
+    int shutdown;
+    uint64_t epoch;
+    int n_total;
+    int per_chunk;
+    int remaining;
+    nedo_range_fn fn;
+    void *ctx;
+} NedoThreadPool;
+
+static NedoThreadPool g_pool = {
+    .mu = PTHREAD_MUTEX_INITIALIZER,
+    .cv_work = PTHREAD_COND_INITIALIZER,
+    .cv_done = PTHREAD_COND_INITIALIZER,
+    .initialized = 0,
+    .active = 0,
+    .shutdown = 0,
+    .epoch = 0,
+};
+
+static void *nedo_pool_worker(void *arg) {
+    int worker_id = (int)(intptr_t)arg; /* 1 .. NEDO_MAX_WORKERS - 1 */
+    uint64_t seen_epoch = 0;
+    pthread_mutex_lock(&g_pool.mu);
+    for (;;) {
+        while (!g_pool.shutdown && g_pool.epoch == seen_epoch) {
+            pthread_cond_wait(&g_pool.cv_work, &g_pool.mu);
+        }
+        if (g_pool.shutdown) break;
+        seen_epoch = g_pool.epoch;
+        int s = worker_id * g_pool.per_chunk;
+        int e = s + g_pool.per_chunk;
+        if (e > g_pool.n_total) e = g_pool.n_total;
+        nedo_range_fn fn = g_pool.fn;
+        void *ctx = g_pool.ctx;
+        pthread_mutex_unlock(&g_pool.mu);
+
+        if (s < e) fn(s, e, ctx);
+
+        pthread_mutex_lock(&g_pool.mu);
+        g_pool.remaining--;
+        if (g_pool.remaining == 0) {
+            pthread_cond_signal(&g_pool.cv_done);
+        }
+    }
+    pthread_mutex_unlock(&g_pool.mu);
+    return NULL;
+}
+
+static void nedo_pool_init_locked(void) {
+    if (g_pool.initialized) return;
+    g_pool.initialized = 1;
+    g_pool.shutdown = 0;
+    int created = 0;
+    for (int i = 0; i < NEDO_MAX_WORKERS - 1; ++i) {
+        if (pthread_create(&g_pool.threads[i], NULL, nedo_pool_worker, (void *)(intptr_t)(i + 1)) == 0) {
+            created++;
+        } else {
+            break;
+        }
+    }
+    g_pool.active = created;
+}
+
+__attribute__((destructor))
+static void nedo_pool_destroy(void) {
+    pthread_mutex_lock(&g_pool.mu);
+    if (!g_pool.initialized || g_pool.active == 0) {
+        g_pool.initialized = 0;
+        pthread_mutex_unlock(&g_pool.mu);
+        return;
+    }
+    g_pool.shutdown = 1;
+    pthread_cond_broadcast(&g_pool.cv_work);
+    int n = g_pool.active;
+    pthread_mutex_unlock(&g_pool.mu);
+    for (int i = 0; i < n; ++i) {
+        pthread_join(g_pool.threads[i], NULL);
+    }
+    pthread_mutex_lock(&g_pool.mu);
+    g_pool.active = 0;
+    g_pool.initialized = 0;
+    pthread_mutex_unlock(&g_pool.mu);
+}
+
+static void nedo_parallel_for(int n_total, int min_par, nedo_range_fn fn, void *ctx) {
+    if (n_total <= 0) return;
+    if (n_total < min_par) {
+        fn(0, n_total, ctx);
+        return;
+    }
+    pthread_mutex_lock(&g_pool.mu);
+    nedo_pool_init_locked();
+    if (g_pool.active <= 0 || g_pool.remaining > 0) {
+        pthread_mutex_unlock(&g_pool.mu);
+        fn(0, n_total, ctx);
+        return;
+    }
+    int total_workers = g_pool.active + 1;
+    int per = (n_total + total_workers - 1) / total_workers;
+    g_pool.n_total = n_total;
+    g_pool.per_chunk = per;
+    g_pool.fn = fn;
+    g_pool.ctx = ctx;
+    g_pool.remaining = g_pool.active;
+    g_pool.epoch++;
+    pthread_cond_broadcast(&g_pool.cv_work);
+    pthread_mutex_unlock(&g_pool.mu);
+
+    int e0 = per < n_total ? per : n_total;
+    if (0 < e0) fn(0, e0, ctx);
+
+    pthread_mutex_lock(&g_pool.mu);
+    while (g_pool.remaining > 0) {
+        pthread_cond_wait(&g_pool.cv_done, &g_pool.mu);
+    }
+    pthread_mutex_unlock(&g_pool.mu);
+}
+
+#else
+
+static void nedo_parallel_for(int n_total, int min_par, nedo_range_fn fn, void *ctx) {
+    (void)min_par;
+    if (n_total > 0) fn(0, n_total, ctx);
+}
+
+#endif
+
+#if !NEDO_USE_ACCELERATE
+typedef struct {
+    int N;
+    int K;
+    const float *A;
+    const float *B;
+    float *C;
+} SgemmCtx;
+
+static void sgemm_rows_tiled(int start, int end, void *vctx) {
+    const SgemmCtx *ctx = (const SgemmCtx *)vctx;
+    const int N = ctx->N;
+    const int K = ctx->K;
+    const float *A = ctx->A;
+    const float *B = ctx->B;
+    float *C = ctx->C;
+
+    const int KC = 64;
+    const int NC = 64;
+
+    for (int i = start; i < end; ++i) {
+        memset(C + (size_t)i * N, 0, (size_t)N * sizeof(float));
+    }
+
+    for (int k0 = 0; k0 < K; k0 += KC) {
+        int k1 = k0 + KC; if (k1 > K) k1 = K;
+        for (int j0 = 0; j0 < N; j0 += NC) {
+            int j1 = j0 + NC; if (j1 > N) j1 = N;
+            int jlen = j1 - j0;
+            int i = start;
+            for (; i + 3 < end; i += 4) {
+                const float *a0 = A + (size_t)(i + 0) * K;
+                const float *a1 = A + (size_t)(i + 1) * K;
+                const float *a2 = A + (size_t)(i + 2) * K;
+                const float *a3 = A + (size_t)(i + 3) * K;
+                float *c0 = C + (size_t)(i + 0) * N + j0;
+                float *c1 = C + (size_t)(i + 1) * N + j0;
+                float *c2 = C + (size_t)(i + 2) * N + j0;
+                float *c3 = C + (size_t)(i + 3) * N + j0;
+                for (int k = k0; k < k1; ++k) {
+                    const float *bk = B + (size_t)k * N + j0;
+                    float x0 = a0[k], x1 = a1[k], x2 = a2[k], x3 = a3[k];
+                    for (int jj = 0; jj < jlen; ++jj) {
+                        float bv = bk[jj];
+                        c0[jj] += x0 * bv;
+                        c1[jj] += x1 * bv;
+                        c2[jj] += x2 * bv;
+                        c3[jj] += x3 * bv;
+                    }
+                }
+            }
+            for (; i < end; ++i) {
+                const float *ai = A + (size_t)i * K;
+                float *ci = C + (size_t)i * N + j0;
+                for (int k = k0; k < k1; ++k) {
+                    const float *bk = B + (size_t)k * N + j0;
+                    float aik = ai[k];
+                    for (int jj = 0; jj < jlen; ++jj) {
+                        ci[jj] += aik * bk[jj];
+                    }
+                }
+            }
+        }
+    }
+}
+#endif
+
 static void sgemm_nn(int M, int N, int K, const float *A, const float *B, float *C) {
 #if NEDO_USE_ACCELERATE
     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, M, N, K, 1.0f, A, K, B, N, 0.0f, C, N);
 #else
-    memset(C, 0, (size_t)M * (size_t)N * sizeof(float));
-    for (int i = 0; i < M; ++i) {
-        const float *ai = A + (size_t)i * K;
-        float *ci = C + (size_t)i * N;
-        for (int k = 0; k < K; ++k) {
-            float aik = ai[k];
-            const float *bk = B + (size_t)k * N;
-            for (int j = 0; j < N; ++j) ci[j] += aik * bk[j];
-        }
-    }
+    SgemmCtx ctx = { N, K, A, B, C };
+    int min_par = ((size_t)M * (size_t)N * (size_t)K >= 65536u) ? 256 : (M + 1);
+    nedo_parallel_for(M, min_par, sgemm_rows_tiled, &ctx);
 #endif
 }
 
@@ -1108,7 +1464,17 @@ static inline float silu_f(float v) {
 
 #if NEDO_USE_PTHREAD
 static pthread_mutex_t g_nn_mutex = PTHREAD_MUTEX_INITIALIZER;
+#define NEDO_NN_LOCK() pthread_mutex_lock(&g_nn_mutex)
+#define NEDO_NN_UNLOCK() pthread_mutex_unlock(&g_nn_mutex)
+#elif NEDO_USE_WIN32_TP
+static SRWLOCK g_nn_lock = SRWLOCK_INIT;
+#define NEDO_NN_LOCK() AcquireSRWLockExclusive(&g_nn_lock)
+#define NEDO_NN_UNLOCK() ReleaseSRWLockExclusive(&g_nn_lock)
+#else
+#define NEDO_NN_LOCK() ((void)0)
+#define NEDO_NN_UNLOCK() ((void)0)
 #endif
+
 static float *g_scratch = NULL;
 static size_t g_scratch_cap = 0;
 
@@ -1190,34 +1556,138 @@ static void layer_norm_range(
     }
 }
 
-#if NEDO_USE_GCD
-#define NEDO_PAR_FOR(N_TOTAL, S_VAR, E_VAR, ...) \
-    do { \
-        int _n_tot = (N_TOTAL); \
-        if (_n_tot >= 1024) { \
-            const int _chunks = 8; \
-            int _per = (_n_tot + _chunks - 1) / _chunks; \
-            dispatch_apply((size_t)_chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t _c) { \
-                int S_VAR = (int)_c * _per; \
-                int E_VAR = S_VAR + _per; \
-                if (E_VAR > _n_tot) E_VAR = _n_tot; \
-                if (S_VAR < E_VAR) { __VA_ARGS__ } \
-            }); \
-        } else { \
-            int S_VAR = 0, E_VAR = _n_tot; \
-            __VA_ARGS__ \
-        } \
-    } while (0)
-#else
-#define NEDO_PAR_FOR(N_TOTAL, S_VAR, E_VAR, ...) \
-    do { \
-        int S_VAR = 0, E_VAR = (N_TOTAL); \
-        __VA_ARGS__ \
-    } while (0)
-#endif
+typedef struct {
+    const float *raw_grad_out;
+    const float *last_grad;
+    const float *last_update;
+    const uint8_t *pinned;
+    float inv_grms;
+    float inv_uscale[3];
+    float *feat;
+} BuildFeatCtx;
 
-NEDO_EXPORT int nedo_network_forward_d1(
-    int N, int W,
+static void build_feat_worker(int s, int e, void *vctx) {
+    const BuildFeatCtx *ctx = (const BuildFeatCtx *)vctx;
+    for (int i = s; i < e; ++i) {
+        float *f = ctx->feat + (size_t)i * 9;
+        int is_pin = ctx->pinned[i] ? 1 : 0;
+        for (int c = 0; c < 3; ++c) {
+            float rg = ctx->raw_grad_out[i * 3 + c];
+            float lg = is_pin ? 0.0f : ctx->last_grad[i * 3 + c];
+            float lu = is_pin ? 0.0f : ctx->last_update[i * 3 + c];
+            f[c]     = 10.0f * tanhf((rg * ctx->inv_grms) * 0.1f);
+            f[3 + c] = 10.0f * tanhf((lg * ctx->inv_grms) * 0.1f);
+            f[6 + c] = 10.0f * tanhf((lu * ctx->inv_uscale[c]) * 0.1f);
+        }
+    }
+}
+
+typedef struct {
+    int W;
+    float *data;
+    const float *bias;
+    float *tmp;
+} ActBiasCtx;
+
+static void silu_worker(int s, int e, void *vctx) {
+    const ActBiasCtx *ctx = (const ActBiasCtx *)vctx;
+    silu_range(s, e, ctx->W, ctx->data, ctx->bias, ctx->tmp);
+}
+
+static void gelu_worker(int s, int e, void *vctx) {
+    const ActBiasCtx *ctx = (const ActBiasCtx *)vctx;
+    gelu_range(s, e, ctx->W, ctx->data, ctx->bias, ctx->tmp);
+}
+
+static void add_bias_worker(int s, int e, void *vctx) {
+    const ActBiasCtx *ctx = (const ActBiasCtx *)vctx;
+    int W = ctx->W;
+    for (int i = s; i < e; ++i) {
+        float *row = ctx->data + (size_t)i * W;
+        for (int j = 0; j < W; ++j) row[j] += ctx->bias[j];
+    }
+}
+
+typedef struct {
+    int W;
+    const float *in;
+    const float *gamma;
+    const float *beta;
+    float *out;
+} LayerNormCtx;
+
+static void layer_norm_worker(int s, int e, void *vctx) {
+    const LayerNormCtx *ctx = (const LayerNormCtx *)vctx;
+    layer_norm_range(s, e, ctx->W, ctx->in, ctx->gamma, ctx->beta, ctx->out);
+}
+
+typedef struct {
+    int N;
+    int W;
+    int num_edges_csr;
+    const int32_t *row_ptr;
+    const int32_t *neighbors;
+    const float *src;
+    float *dst;
+} CsrMeanCtx;
+
+static void csr_mean_worker(int s, int e, void *vctx) {
+    const CsrMeanCtx *ctx = (const CsrMeanCtx *)vctx;
+    int N = ctx->N, W = ctx->W, num_edges_csr = ctx->num_edges_csr;
+    for (int i = s; i < e; ++i) {
+        int start = ctx->row_ptr[i];
+        int end = ctx->row_ptr[i + 1];
+        if (start < 0) start = 0;
+        if (end > num_edges_csr) end = num_edges_csr;
+        float inv_deg = 1.0f / (float)(end > start ? (end - start) : 1);
+        float *dst = ctx->dst + (size_t)i * W;
+        memset(dst, 0, (size_t)W * sizeof(float));
+        for (int edge = start; edge < end; ++edge) {
+            int nb = ctx->neighbors[edge];
+            if (!valid_idx(nb, N)) continue;
+            const float *src = ctx->src + (size_t)nb * W;
+            for (int j = 0; j < W; ++j) dst[j] += src[j];
+        }
+        for (int j = 0; j < W; ++j) dst[j] *= inv_deg;
+    }
+}
+
+typedef struct {
+    int W;
+    float *h;
+    const float *add;
+    const float *bias;
+} ResAddCtx;
+
+static void res_add_worker(int s, int e, void *vctx) {
+    const ResAddCtx *ctx = (const ResAddCtx *)vctx;
+    int W = ctx->W;
+    for (int i = s; i < e; ++i) {
+        float *hi = ctx->h + (size_t)i * W;
+        const float *ai = ctx->add + (size_t)i * W;
+        for (int j = 0; j < W; ++j) hi[j] += ai[j] + ctx->bias[j];
+    }
+}
+
+typedef struct {
+    const float *dir_out;
+    const float *dir_b2;
+    float se[3];
+    float *update_out;
+} DirScaleCtx;
+
+static void dir_scale_worker(int s, int e, void *vctx) {
+    const DirScaleCtx *ctx = (const DirScaleCtx *)vctx;
+    for (int i = s; i < e; ++i) {
+        for (int c = 0; c < 3; ++c) {
+            float d = tanhf(ctx->dir_out[i * 3 + c] + ctx->dir_b2[c]);
+            ctx->update_out[i * 3 + c] = ctx->se[c] * d;
+        }
+    }
+}
+
+NEDO_EXPORT int nedo_network_forward_dn(
+    int N, int W, int depth,
     const float *grad_in,
     const float *last_grad,
     const float *last_update,
@@ -1227,11 +1697,11 @@ NEDO_EXPORT int nedo_network_forward_d1(
     const int32_t *row_ptr,
     const float *enc_w0, const float *enc_b0,
     const float *enc_w2, const float *enc_b2,
-    const float *b0_n1_w, const float *b0_n1_b,
-    const float *b0_proj_w, const float *b0_proj_b,
-    const float *b0_n2_w, const float *b0_n2_b,
-    const float *b0_mlp_w0, const float *b0_mlp_b0,
-    const float *b0_mlp_w2, const float *b0_mlp_b2,
+    const float *const *b_n1_w, const float *const *b_n1_b,
+    const float *const *b_proj_w, const float *const *b_proj_b,
+    const float *const *b_n2_w, const float *const *b_n2_b,
+    const float *const *b_mlp_w0, const float *const *b_mlp_b0,
+    const float *const *b_mlp_w2, const float *const *b_mlp_b2,
     const float *out_n_w, const float *out_n_b,
     const float *dir_w0, const float *dir_b0,
     const float *dir_w2, const float *dir_b2,
@@ -1241,17 +1711,27 @@ NEDO_EXPORT int nedo_network_forward_d1(
     float *update_out,
     float *log_scale_out
 ) {
-    if (N <= 0 || W <= 0 || W > 512 || !grad_in || !last_grad || !last_update ||
-        !log_scale_in || !pinned || !neighbors || !row_ptr || !raw_grad_out ||
-        !update_out || !log_scale_out) {
+    if (N <= 0 || W <= 0 || W > 512 || depth <= 0 || !grad_in || !last_grad || !last_update ||
+        !log_scale_in || !pinned || !neighbors || !row_ptr ||
+        !enc_w0 || !enc_b0 || !enc_w2 || !enc_b2 ||
+        !b_n1_w || !b_n1_b || !b_proj_w || !b_proj_b ||
+        !b_n2_w || !b_n2_b || !b_mlp_w0 || !b_mlp_b0 || !b_mlp_w2 || !b_mlp_b2 ||
+        !out_n_w || !out_n_b || !dir_w0 || !dir_b0 || !dir_w2 || !dir_b2 ||
+        !scl_w0 || !scl_b0 || !scl_w2 || !scl_b2 ||
+        !raw_grad_out || !update_out || !log_scale_out) {
         return -1;
+    }
+    for (int d = 0; d < depth; ++d) {
+        if (!b_n1_w[d] || !b_n1_b[d] || !b_proj_w[d] || !b_proj_b[d] ||
+            !b_n2_w[d] || !b_n2_b[d] || !b_mlp_w0[d] || !b_mlp_b0[d] ||
+            !b_mlp_w2[d] || !b_mlp_b2[d]) {
+            return -1;
+        }
     }
     const int num_edges_csr = row_ptr[N];
     if (num_edges_csr < 0) return -1;
 
-#if NEDO_USE_PTHREAD
-    pthread_mutex_lock(&g_nn_mutex);
-#endif
+    NEDO_NN_LOCK();
     const float tiny = 1.17549435e-38f;
     float peak = 0.0f;
     int free_verts = 0;
@@ -1298,9 +1778,7 @@ NEDO_EXPORT int nedo_network_forward_d1(
     /* Extra sz_4w slice for thread-safe vForce scratch */
     float *buf = ensure_scratch(sz_feat + sz_w * 3 + sz_4w * 2 + (size_t)N * 3 + (size_t)W * 2);
     if (!buf) {
-#if NEDO_USE_PTHREAD
-        pthread_mutex_unlock(&g_nn_mutex);
-#endif
+        NEDO_NN_UNLOCK();
         return -1;
     }
 
@@ -1314,82 +1792,52 @@ NEDO_EXPORT int nedo_network_forward_d1(
     float *pooled = dir_out + (size_t)N * 3;
     float *scl_mid = pooled + (size_t)W;
 
-    float iu0 = inv_uscale[0], iu1 = inv_uscale[1], iu2 = inv_uscale[2];
-    NEDO_PAR_FOR(N, s, e, {
-        float iu[3] = { iu0, iu1, iu2 };
-        for (int i = s; i < e; ++i) {
-            float *f = feat + (size_t)i * 9;
-            int is_pin = pinned[i] ? 1 : 0;
-            for (int c = 0; c < 3; ++c) {
-                float rg = raw_grad_out[i * 3 + c];
-                float lg = is_pin ? 0.0f : last_grad[i * 3 + c];
-                float lu = is_pin ? 0.0f : last_update[i * 3 + c];
-                f[c]     = 10.0f * tanhf((rg * inv_grms) * 0.1f);
-                f[3 + c] = 10.0f * tanhf((lg * inv_grms) * 0.1f);
-                f[6 + c] = 10.0f * tanhf((lu * iu[c]) * 0.1f);
-            }
-        }
-    });
+    BuildFeatCtx feat_ctx = {
+        raw_grad_out, last_grad, last_update, pinned, inv_grms,
+        { inv_uscale[0], inv_uscale[1], inv_uscale[2] }, feat
+    };
+    nedo_parallel_for(N, 1024, build_feat_worker, &feat_ctx);
 
     /* Input encoder */
     sgemm_nn(N, W, 9, feat, enc_w0, tmp1);
-    NEDO_PAR_FOR(N, s, e, { silu_range(s, e, W, tmp1, enc_b0, vforce_tmp); });
+    ActBiasCtx act_enc = { W, tmp1, enc_b0, vforce_tmp };
+    nedo_parallel_for(N, 1024, silu_worker, &act_enc);
     sgemm_nn(N, W, W, tmp1, enc_w2, h);
-    NEDO_PAR_FOR(N, s, e, {
-        for (int i = s; i < e; ++i) {
-            float *row = h + (size_t)i * W;
-            for (int j = 0; j < W; ++j) row[j] += enc_b2[j];
-        }
-    });
+    ActBiasCtx add_enc2 = { W, h, enc_b2, NULL };
+    nedo_parallel_for(N, 1024, add_bias_worker, &add_enc2);
 
-    /* Block 0: LayerNorm -> CSR Neighbor Mean -> Projection -> Residual */
-    NEDO_PAR_FOR(N, s, e, { layer_norm_range(s, e, W, h, b0_n1_w, b0_n1_b, tmp1); });
-    NEDO_PAR_FOR(N, s, e, {
-        for (int i = s; i < e; ++i) {
-            int start = row_ptr[i];
-            int end = row_ptr[i + 1];
-            if (start < 0) start = 0;
-            if (end > num_edges_csr) end = num_edges_csr;
-            float inv_deg = 1.0f / (float)(end > start ? (end - start) : 1);
-            float *dst = tmp2 + (size_t)i * W;
-            memset(dst, 0, (size_t)W * sizeof(float));
-            for (int edge = start; edge < end; ++edge) {
-                int nb = neighbors[edge];
-                if (!valid_idx(nb, N)) continue;
-                const float *src = tmp1 + (size_t)nb * W;
-                for (int j = 0; j < W; ++j) dst[j] += src[j];
-            }
-            for (int j = 0; j < W; ++j) dst[j] *= inv_deg;
-        }
-    });
-    sgemm_nn(N, W, W, tmp2, b0_proj_w, tmp1);
-    NEDO_PAR_FOR(N, s, e, {
-        for (int i = s; i < e; ++i) {
-            float *hi = h + (size_t)i * W;
-            const float *pi = tmp1 + (size_t)i * W;
-            for (int j = 0; j < W; ++j) hi[j] += pi[j] + b0_proj_b[j];
-        }
-    });
+    /* MeanGraphBlocks (depth >= 1) */
+    for (int d = 0; d < depth; ++d) {
+        LayerNormCtx ln1 = { W, h, b_n1_w[d], b_n1_b[d], tmp1 };
+        nedo_parallel_for(N, 1024, layer_norm_worker, &ln1);
 
-    /* Block 0 MLP */
-    NEDO_PAR_FOR(N, s, e, { layer_norm_range(s, e, W, h, b0_n2_w, b0_n2_b, tmp1); });
-    sgemm_nn(N, 4 * W, W, tmp1, b0_mlp_w0, mlp_mid);
-    NEDO_PAR_FOR(N, s, e, { gelu_range(s, e, 4 * W, mlp_mid, b0_mlp_b0, vforce_tmp); });
-    sgemm_nn(N, W, 4 * W, mlp_mid, b0_mlp_w2, tmp1);
-    NEDO_PAR_FOR(N, s, e, {
-        for (int i = s; i < e; ++i) {
-            float *hi = h + (size_t)i * W;
-            const float *mi = tmp1 + (size_t)i * W;
-            for (int j = 0; j < W; ++j) hi[j] += mi[j] + b0_mlp_b2[j];
-        }
-    });
+        CsrMeanCtx csr_ctx = { N, W, num_edges_csr, row_ptr, neighbors, tmp1, tmp2 };
+        nedo_parallel_for(N, 1024, csr_mean_worker, &csr_ctx);
+
+        sgemm_nn(N, W, W, tmp2, b_proj_w[d], tmp1);
+        ResAddCtx res_proj = { W, h, tmp1, b_proj_b[d] };
+        nedo_parallel_for(N, 1024, res_add_worker, &res_proj);
+
+        LayerNormCtx ln2 = { W, h, b_n2_w[d], b_n2_b[d], tmp1 };
+        nedo_parallel_for(N, 1024, layer_norm_worker, &ln2);
+
+        sgemm_nn(N, 4 * W, W, tmp1, b_mlp_w0[d], mlp_mid);
+        ActBiasCtx gelu_ctx = { 4 * W, mlp_mid, b_mlp_b0[d], vforce_tmp };
+        nedo_parallel_for(N, 1024, gelu_worker, &gelu_ctx);
+
+        sgemm_nn(N, W, 4 * W, mlp_mid, b_mlp_w2[d], tmp1);
+        ResAddCtx res_mlp = { W, h, tmp1, b_mlp_b2[d] };
+        nedo_parallel_for(N, 1024, res_add_worker, &res_mlp);
+    }
 
     /* Output LayerNorm */
-    NEDO_PAR_FOR(N, s, e, { layer_norm_range(s, e, W, h, out_n_w, out_n_b, tmp1); });
+    LayerNormCtx ln_out = { W, h, out_n_w, out_n_b, tmp1 };
+    nedo_parallel_for(N, 1024, layer_norm_worker, &ln_out);
 
     /* Direction head */
     sgemm_nn(N, W, W, tmp1, dir_w0, tmp2);
-    NEDO_PAR_FOR(N, s, e, { silu_range(s, e, W, tmp2, dir_b0, vforce_tmp); });
+    ActBiasCtx act_dir = { W, tmp2, dir_b0, vforce_tmp };
+    nedo_parallel_for(N, 1024, silu_worker, &act_dir);
     sgemm_nn(N, 3, W, tmp2, dir_w2, dir_out);
 
     /* Scale head on mean-pooled features */
@@ -1406,33 +1854,70 @@ NEDO_EXPORT int nedo_network_forward_d1(
 
     float ctrl_raw[3];
     sgemm_nn(1, 3, W, scl_mid, scl_w2, ctrl_raw);
-    float se0, se1, se2;
-    {
-        float scale_exp[3];
-        for (int c = 0; c < 3; ++c) {
-            float ctrl = 2.0f * tanhf((ctrl_raw[c] + scl_b2[c]) * 0.5f) - 1.0f;
-            float ls = log_scale_in[c] + ctrl;
-            if (ls < -20.0f) ls = -20.0f;
-            log_scale_out[c] = ls;
-            scale_exp[c] = expf(ls);
-        }
-        se0 = scale_exp[0]; se1 = scale_exp[1]; se2 = scale_exp[2];
+    DirScaleCtx ds_ctx;
+    ds_ctx.dir_out = dir_out;
+    ds_ctx.dir_b2 = dir_b2;
+    ds_ctx.update_out = update_out;
+    for (int c = 0; c < 3; ++c) {
+        float ctrl = 2.0f * tanhf((ctrl_raw[c] + scl_b2[c]) * 0.5f) - 1.0f;
+        float ls = log_scale_in[c] + ctrl;
+        if (ls < -20.0f) ls = -20.0f;
+        log_scale_out[c] = ls;
+        ds_ctx.se[c] = expf(ls);
     }
+    nedo_parallel_for(N, 1024, dir_scale_worker, &ds_ctx);
 
-    NEDO_PAR_FOR(N, s, e, {
-        float se[3] = { se0, se1, se2 };
-        for (int i = s; i < e; ++i) {
-            for (int c = 0; c < 3; ++c) {
-                float d = tanhf(dir_out[i * 3 + c] + dir_b2[c]);
-                update_out[i * 3 + c] = se[c] * d;
-            }
-        }
-    });
-
-#if NEDO_USE_PTHREAD
-    pthread_mutex_unlock(&g_nn_mutex);
-#endif
+    NEDO_NN_UNLOCK();
     return 0;
+}
+
+NEDO_EXPORT int nedo_network_forward_d1(
+    int N, int W,
+    const float *grad_in,
+    const float *last_grad,
+    const float *last_update,
+    const float *log_scale_in,
+    const uint8_t *pinned,
+    const int32_t *neighbors,
+    const int32_t *row_ptr,
+    const float *enc_w0, const float *enc_b0,
+    const float *enc_w2, const float *enc_b2,
+    const float *b0_n1_w, const float *b0_n1_b,
+    const float *b0_proj_w, const float *b0_proj_b,
+    const float *b0_n2_w, const float *b0_n2_b,
+    const float *b0_mlp_w0, const float *b0_mlp_b0,
+    const float *b0_mlp_w2, const float *b0_mlp_b2,
+    const float *out_n_w, const float *out_n_b,
+    const float *dir_w0, const float *dir_b0,
+    const float *dir_w2, const float *dir_b2,
+    const float *scl_w0, const float *scl_b0,
+    const float *scl_w2, const float *scl_b2,
+    float *raw_grad_out,
+    float *update_out,
+    float *log_scale_out
+) {
+    const float *n1_w[1] = { b0_n1_w };
+    const float *n1_b[1] = { b0_n1_b };
+    const float *proj_w[1] = { b0_proj_w };
+    const float *proj_b[1] = { b0_proj_b };
+    const float *n2_w[1] = { b0_n2_w };
+    const float *n2_b[1] = { b0_n2_b };
+    const float *mlp_w0[1] = { b0_mlp_w0 };
+    const float *mlp_b0[1] = { b0_mlp_b0 };
+    const float *mlp_w2[1] = { b0_mlp_w2 };
+    const float *mlp_b2[1] = { b0_mlp_b2 };
+    return nedo_network_forward_dn(
+        N, W, 1,
+        grad_in, last_grad, last_update, log_scale_in,
+        pinned, neighbors, row_ptr,
+        enc_w0, enc_b0, enc_w2, enc_b2,
+        n1_w, n1_b, proj_w, proj_b, n2_w, n2_b,
+        mlp_w0, mlp_b0, mlp_w2, mlp_b2,
+        out_n_w, out_n_b,
+        dir_w0, dir_b0, dir_w2, dir_b2,
+        scl_w0, scl_b0, scl_w2, scl_b2,
+        raw_grad_out, update_out, log_scale_out
+    );
 }
 
 NEDO_EXPORT const char *nedo_backend_info(void) {
@@ -1440,7 +1925,11 @@ NEDO_EXPORT const char *nedo_backend_info(void) {
     return "Native C99 + Accelerate BLAS + GCD Multi-Core";
 #elif NEDO_USE_ACCELERATE
     return "Native C99 + Apple Accelerate BLAS";
+#elif NEDO_USE_WIN32_TP
+    return "Native C99 + Win32 ThreadPool + Tiled GEMM";
+#elif NEDO_USE_PTHREAD
+    return "Native C99 + Pthread Multi-Core + Tiled GEMM";
 #else
-    return "Native C99";
+    return "Native C99 + Tiled GEMM";
 #endif
 }

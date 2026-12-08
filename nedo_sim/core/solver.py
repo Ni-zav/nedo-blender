@@ -11,11 +11,15 @@ import numpy as np
 from .collision import (
     ContactPairs,
     ContactSnapshot,
+    CoupledSurfaceContacts,
+    JointBodyDAT,
     cloth_contact_gradient_numpy,
     dat_project_numpy,
     detect_self_contacts_numpy,
 )
 from .energies import (
+    _wrap_pi,
+    attachment_gradient_numpy,
     cloth_bending_gradient_numpy,
     cloth_stretching_gradient_numpy,
     lame_parameters,
@@ -24,7 +28,7 @@ from .energies import (
     tet_elasticity_gradient_numpy,
     vertex_gradient_numpy,
 )
-from .geometry import ClothModel, TetModel
+from .geometry import ClothModel, TetModel, compute_dihedral_angles
 from .network import History, LearnedOptimizer, MeshGraph
 
 
@@ -62,6 +66,8 @@ class SimConfig:
 
     # Constraints
     stitch_stiffness: float = 10.0
+    attachment_stiffness: float = 500.0
+    preserve_rest_angles: bool = False
 
     # Plasticity & Tearing
     enable_plasticity: bool = False
@@ -73,6 +79,8 @@ class SimConfig:
     # Solver
     iterations: int = 8
     enable_dat: bool = True
+    enable_joint_body_dat: bool = False
+    joint_pair_contact_stiffness: float = 1000.0
     query_radius: float = 0.012
     dat_gamma: float = 0.85
     reuse_contacts: bool = True
@@ -87,6 +95,11 @@ class SimControl:
     body_points: np.ndarray | None = None        # (N, K, 3) or (N, 3) float32
     body_disp: np.ndarray | None = None          # (N, K, 3) or (N, 3) float32
     body_normals: np.ndarray | None = None       # (N, K, 3) or (N, 3) float32
+    attachment_ids: np.ndarray | None = None     # (A,) int32
+    attachment_targets: np.ndarray | None = None # (A, 3) float32
+    body_mesh_verts: np.ndarray | None = None    # (Nb, 3) float32 (target body mesh for JointBodyDAT)
+    body_mesh_prev_verts: np.ndarray | None = None  # (Nb, 3) float32
+    body_mesh_faces: np.ndarray | None = None    # (Fb, 3) int32
 
 
 @dataclass
@@ -99,6 +112,8 @@ class SimState:
     frame: int = 0
     active_faces: np.ndarray | None = None  # For tearing
     dm_inv_runtime: np.ndarray | None = None  # For plasticity
+    rest_angles_runtime: np.ndarray | None = None  # For cloth crease plasticity / rest angles
+    joint_body_dat: JointBodyDAT | None = None
     last_step_ms: float = 0.0
     max_edge_ratio: float = 1.0
 
@@ -159,13 +174,40 @@ class NedoSolver:
                 self.model.vertex_volume * cfg.tet_density, dtype=np.float32
             )
             self.bending_weight = np.empty(0, dtype=np.float32)
+            self._face_mu = None
+            self._face_bulk = None
+            self._face_slope = None
         else:
-            self.vertex_mass = np.ascontiguousarray(
-                self.model.vertex_area * cfg.density, dtype=np.float32
-            )
-            self.bending_weight = np.ascontiguousarray(
-                self.model.hinge_length * cfg.edge_ke, dtype=np.float32
-            )
+            vm = self.model.vertex_area * cfg.density
+            if self.model.vertex_density_scale is not None:
+                vm = vm * self.model.vertex_density_scale
+            self.vertex_mass = np.ascontiguousarray(vm, dtype=np.float32)
+
+            bw = self.model.hinge_length * cfg.edge_ke
+            if self.model.hinge_edge_ke_scale is not None:
+                bw = bw * self.model.hinge_edge_ke_scale
+            self.bending_weight = np.ascontiguousarray(bw, dtype=np.float32)
+
+            if self.model.face_tri_ke_scale is not None or self.model.face_tri_ka_scale is not None:
+                ke = (
+                    np.float32(cfg.tri_ke) * self.model.face_tri_ke_scale
+                    if self.model.face_tri_ke_scale is not None
+                    else np.full(len(self.model.faces), cfg.tri_ke, dtype=np.float32)
+                )
+                ka = (
+                    np.float32(cfg.tri_ka) * self.model.face_tri_ka_scale
+                    if self.model.face_tri_ka_scale is not None
+                    else np.full(len(self.model.faces), cfg.tri_ka, dtype=np.float32)
+                )
+                bulk = (ke + ka).astype(np.float32)
+                slope = ((bulk * np.float32(1e-10 - 1.0) - ke) / np.float32(2e-10)).astype(np.float32)
+                self._face_mu = np.ascontiguousarray(ke, dtype=np.float32)
+                self._face_bulk = np.ascontiguousarray(bulk, dtype=np.float32)
+                self._face_slope = np.ascontiguousarray(slope, dtype=np.float32)
+            else:
+                self._face_mu = None
+                self._face_bulk = None
+                self._face_slope = None
 
     def create_state(self, initial_positions: np.ndarray | None = None) -> SimState:
         pos = (
@@ -184,6 +226,17 @@ class NedoSolver:
             if self.is_volumetric
             else self.model.dm_inverse.copy()
         )
+        if not self.is_volumetric and len(self.model.bending_indices) > 0:
+            if self.model.rest_bending_angle is not None:
+                rest_ang = self.model.rest_bending_angle.copy()
+            elif self.config.preserve_rest_angles:
+                rest_ang = compute_dihedral_angles(self.model.rest, self.model.bending_indices)
+            elif self.config.enable_plasticity:
+                rest_ang = np.zeros(len(self.model.bending_indices), dtype=np.float32)
+            else:
+                rest_ang = None
+        else:
+            rest_ang = None
         return SimState(
             positions=pos,
             velocity=vel,
@@ -193,6 +246,7 @@ class NedoSolver:
             frame=0,
             active_faces=active_faces,
             dm_inv_runtime=dm_rt,
+            rest_angles_runtime=rest_ang,
         )
 
     def _detect_contacts(self, reference: np.ndarray) -> ContactSnapshot:
@@ -325,11 +379,16 @@ class NedoSolver:
         if self.is_volumetric:
             mu, lam = lame_parameters(cfg.young_modulus, cfg.poisson_ratio, cfg.lame_shift)
             dm_inv = state.dm_inv_runtime if state.dm_inv_runtime is not None else self.model.tet_dm_inverse
+            stiff_scale = self.model.tet_stiffness_scale
             if native is not None:
-                native.tet_gradient(candidate, self.model.tets, dm_inv, self.model.tet_volume, mu, lam, grad)
+                native.tet_gradient(
+                    candidate, self.model.tets, dm_inv, self.model.tet_volume,
+                    mu, lam, grad, stiffness_scale=stiff_scale,
+                )
             else:
                 tet_elasticity_gradient_numpy(
-                    candidate, self.model.tets, dm_inv, self.model.tet_volume, mu, lam, grad
+                    candidate, self.model.tets, dm_inv, self.model.tet_volume,
+                    mu, lam, grad, stiffness_scale=stiff_scale,
                 )
         else:
             dm_inv = state.dm_inv_runtime if state.dm_inv_runtime is not None else self.model.dm_inverse
@@ -338,6 +397,9 @@ class NedoSolver:
                 if state.active_faces is None
                 else np.where(state.active_faces, self.model.face_area, np.float32(0.0)).astype(np.float32)
             )
+            rest_ang = state.rest_angles_runtime
+            if rest_ang is None and self.model.rest_bending_angle is not None:
+                rest_ang = self.model.rest_bending_angle
             if native is not None:
                 bulk, slope = stretching_coefficients(cfg.tri_ke, cfg.tri_ka)
                 native.cloth_elasticity_gradient(
@@ -351,13 +413,19 @@ class NedoSolver:
                     bulk,
                     slope,
                     grad,
+                    face_mu=self._face_mu,
+                    face_bulk=self._face_bulk,
+                    face_slope=self._face_slope,
+                    rest_angle=rest_ang,
                 )
             else:
                 cloth_stretching_gradient_numpy(
-                    candidate, self.model.faces, dm_inv, eff_area, cfg.tri_ke, cfg.tri_ka, grad
+                    candidate, self.model.faces, dm_inv, eff_area, cfg.tri_ke, cfg.tri_ka, grad,
+                    face_mu=self._face_mu, face_bulk=self._face_bulk, face_slope=self._face_slope,
                 )
                 cloth_bending_gradient_numpy(
-                    candidate, self.model.bending_indices, self.bending_weight, grad
+                    candidate, self.model.bending_indices, self.bending_weight, grad,
+                    rest_angles=rest_ang,
                 )
 
             if len(self.model.stitch_indices) > 0 and cfg.stitch_stiffness > 0.0:
@@ -368,6 +436,20 @@ class NedoSolver:
                     cfg.stitch_stiffness,
                     grad,
                 )
+
+        if (
+            control.attachment_ids is not None
+            and control.attachment_targets is not None
+            and len(control.attachment_ids) > 0
+            and cfg.attachment_stiffness > 0.0
+        ):
+            attachment_gradient_numpy(
+                candidate,
+                control.attachment_ids,
+                control.attachment_targets,
+                cfg.attachment_stiffness,
+                grad,
+            )
 
         if cfg.enable_self_collision and cfg.cloth_contact_stiffness > 0.0:
             if len(pairs.vertex_ids) > 0 or len(pairs.edge_a) > 0:
@@ -444,61 +526,120 @@ class NedoSolver:
                         )
                     except np.linalg.LinAlgError:
                         pass
+            else:
+                # 2D cloth membrane stretch plasticity
+                faces = self.model.faces
+                x = state.positions
+                if len(faces) > 0:
+                    e1 = x[faces[:, 1]] - x[faces[:, 0]]
+                    e2 = x[faces[:, 2]] - x[faces[:, 0]]
+                    dm = state.dm_inv_runtime
+                    f0 = e1 * dm[:, 0, 0:1] + e2 * dm[:, 1, 0:1]
+                    f1 = e1 * dm[:, 0, 1:2] + e2 * dm[:, 1, 1:2]
+                    c00 = np.sum(f0 * f0, axis=-1) - 1.0
+                    c01 = np.sum(f0 * f1, axis=-1)
+                    c11 = np.sum(f1 * f1, axis=-1) - 1.0
+                    strain = np.sqrt(np.maximum(c00 * c00 + 2.0 * c01 * c01 + c11 * c11, 0.0))
+                    yielded = strain > cfg.plastic_yield
+                    if state.active_faces is not None:
+                        yielded = yielded & state.active_faces
+                    if np.any(yielded):
+                        e1_y = e1[yielded].astype(np.float64)
+                        e2_y = e2[yielded].astype(np.float64)
+                        cr_y = np.cross(e1_y, e2_y)
+                        cr_n = np.linalg.norm(cr_y, axis=-1)
+                        e1_n = np.linalg.norm(e1_y, axis=-1)
+                        valid_y = (cr_n > 1e-8) & (e1_n > 1e-8)
+                        if np.any(valid_y):
+                            idx_y = np.nonzero(yielded)[0][valid_y]
+                            e1_v = e1_y[valid_y]
+                            e2_v = e2_y[valid_y]
+                            b0 = e1_v / e1_n[valid_y][:, None]
+                            n_h = cr_y[valid_y] / cr_n[valid_y][:, None]
+                            b1 = np.cross(n_h, b0)
+                            b1_n = np.maximum(np.linalg.norm(b1, axis=-1, keepdims=True), 1e-10)
+                            b1 = b1 / b1_n
+                            m00 = np.sum(b0 * e1_v, axis=-1)
+                            m01 = np.sum(b0 * e2_v, axis=-1)
+                            m10 = np.sum(b1 * e1_v, axis=-1)
+                            m11 = np.sum(b1 * e2_v, axis=-1)
+                            det = m00 * m11 - m01 * m10
+                            ok_det = np.abs(det) > 1e-10
+                            if np.any(ok_det):
+                                idx_d = idx_y[ok_det]
+                                det_d = det[ok_det]
+                                inv_cur = np.empty((len(det_d), 2, 2), dtype=np.float32)
+                                inv_cur[:, 0, 0] = (m11[ok_det] / det_d).astype(np.float32)
+                                inv_cur[:, 0, 1] = (-m01[ok_det] / det_d).astype(np.float32)
+                                inv_cur[:, 1, 0] = (-m10[ok_det] / det_d).astype(np.float32)
+                                inv_cur[:, 1, 1] = (m00[ok_det] / det_d).astype(np.float32)
+                                state.dm_inv_runtime[idx_d] = (
+                                    np.float32(1.0 - rate) * state.dm_inv_runtime[idx_d] + np.float32(rate) * inv_cur
+                                )
 
-    def step(self, state: SimState, control: SimControl) -> None:
-        """Advance simulation by one substep dt using the NeDO neural optimizer."""
-        t0 = time.perf_counter()
-        self._update_derived_material()
+                # Dihedral crease / bending plasticity
+                if len(self.model.bending_indices) > 0:
+                    if state.rest_angles_runtime is None:
+                        state.rest_angles_runtime = (
+                            self.model.rest_bending_angle.copy()
+                            if self.model.rest_bending_angle is not None
+                            else np.zeros(len(self.model.bending_indices), dtype=np.float32)
+                        )
+                    cur_ang = compute_dihedral_angles(x, self.model.bending_indices)
+                    diff = _wrap_pi(cur_ang - state.rest_angles_runtime)
+                    yielded_h = np.abs(diff) > cfg.plastic_yield
+                    if np.any(yielded_h):
+                        state.rest_angles_runtime[yielded_h] = _wrap_pi(
+                            state.rest_angles_runtime[yielded_h] + np.float32(rate) * diff[yielded_h]
+                        )
+
+    def _step_joint_body(self, state: SimState, control: SimControl, inertial: np.ndarray, target: np.ndarray, native) -> np.ndarray:
         cfg = self.config
-        native = self._native if cfg.use_native else None
+        body_target = np.ascontiguousarray(control.body_mesh_verts, dtype=np.float32)
+        body_faces = np.ascontiguousarray(control.body_mesh_faces, dtype=np.int32)
+        body_prev = (
+            np.ascontiguousarray(control.body_mesh_prev_verts, dtype=np.float32)
+            if control.body_mesh_prev_verts is not None and len(control.body_mesh_prev_verts) == len(body_target)
+            else body_target
+        )
 
-        inertial, target = self._predict(state, control)
+        jdat = state.joint_body_dat
+        if jdat is None or not jdat.matches_topology(len(self.model.rest), len(body_target), len(body_faces)):
+            jdat = JointBodyDAT(
+                self.model.rest, self.model.faces, self.model.edges,
+                self.model.vt_filter, self.model.ee_filter,
+                body_target, body_faces,
+                query_radius=cfg.query_radius, gamma=cfg.dat_gamma, edge_eps=cfg.edge_eps,
+            )
+            state.joint_body_dat = jdat
 
-        # Prepare collision snapshot and initial candidate
-        if cfg.enable_dat and cfg.enable_self_collision:
-            if not cfg.reuse_contacts or state.collision_snapshot is None:
-                state.collision_snapshot = self._detect_contacts(state.positions)
-            candidate = state.positions.copy()
-            for _ in range(4):
-                if native is not None:
-                    candidate, refresh = native.dat_project(
-                        state.collision_snapshot,
-                        target,
-                        candidate,
-                        self.model.faces,
-                        self.model.edges,
-                        cfg.query_radius,
-                        cfg.dat_gamma,
-                    )
-                else:
-                    candidate, refresh = dat_project_numpy(
-                        state.collision_snapshot,
-                        target,
-                        candidate,
-                        self.model.faces,
-                        self.model.edges,
-                        cfg.query_radius,
-                        cfg.dat_gamma,
-                    )
-                if not refresh:
-                    break
-                state.collision_snapshot = self._detect_contacts(candidate)
-        else:
-            state.collision_snapshot = self._detect_contacts(target)
-            candidate = target
+        body_curr = body_prev.copy()
+        if jdat.snapshot is None or not cfg.reuse_contacts:
+            jdat.detect(np.concatenate([state.positions, body_curr], axis=0), native=native)
 
+        candidate = state.positions.copy()
+        for _ in range(4):
+            candidate, body_curr, _ = jdat.project(candidate, body_curr, target, body_target, native=native)
+            if not jdat.last_refreshed:
+                break
+
+        state.collision_snapshot = jdat.cloth_snapshot
         if state.history is None:
             state.history = self.network.initial_history(len(state.positions))
 
-        # NeDO learned iterative optimization loop
         for _ in range(max(1, int(cfg.iterations))):
             grad = self.compute_gradient(
                 candidate,
                 inertial,
                 state.positions,
                 control,
-                state.collision_snapshot.contacts,
+                jdat.cloth_snapshot.contacts,
                 state,
+            )
+            jdat.cross_contact_gradient(
+                candidate, body_curr, state.positions, body_prev,
+                cfg.body_contact_radius, cfg.joint_pair_contact_stiffness,
+                cfg.friction, cfg.friction_eps, cfg.dt, grad, native=native,
             )
 
             if native is not None and native.supports_network(self.network):
@@ -514,35 +655,124 @@ class NedoSolver:
             if self.has_pins and control.pin_targets is not None:
                 proposed[self.pin_indices] = control.pin_targets
 
-            if cfg.enable_dat and cfg.enable_self_collision:
-                if native is not None:
-                    projected, refresh = native.dat_project(
-                        state.collision_snapshot,
-                        proposed,
-                        candidate,
-                        self.model.faces,
-                        self.model.edges,
-                        cfg.query_radius,
-                        cfg.dat_gamma,
-                    )
-                else:
-                    projected, refresh = dat_project_numpy(
-                        state.collision_snapshot,
-                        proposed,
-                        candidate,
-                        self.model.faces,
-                        self.model.edges,
-                        cfg.query_radius,
-                        cfg.dat_gamma,
-                    )
-                if refresh:
-                    state.collision_snapshot = self._detect_contacts(projected)
-            else:
-                projected = proposed
-
+            projected, body_curr, _ = jdat.project(
+                candidate, body_curr, proposed, body_target, native=native
+            )
             actual_update = projected - candidate
             state.history = History(next_hist.last_gradient, actual_update, next_hist.log_scale)
             candidate = projected
+
+        state.collision_snapshot = jdat.cloth_snapshot
+        return candidate
+
+    def step(self, state: SimState, control: SimControl) -> None:
+        """Advance simulation by one substep dt using the NeDO neural optimizer."""
+        t0 = time.perf_counter()
+        self._update_derived_material()
+        cfg = self.config
+        native = self._native if cfg.use_native else None
+
+        inertial, target = self._predict(state, control)
+
+        if (
+            cfg.enable_joint_body_dat
+            and cfg.enable_dat
+            and control.body_mesh_verts is not None
+            and control.body_mesh_faces is not None
+            and len(control.body_mesh_faces) > 0
+            and len(self.model.faces) > 0
+        ):
+            candidate = self._step_joint_body(state, control, inertial, target, native)
+        else:
+            # Prepare collision snapshot and initial candidate
+            if cfg.enable_dat and cfg.enable_self_collision:
+                if not cfg.reuse_contacts or state.collision_snapshot is None:
+                    state.collision_snapshot = self._detect_contacts(state.positions)
+                candidate = state.positions.copy()
+                for _ in range(4):
+                    if native is not None:
+                        candidate, refresh = native.dat_project(
+                            state.collision_snapshot,
+                            target,
+                            candidate,
+                            self.model.faces,
+                            self.model.edges,
+                            cfg.query_radius,
+                            cfg.dat_gamma,
+                        )
+                    else:
+                        candidate, refresh = dat_project_numpy(
+                            state.collision_snapshot,
+                            target,
+                            candidate,
+                            self.model.faces,
+                            self.model.edges,
+                            cfg.query_radius,
+                            cfg.dat_gamma,
+                        )
+                    if not refresh:
+                        break
+                    state.collision_snapshot = self._detect_contacts(candidate)
+            else:
+                state.collision_snapshot = self._detect_contacts(target)
+                candidate = target
+
+            if state.history is None:
+                state.history = self.network.initial_history(len(state.positions))
+
+            # NeDO learned iterative optimization loop
+            for _ in range(max(1, int(cfg.iterations))):
+                grad = self.compute_gradient(
+                    candidate,
+                    inertial,
+                    state.positions,
+                    control,
+                    state.collision_snapshot.contacts,
+                    state,
+                )
+
+                if native is not None and native.supports_network(self.network):
+                    update, next_hist = native.network_forward(
+                        self.network, grad, state.history, self.model.pinned, self.graph
+                    )
+                else:
+                    update, next_hist = self.network.forward(
+                        grad, state.history, self.model.pinned, self.graph
+                    )
+
+                proposed = candidate + update
+                if self.has_pins and control.pin_targets is not None:
+                    proposed[self.pin_indices] = control.pin_targets
+
+                if cfg.enable_dat and cfg.enable_self_collision:
+                    if native is not None:
+                        projected, refresh = native.dat_project(
+                            state.collision_snapshot,
+                            proposed,
+                            candidate,
+                            self.model.faces,
+                            self.model.edges,
+                            cfg.query_radius,
+                            cfg.dat_gamma,
+                        )
+                    else:
+                        projected, refresh = dat_project_numpy(
+                            state.collision_snapshot,
+                            proposed,
+                            candidate,
+                            self.model.faces,
+                            self.model.edges,
+                            cfg.query_radius,
+                            cfg.dat_gamma,
+                        )
+                    if refresh:
+                        state.collision_snapshot = self._detect_contacts(projected)
+                else:
+                    projected = proposed
+
+                actual_update = projected - candidate
+                state.history = History(next_hist.last_gradient, actual_update, next_hist.log_scale)
+                candidate = projected
 
         # Implicit Euler velocity update
         inv_dt = np.float32(1.0 / cfg.dt)
@@ -561,3 +791,121 @@ class NedoSolver:
             cur_l = np.linalg.norm(state.positions[e[:, 1]] - state.positions[e[:, 0]], axis=-1)
             state.max_edge_ratio = float(np.max(cur_l / self.model.rest_edge_length))
         state.last_step_ms = (time.perf_counter() - t0) * 1000.0
+
+
+class CoupledSolverGroup:
+    """Couples multiple heterogeneous NedoSolvers (Cloth & Soft Body) with shared collision + DAT.
+
+    Each solver retains its own SimConfig (material stiffness, density, friction, tearing, plasticity)
+    and its own LearnedOptimizer state/history, while surface contacts and DAT projection are shared.
+    """
+
+    def __init__(self, solvers: list[NedoSolver]) -> None:
+        self.solvers = solvers
+        self.contacts = CoupledSurfaceContacts([s.model for s in solvers])
+        self.snapshot: ContactSnapshot | None = None
+
+    def step(self, states: list[SimState], controls: list[SimControl], scene_cfg: SimConfig) -> None:
+        t0 = time.perf_counter()
+        n_obj = len(self.solvers)
+        if n_obj == 0:
+            return
+        native = self.solvers[0]._native if scene_cfg.use_native else None
+
+        inerts: list[np.ndarray] = []
+        targets = np.empty((self.contacts.total_verts, 3), dtype=np.float32)
+        curr_comb = np.empty((self.contacts.total_verts, 3), dtype=np.float32)
+
+        for solver, st, ctrl, (v0, v1) in zip(self.solvers, states, controls, self.contacts.slices):
+            solver._update_derived_material()
+            iner, tgt = solver._predict(st, ctrl)
+            inerts.append(iner)
+            targets[v0:v1] = tgt
+            curr_comb[v0:v1] = st.positions
+            if st.history is None:
+                st.history = solver.network.initial_history(len(st.positions))
+
+        if scene_cfg.enable_dat and scene_cfg.enable_self_collision:
+            if not scene_cfg.reuse_contacts or self.snapshot is None:
+                self.snapshot = self.contacts.detect(curr_comb, scene_cfg.query_radius, native=native)
+            candidate = curr_comb.copy()
+            for _ in range(4):
+                candidate, refresh = self.contacts.dat_project(
+                    self.snapshot, targets, candidate, scene_cfg.query_radius, scene_cfg.dat_gamma, native=native
+                )
+                if not refresh:
+                    break
+                self.snapshot = self.contacts.detect(candidate, scene_cfg.query_radius, native=native)
+        else:
+            self.snapshot = self.contacts.detect(targets, scene_cfg.query_radius, native=native)
+            candidate = targets
+
+        empty_pairs = self.contacts.empty_pairs
+        max_iters = max(1, max(int(s.config.iterations) for s in self.solvers))
+
+        for _ in range(max_iters):
+            if scene_cfg.enable_self_collision and scene_cfg.cloth_contact_stiffness > 0.0:
+                c_grad = self.contacts.contact_gradient(
+                    candidate, curr_comb, self.snapshot,
+                    scene_cfg.cloth_contact_radius, scene_cfg.cloth_contact_stiffness,
+                    scene_cfg.cloth_friction, scene_cfg.friction_eps,
+                    scene_cfg.dt, scene_cfg.edge_eps, native=native,
+                )
+            else:
+                c_grad = None
+
+            proposed = candidate.copy()
+            next_hists: list[History] = []
+            for solver, st, ctrl, iner, (v0, v1) in zip(
+                self.solvers, states, controls, inerts, self.contacts.slices
+            ):
+                grad = solver.compute_gradient(
+                    candidate[v0:v1], iner, st.positions, ctrl, empty_pairs, st
+                )
+                if c_grad is not None:
+                    grad = grad + c_grad[v0:v1]
+
+                if native is not None and native.supports_network(solver.network):
+                    upd, nh = native.network_forward(
+                        solver.network, grad, st.history, solver.model.pinned, solver.graph
+                    )
+                else:
+                    upd, nh = solver.network.forward(
+                        grad, st.history, solver.model.pinned, solver.graph
+                    )
+                prop_i = candidate[v0:v1] + upd
+                if solver.has_pins and ctrl.pin_targets is not None:
+                    prop_i[solver.pin_indices] = ctrl.pin_targets
+                proposed[v0:v1] = prop_i
+                next_hists.append(nh)
+
+            if scene_cfg.enable_dat and scene_cfg.enable_self_collision:
+                projected, refresh = self.contacts.dat_project(
+                    self.snapshot, proposed, candidate, scene_cfg.query_radius, scene_cfg.dat_gamma, native=native
+                )
+                if refresh:
+                    self.snapshot = self.contacts.detect(projected, scene_cfg.query_radius, native=native)
+            else:
+                projected = proposed
+
+            for st, nh, (v0, v1) in zip(states, next_hists, self.contacts.slices):
+                st.history = History(nh.last_gradient, projected[v0:v1] - candidate[v0:v1], nh.log_scale)
+            candidate = projected
+
+        if not scene_cfg.reuse_contacts:
+            self.snapshot = None
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        for solver, st, (v0, v1) in zip(self.solvers, states, self.contacts.slices):
+            inv_dt = np.float32(1.0 / solver.config.dt)
+            pos_i = candidate[v0:v1].copy()
+            st.previous_velocity = st.velocity
+            st.velocity = (pos_i - st.positions) * inv_dt
+            st.positions = pos_i
+            st.frame += 1
+            solver._apply_plasticity_and_tearing(st)
+            if len(solver.model.edges) > 0:
+                e = solver.model.edges
+                cur_l = np.linalg.norm(st.positions[e[:, 1]] - st.positions[e[:, 0]], axis=-1)
+                st.max_edge_ratio = float(np.max(cur_l / solver.model.rest_edge_length))
+            st.last_step_ms = elapsed_ms

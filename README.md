@@ -18,8 +18,8 @@
 - **Original Engineering in This Repository (GPL-3.0-or-later)**:
   - Zero-external-dependency Blender 4.2+ / 5.2 integration (no PyTorch, CUDA, Warp, or Conda required).
   - Non-executable `.npz` weight loading (`allow_pickle=False`) with SHA-256 integrity checks and an offline fail-closed `.pt` converter (`scripts/convert_weights.py`).
-  - Native multi-threaded C99 + Apple Accelerate BLAS / vForce SIMD / GCD physics, self-collision, DAT, and neural inference kernels with automatic NumPy fallback.
-  - Easy-first Blender N-Panel UI (`View3D > N > NeDO`), material & quality presets, cached/interpolated BVH colliders, unified multi-layer cloth solver, automatic tetrahedral cage skinning for soft bodies, live viewport playback, and Shape Key baking.
+  - Native multi-threaded C99 kernels across macOS (Apple Accelerate BLAS / vForce SIMD / GCD), Windows (Win32 ThreadPool + Tiled GEMM), and Linux (Pthread Worker Pool + Tiled GEMM) with automatic NumPy fallback.
+  - Easy-first Blender N-Panel UI (`View3D > N > NeDO`), material & quality presets, `.pc2` Point Cache & Shape Key modal baking, Armature/Deformer `Pin Target` & soft attachment springs, coupled Cloth↔SoftBody/multi-layer solver, Joint Body DAT, Vertex Group stiffness/density/bending maps, visual tearing (`Geometry Nodes`), cloth stretch/crease plasticity, and live viewport playback.
 
 ---
 
@@ -44,8 +44,8 @@ In Blender 5.2.5 LTS headless integration tests (including Blender BVH queries a
 
 ## Installation (Blender 4.2+ / Tested on Blender 5.2.5 LTS)
 
-1. Download `nedo_sim-1.3.0.zip` from [GitHub Releases](https://github.com/Ni-zav/nedo-blender/releases) (verify its SHA-256 against `SHA256SUMS.txt`).
-2. In Blender: **Edit → Preferences → Get Extensions** (or **Add-ons**) → `▾` → **Install from Disk...** → select `nedo_sim-1.3.0.zip`.
+1. Download `nedo_sim-1.4.0.zip` (or the platform-specific `nedo_sim-1.4.0-<platform>.zip`) from [GitHub Releases](https://github.com/Ni-zav/nedo-blender/releases) (verify its SHA-256 against `SHA256SUMS.txt`).
+2. In Blender: **Edit → Preferences → Get Extensions** (or **Add-ons**) → `▾` → **Install from Disk...** → select the `.zip`.
 3. Enable **NeDO Neural Physics** and open **3D Viewport → Sidebar (`N`) → NeDO**.
 
 ---
@@ -54,7 +54,7 @@ In Blender 5.2.5 LTS headless integration tests (including Blender BVH queries a
 
 - **No `.pt` pickle execution inside Blender**: The runtime loader strictly accepts non-executable `.npz` files with `allow_pickle=False` and verifies the bundled weights against their SHA-256 checksum.
 - **No network access**: The add-on performs zero network requests.
-- **Explicit native compilation**: Pre-built Apple Silicon native acceleration is optional; compiling on other platforms only runs if the user explicitly clicks *Compile Native Accelerator*.
+- **Explicit native compilation**: Pre-built native libraries are optional; local compilation only runs if the user explicitly clicks *Compile Native Accelerator*.
 - To convert a new upstream `.pt` checkpoint offline: `python3 scripts/convert_weights.py path/to/checkpoint.pt path/to/output.npz`.
 - See [SECURITY.md](SECURITY.md) for full security architecture and vulnerability reporting.
 

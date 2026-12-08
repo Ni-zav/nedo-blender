@@ -1,6 +1,28 @@
 # Changelog
 
-## [1.3.0] — Security, Correctness & Release Integrity Audit (Prepared)
+## [1.4.0] — Cross-Platform Acceleration, Coupled Physics & Production Workflow
+
+### Native Performance & Cross-Platform CI/Release
+- **Multi-core C99 + Tiled GEMM for Windows & Linux**: Added built-in Win32 ThreadPool + `SRWLOCK` on Windows, a persistent pthread worker pool on Linux, and a cache-blocked `4×64×64` tiled `sgemm_nn` kernel (`nedo_core.c`) so non-macOS builds accelerate in parallel with zero extra DLLs (`/MT`).
+- **Prebuilt Windows x64 DLL & Automated 3-OS Releases**: Added `.github/workflows/release.yml` to compile, test, and package `macos-arm64`, `windows-x64`, `linux-x64`, and universal bundles on version tags (`v*`), plus updated `scripts/package_addon.py` (`--platform`).
+- **Multi-depth C99 inference**: Added `nedo_network_forward_dn` supporting arbitrary `depth >= 1` networks, plus `nedo_cloth_elasticity_grad_ex` and `nedo_tet_elasticity_grad_ex`.
+- **Dynamic DLL cache invalidation**: Fixed stale backend caching in `native_bridge.py` (`_lib_key` mtime/size fingerprinting).
+
+### Core Solver & Physics Fixes
+- **Animated Soft Body Pins**: Fixed `evaluate_pin_targets` so pinned tetrahedral soft-body nodes follow `obj.matrix_world` transforms instead of staying frozen at rest.
+- **Heterogeneous Multi-Object Coupling (`CoupledSolverGroup`)**: Replaced single-material cloth merging with per-object solvers coupled via unified `CoupledSurfaceContacts` (supporting **Cloth↔Cloth**, **SoftBody↔SoftBody**, and **Cloth↔SoftBody** collision + DAT while preserving distinct materials such as Cotton + Silk).
+- **Stitch-Aware Contact Filtering (`build_stitch_contact_filter_keys`)**: Ported upstream seam welding exclusions so sewn panels close cleanly without fighting self-collision or DAT.
+- **Cloth Membrane & Crease Plasticity**: Implemented 2D membrane stretch yielding (`dm_inv_runtime`) and dihedral crease angle yielding (`rest_angles_runtime`) for cloth when `Enable Plasticity` is active.
+- **Joint Cloth-Body DAT (`JointBodyDAT`)**: Ported upstream coupled deformable-collider DAT projection + cross-contact forces (`Enable Joint Body DAT`) to prevent fast animated colliders from tunneling through cloth.
+- **Non-Zero Rest Dihedral Angles & Morton Reordering**: Added `Preserve Rest Shape` for curved garments and 3D Z-order Morton vertex/face reordering for large meshes (`>= 2048` verts).
+
+### Blender Workflow & UI
+- **Point Cache (`.pc2`) Baking & Modal Progress UI**: Added compact, non-destructive `.pc2` caching (`MESH_CACHE` modifier) alongside Shape Keys, plus interactive `wm.progress` feedback and `ESC` cancellation during baking.
+- **Armature / Deformer Pin Target & Soft Attachments**: Added `Pin Target` object binding (same-topology fast path or BVH triangle-frame surface binding for rigged characters) and `Soft Attach` spring constraints.
+- **Visual Tearing**: Over-stretched torn cloth triangles are now cleanly hidden in the viewport and renders via a `nedo_torn` face attribute and `NeDO_TearMask` Geometry Nodes modifier (non-destructive; restored on Reset).
+- **Vertex Group Weight Maps**: Added per-vertex `Stiffness Map`, `Density Map`, and `Bending Map` weight painting for both Cloth and Soft Body meshes.
+
+## [1.3.0] — Security, Correctness & Release Integrity Audit
 
 ### Security (P0)
 - **Disabled runtime `.pt` pickle deserialization** in `nedo_sim/core/weights.py`; Blender runtime now exclusively loads non-executable `.npz` files with `allow_pickle=False`, strict schema/shape/size/finiteness validation, and SHA-256 verification of bundled weights.

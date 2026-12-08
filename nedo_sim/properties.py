@@ -8,6 +8,7 @@ from bpy.props import (
     FloatProperty,
     FloatVectorProperty,
     IntProperty,
+    PointerProperty,
     StringProperty,
 )
 
@@ -54,6 +55,10 @@ def _on_softbody_preset_update(self, context):
     if preset:
         for k, v in preset.items():
             setattr(self, k, v)
+
+
+def _poll_mesh_object(self, obj):
+    return obj is not None and obj.type == "MESH"
 
 
 class NedoObjectProperties(bpy.types.PropertyGroup):
@@ -104,14 +109,61 @@ class NedoObjectProperties(bpy.types.PropertyGroup):
         description="Optional Vertex Group whose vertices (weight >= 0.5) are pinned",
         default="",
     )
+    pin_target_object: PointerProperty(
+        name="Pin Target",
+        description="Optional animated or armature-deformed mesh driving pinned vertices",
+        type=bpy.types.Object,
+        poll=_poll_mesh_object,
+    )
+    pin_mode: EnumProperty(
+        name="Pin Mode",
+        description="How Pin Group / Pin Target vertices are constrained",
+        items=[
+            ("HARD", "Hard Pin", "Prescribe pinned vertices rigidly"),
+            ("ATTACH", "Soft Attach", "Pull pinned vertices via attachment springs"),
+        ],
+        default="HARD",
+    )
+    attachment_stiffness: FloatProperty(
+        name="Attach Stiffness",
+        description="Spring stiffness when Pin Mode is Soft Attach",
+        default=500.0, min=1.0, max=50000.0,
+    )
 
     # --- Advanced: Cloth Material ---
     density: FloatProperty(name="Density (kg/m²)", default=0.20, min=0.005, max=10.0, precision=3)
     tri_ke: FloatProperty(name="Stretch Stiffness", default=12.0, min=0.01, max=5000.0)
     tri_ka: FloatProperty(name="Area Stiffness", default=24.0, min=0.01, max=5000.0)
     edge_ke: FloatProperty(name="Bending Stiffness", default=0.001, min=0.0, max=10.0, precision=5)
+    preserve_rest_angles: BoolProperty(
+        name="Preserve Rest Shape",
+        description="Preserve initial non-flat dihedral bend angles instead of flattening to zero",
+        default=False,
+    )
     friction: FloatProperty(name="Body Friction", default=0.6, min=0.0, max=2.0)
     cloth_friction: FloatProperty(name="Self Friction", default=0.65, min=0.0, max=2.0)
+
+    # --- Advanced: Vertex Group Weight Maps ---
+    stiffness_group: StringProperty(
+        name="Stiffness Map",
+        description="Optional Vertex Group scaling stretch / tetrahedral stiffness",
+        default="",
+    )
+    density_group: StringProperty(
+        name="Density Map",
+        description="Optional Vertex Group scaling mass density",
+        default="",
+    )
+    bending_group: StringProperty(
+        name="Bending Map",
+        description="Optional Vertex Group scaling cloth bending stiffness",
+        default="",
+    )
+    weight_min_scale: FloatProperty(
+        name="Map Min Scale",
+        description="Multiplier applied where Vertex Group weight is 0.0",
+        default=0.10, min=0.01, max=1.0,
+    )
 
     # --- Advanced: Soft Body Material ---
     tet_resolution: IntProperty(
@@ -181,6 +233,21 @@ class NedoSceneProperties(bpy.types.PropertyGroup):
     )
     bake_start: IntProperty(name="Start Frame", default=1, min=0)
     bake_end: IntProperty(name="End Frame", default=120, min=1)
+    bake_mode: EnumProperty(
+        name="Bake Mode",
+        description="Store baked animation as a compact .pc2 Point Cache or Blender Shape Keys",
+        items=[
+            ("POINT_CACHE", "Point Cache (.pc2)", "Fast .pc2 cache + non-destructive Mesh Cache modifier"),
+            ("SHAPE_KEYS", "Shape Keys", "Classic per-frame Blender Shape Keys"),
+        ],
+        default="POINT_CACHE",
+    )
+    cache_dir: StringProperty(
+        name="Cache Folder",
+        description="Folder for .pc2 cache files (leave blank to auto-place next to .blend or temp)",
+        subtype="DIR_PATH",
+        default="",
+    )
 
     # --- Advanced: Physics ---
     substeps: IntProperty(
@@ -209,6 +276,11 @@ class NedoSceneProperties(bpy.types.PropertyGroup):
         name="Penetration-Free DAT",
         description="Enable Divide-and-Truncate (DAT) step truncation for zero self-intersections",
         default=True,
+    )
+    enable_joint_body_dat: BoolProperty(
+        name="Joint Body DAT",
+        description="Jointly truncate fast-moving animated colliders against cloth to prevent tunneling",
+        default=False,
     )
     query_radius: FloatProperty(name="Broad-Phase Radius", default=0.012, min=0.002, max=0.2, precision=4)
     dat_gamma: FloatProperty(name="DAT Gamma", default=0.85, min=0.1, max=0.99)

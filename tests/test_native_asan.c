@@ -39,10 +39,14 @@ static void test_oob_indices_and_degenerate(void) {
     float bw[1] = {0.01f};
     nedo_cloth_elasticity_grad(3, x, 2, faces, dm_inv, area, 1, hinges, bw, 10.0f, 30.0f, -1.0f, grad);
 
+    nedo_cloth_elasticity_grad_ex(3, x, 2, faces, dm_inv, area, 1, hinges, bw, 10.0f, 30.0f, -1.0f,
+                                  NULL, NULL, NULL, NULL, grad);
+
     int32_t tets[4] = {0, 1, 2, -5};
     float tdm[9] = {1,0,0, 0,1,0, 0,0,1};
     float tvol[1] = {0.1f};
     nedo_tet_elasticity_grad(3, x, 1, tets, tdm, tvol, 100.0f, 200.0f, grad);
+    nedo_tet_elasticity_grad_ex(3, x, 1, tets, tdm, tvol, 100.0f, 200.0f, NULL, NULL, NULL, grad);
 
     /* OOB contact pairs */
     int32_t vt_v[2] = {0, 999}, vt_f[2] = {0, 50};
@@ -86,10 +90,126 @@ static void test_overflow_and_oversized_triangle(void) {
     printf("[ASan] oversized-triangle fallback & overflow signaling OK\n");
 }
 
+static void test_multithreaded_nn_and_gemm(void) {
+    const int N = 2048;
+    const int W = 96;
+    const int depth = 2;
+
+    float *grad_in = (float *)calloc((size_t)N * 3, sizeof(float));
+    float *last_grad = (float *)calloc((size_t)N * 3, sizeof(float));
+    float *last_upd = (float *)calloc((size_t)N * 3, sizeof(float));
+    float log_scale_in[3] = { -9.0f, -9.0f, -9.0f };
+    uint8_t *pinned = (uint8_t *)calloc((size_t)N, sizeof(uint8_t));
+    pinned[0] = 1;
+
+    int32_t *row_ptr = (int32_t *)malloc((size_t)(N + 1) * sizeof(int32_t));
+    int32_t *neighbors = (int32_t *)malloc((size_t)N * sizeof(int32_t));
+    for (int i = 0; i < N; ++i) {
+        row_ptr[i] = i;
+        neighbors[i] = i;
+        grad_in[i * 3 + 0] = 0.01f * (float)(i % 17 - 8);
+        grad_in[i * 3 + 1] = -0.02f * (float)(i % 13 - 6);
+        grad_in[i * 3 + 2] = 0.005f * (float)(i % 11 - 5);
+    }
+    row_ptr[N] = N;
+
+    float *enc_w0 = (float *)calloc((size_t)9 * W, sizeof(float));
+    float *enc_b0 = (float *)calloc((size_t)W, sizeof(float));
+    float *enc_w2 = (float *)calloc((size_t)W * W, sizeof(float));
+    float *enc_b2 = (float *)calloc((size_t)W, sizeof(float));
+    float *w_one = (float *)malloc((size_t)W * sizeof(float));
+    float *w_zero = (float *)calloc((size_t)W, sizeof(float));
+    float *proj_w = (float *)calloc((size_t)W * W, sizeof(float));
+    float *mlp_w0 = (float *)calloc((size_t)W * 4 * W, sizeof(float));
+    float *mlp_b0 = (float *)calloc((size_t)4 * W, sizeof(float));
+    float *mlp_w2 = (float *)calloc((size_t)4 * W * W, sizeof(float));
+    float *dir_w2 = (float *)calloc((size_t)W * 3, sizeof(float));
+    float dir_b2[3] = { 0.1f, -0.05f, 0.02f };
+    float *scl_w2 = (float *)calloc((size_t)W * 3, sizeof(float));
+    float scl_b2[3] = { 0.0f, 0.0f, 0.0f };
+
+    for (int j = 0; j < W; ++j) w_one[j] = 1.0f;
+    for (int j = 0; j < 9; ++j) enc_w0[j * W + (j % W)] = 0.25f;
+    for (int j = 0; j < W; ++j) {
+        enc_w2[j * W + j] = 0.5f;
+        proj_w[j * W + j] = 0.25f;
+        mlp_w0[j * (4 * W) + j] = 0.1f;
+        mlp_w2[j * W + j] = 0.1f;
+    }
+    dir_w2[0 * 3 + 0] = 0.5f;
+    dir_w2[1 * 3 + 1] = -0.3f;
+    dir_w2[2 * 3 + 2] = 0.4f;
+
+    const float *bn1_w[2] = { w_one, w_one };
+    const float *bn1_b[2] = { w_zero, w_zero };
+    const float *bp_w[2]  = { proj_w, proj_w };
+    const float *bp_b[2]  = { w_zero, w_zero };
+    const float *bn2_w[2] = { w_one, w_one };
+    const float *bn2_b[2] = { w_zero, w_zero };
+    const float *bm0_w[2] = { mlp_w0, mlp_w0 };
+    const float *bm0_b[2] = { mlp_b0, mlp_b0 };
+    const float *bm2_w[2] = { mlp_w2, mlp_w2 };
+    const float *bm2_b[2] = { w_zero, w_zero };
+
+    float *raw_out = (float *)malloc((size_t)N * 3 * sizeof(float));
+    float *upd_out = (float *)malloc((size_t)N * 3 * sizeof(float));
+    float ls_out[3] = { 0 };
+
+    int rc = nedo_network_forward_dn(
+        N, W, depth,
+        grad_in, last_grad, last_upd, log_scale_in, pinned,
+        neighbors, row_ptr,
+        enc_w0, enc_b0, enc_w2, enc_b2,
+        bn1_w, bn1_b, bp_w, bp_b, bn2_w, bn2_b, bm0_w, bm0_b, bm2_w, bm2_b,
+        w_one, w_zero,
+        proj_w, w_zero, dir_w2, dir_b2,
+        proj_w, w_zero, scl_w2, scl_b2,
+        raw_out, upd_out, ls_out
+    );
+    assert(rc == 0);
+    for (int i = 0; i < N * 3; ++i) {
+        assert(isfinite(upd_out[i]));
+    }
+    for (int c = 0; c < 3; ++c) {
+        assert(isfinite(ls_out[c]));
+    }
+
+#if !NEDO_USE_ACCELERATE
+    /* Verify tiled multi-threaded GEMM against naive scalar reference */
+    const int GM = 300, GN = 130, GK = 193;
+    float *GA = (float *)malloc((size_t)GM * GK * sizeof(float));
+    float *GB = (float *)malloc((size_t)GK * GN * sizeof(float));
+    float *GC = (float *)malloc((size_t)GM * GN * sizeof(float));
+    for (int i = 0; i < GM * GK; ++i) GA[i] = ((i % 29) - 14) * 0.03f;
+    for (int i = 0; i < GK * GN; ++i) GB[i] = ((i % 23) - 11) * 0.02f;
+    sgemm_nn(GM, GN, GK, GA, GB, GC);
+    float max_err = 0.0f;
+    for (int i = 0; i < GM; i += 17) {
+        for (int j = 0; j < GN; j += 13) {
+            float ref = 0.0f;
+            for (int k = 0; k < GK; ++k) ref += GA[i * GK + k] * GB[k * GN + j];
+            float err = fabsf(GC[i * GN + j] - ref);
+            if (err > max_err) max_err = err;
+        }
+    }
+    assert(max_err < 1e-4f);
+    free(GA); free(GB); free(GC);
+#endif
+
+    free(grad_in); free(last_grad); free(last_upd); free(pinned);
+    free(row_ptr); free(neighbors);
+    free(enc_w0); free(enc_b0); free(enc_w2); free(enc_b2);
+    free(w_one); free(w_zero); free(proj_w); free(mlp_w0); free(mlp_b0);
+    free(mlp_w2); free(dir_w2); free(scl_w2);
+    free(raw_out); free(upd_out);
+    printf("[ASan] multi-threaded NN & GEMM (%s) OK\n", nedo_backend_info());
+}
+
 int main(void) {
     test_empty_and_null();
     test_oob_indices_and_degenerate();
     test_overflow_and_oversized_triangle();
+    test_multithreaded_nn_and_gemm();
     printf("ALL ASAN/UBSAN C MEMORY SAFETY TESTS PASSED!\n");
     return 0;
 }

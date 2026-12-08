@@ -13,6 +13,7 @@ from .network import History, LearnedOptimizer, MeshGraph
 
 
 _C_F32_P = ctypes.POINTER(ctypes.c_float)
+_C_F32_PP = ctypes.POINTER(_C_F32_P)
 _C_I32_P = ctypes.POINTER(ctypes.c_int32)
 _C_I64_P = ctypes.POINTER(ctypes.c_int64)
 _C_U8_P = ctypes.POINTER(ctypes.c_uint8)
@@ -38,32 +39,61 @@ def compile_native_library() -> tuple[bool, str]:
         return False, f"Source not found: {src}"
 
     sys_name = platform.system()
+    cmds: list[list[str]] = []
+    cleanup_linker = False
     if sys_name == "Darwin":
-        cmd = [
+        cmds.append([
             "clang", "-O3", "-ffast-math", "-fblocks", "-shared", "-fPIC",
             str(src), "-o", str(dst),
             "-framework", "Accelerate", "-lm",
-        ]
+        ])
     elif sys_name == "Linux":
-        cmd = ["cc", "-O3", "-ffast-math", "-shared", "-fPIC", str(src), "-o", str(dst), "-lm"]
+        cmds.append([
+            "cc", "-O3", "-ffast-math", "-shared", "-fPIC",
+            str(src), "-o", str(dst), "-lm", "-lpthread",
+        ])
     elif sys_name == "Windows":
-        cmd = ["clang", "-O3", "-shared", str(src), "-o", str(dst)]
+        import shutil
+        clang_cl = shutil.which("clang-cl") or r"C:\Program Files\LLVM\bin\clang-cl.exe"
+        if Path(clang_cl).exists():
+            cmds.append([
+                clang_cl, "/nologo", "/O2", "/LD", "/MT", "/D_CRT_SECURE_NO_WARNINGS",
+                str(src), f"/Fe:{dst}",
+            ])
+        cmds.append(["clang", "-O3", "-shared", str(src), "-o", str(dst)])
+        cmds.append([
+            "cl", "/nologo", "/O2", "/LD", "/MT", "/D_CRT_SECURE_NO_WARNINGS",
+            str(src), f"/Fe:{dst}",
+        ])
+        cleanup_linker = True
     else:
         return False, f"Unsupported platform: {sys_name}"
 
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if res.returncode != 0:
-            return False, f"Compiler failed ({res.returncode}): {res.stderr.strip()}"
-        global _CACHED_BACKEND, _TRIED_LOAD, _TRIED_PATH_KEY
-        _CACHED_BACKEND = None
-        _TRIED_LOAD = False
-        _TRIED_PATH_KEY = None
-        return True, f"Built {dst.name}"
-    except FileNotFoundError:
-        return False, "C compiler (clang/cc) not found; using pure NumPy fallback."
-    except Exception as exc:
-        return False, str(exc)
+    last_err = "C compiler (clang/cc) not found; using pure NumPy fallback."
+    for cmd in cmds:
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False, cwd=str(dst.parent))
+            if res.returncode != 0:
+                err_txt = (res.stderr or res.stdout or "").strip()
+                last_err = f"Compiler failed ({res.returncode}): {err_txt}"
+                continue
+            if cleanup_linker:
+                for ext in (".lib", ".exp", ".obj", ".pdb"):
+                    for extra in dst.parent.glob(f"*{ext}"):
+                        try:
+                            extra.unlink()
+                        except OSError:
+                            pass
+            global _CACHED_BACKEND, _TRIED_LOAD, _TRIED_PATH_KEY
+            _CACHED_BACKEND = None
+            _TRIED_LOAD = False
+            _TRIED_PATH_KEY = None
+            return True, f"Built {dst.name}"
+        except FileNotFoundError:
+            continue
+        except Exception as exc:
+            last_err = str(exc)
+    return False, last_err
 
 
 class NativeBackend:
@@ -136,6 +166,40 @@ class NativeBackend:
         ]
         self.lib.nedo_network_forward_d1.restype = ctypes.c_int
 
+        self._has_cloth_ex = hasattr(self.lib, "nedo_cloth_elasticity_grad_ex")
+        if self._has_cloth_ex:
+            self.lib.nedo_cloth_elasticity_grad_ex.argtypes = [
+                ctypes.c_int, _C_F32_P, ctypes.c_int, _C_I32_P, _C_F32_P, _C_F32_P,
+                ctypes.c_int, _C_I32_P, _C_F32_P,
+                ctypes.c_float, ctypes.c_float, ctypes.c_float,
+                _C_F32_P, _C_F32_P, _C_F32_P, _C_F32_P,
+                _C_F32_P,
+            ]
+            self.lib.nedo_cloth_elasticity_grad_ex.restype = None
+
+        self._has_tet_ex = hasattr(self.lib, "nedo_tet_elasticity_grad_ex")
+        if self._has_tet_ex:
+            self.lib.nedo_tet_elasticity_grad_ex.argtypes = [
+                ctypes.c_int, _C_F32_P, ctypes.c_int, _C_I32_P, _C_F32_P, _C_F32_P,
+                ctypes.c_float, ctypes.c_float,
+                _C_F32_P, _C_F32_P, _C_F32_P,
+                _C_F32_P,
+            ]
+            self.lib.nedo_tet_elasticity_grad_ex.restype = None
+
+        self._has_dn = hasattr(self.lib, "nedo_network_forward_dn")
+        if self._has_dn:
+            self.lib.nedo_network_forward_dn.argtypes = [
+                ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                _C_F32_P, _C_F32_P, _C_F32_P, _C_F32_P, _C_U8_P,
+                _C_I32_P, _C_I32_P,
+                *([_C_F32_P] * 4),
+                *([_C_F32_PP] * 10),
+                *([_C_F32_P] * 10),
+                _C_F32_P, _C_F32_P, _C_F32_P,
+            ]
+            self.lib.nedo_network_forward_dn.restype = ctypes.c_int
+
         # Dynamically resizable contact candidate buffers (never silently drops pairs!)
         self._max_pairs = 65536
         self._hard_cap_pairs = 2_097_152
@@ -165,6 +229,8 @@ class NativeBackend:
         return arr.ctypes.data_as(_C_I64_P)
 
     def supports_network(self, net: LearnedOptimizer) -> bool:
+        if self._has_dn:
+            return net.depth >= 1
         return net.depth == 1
 
     def vertex_gradient(
@@ -219,7 +285,23 @@ class NativeBackend:
         bulk: float,
         slope: float,
         grad: np.ndarray,
+        face_mu: np.ndarray | None = None,
+        face_bulk: np.ndarray | None = None,
+        face_slope: np.ndarray | None = None,
+        rest_angle: np.ndarray | None = None,
     ) -> None:
+        if self._has_cloth_ex and (
+            face_mu is not None or face_bulk is not None or face_slope is not None or rest_angle is not None
+        ):
+            self.lib.nedo_cloth_elasticity_grad_ex(
+                len(x), self._f32(x),
+                len(faces), self._i32(faces), self._f32(dm_inv), self._f32(area),
+                len(hinges), self._i32(hinges), self._f32(bending_weight),
+                float(mu), float(bulk), float(slope),
+                self._f32(face_mu), self._f32(face_bulk), self._f32(face_slope), self._f32(rest_angle),
+                self._f32(grad),
+            )
+            return
         self.lib.nedo_cloth_elasticity_grad(
             len(x), self._f32(x),
             len(faces), self._i32(faces), self._f32(dm_inv), self._f32(area),
@@ -236,7 +318,20 @@ class NativeBackend:
         mu: float,
         lam: float,
         grad: np.ndarray,
+        stiffness_scale: np.ndarray | None = None,
+        tet_mu: np.ndarray | None = None,
+        tet_lam: np.ndarray | None = None,
     ) -> None:
+        if self._has_tet_ex and (
+            stiffness_scale is not None or tet_mu is not None or tet_lam is not None
+        ):
+            self.lib.nedo_tet_elasticity_grad_ex(
+                len(x), self._f32(x), len(tets), self._i32(tets), self._f32(dm_inv), self._f32(volume),
+                float(mu), float(lam),
+                self._f32(stiffness_scale), self._f32(tet_mu), self._f32(tet_lam),
+                self._f32(grad),
+            )
+            return
         self.lib.nedo_tet_elasticity_grad(
             len(x), self._f32(x), len(tets), self._i32(tets), self._f32(dm_inv), self._f32(volume),
             float(mu), float(lam), self._f32(grad),
@@ -347,33 +442,68 @@ class NativeBackend:
         update = np.empty((n, 3), dtype=np.float32)
         log_scale = np.empty((1, 3), dtype=np.float32)
         pin_u8 = np.ascontiguousarray(pinned, dtype=np.uint8)
-        b0 = net.blocks[0]
 
-        rc = self.lib.nedo_network_forward_d1(
-            n, net.width,
-            self._f32(grad),
-            self._f32(history.last_gradient),
-            self._f32(history.last_update),
-            self._f32(history.log_scale),
-            pin_u8.ctypes.data_as(_C_U8_P),
-            self._i32(graph.neighbors),
-            self._i32(graph.row_ptr),
-            self._f32(net.enc_w0), self._f32(net.enc_b0),
-            self._f32(net.enc_w2), self._f32(net.enc_b2),
-            self._f32(b0["norm1_w"]), self._f32(b0["norm1_b"]),
-            self._f32(b0["proj_w"]), self._f32(b0["proj_b"]),
-            self._f32(b0["norm2_w"]), self._f32(b0["norm2_b"]),
-            self._f32(b0["mlp_w0"]), self._f32(b0["mlp_b0"]),
-            self._f32(b0["mlp_w2"]), self._f32(b0["mlp_b2"]),
-            self._f32(net.out_norm_w), self._f32(net.out_norm_b),
-            self._f32(net.dir_w0), self._f32(net.dir_b0),
-            self._f32(net.dir_w2), self._f32(net.dir_b2),
-            self._f32(net.scl_w0), self._f32(net.scl_b0),
-            self._f32(net.scl_w2), self._f32(net.scl_b2),
-            self._f32(raw_grad),
-            self._f32(update),
-            self._f32(log_scale),
-        )
+        if net.depth == 1:
+            b0 = net.blocks[0]
+            rc = self.lib.nedo_network_forward_d1(
+                n, net.width,
+                self._f32(grad),
+                self._f32(history.last_gradient),
+                self._f32(history.last_update),
+                self._f32(history.log_scale),
+                pin_u8.ctypes.data_as(_C_U8_P),
+                self._i32(graph.neighbors),
+                self._i32(graph.row_ptr),
+                self._f32(net.enc_w0), self._f32(net.enc_b0),
+                self._f32(net.enc_w2), self._f32(net.enc_b2),
+                self._f32(b0["norm1_w"]), self._f32(b0["norm1_b"]),
+                self._f32(b0["proj_w"]), self._f32(b0["proj_b"]),
+                self._f32(b0["norm2_w"]), self._f32(b0["norm2_b"]),
+                self._f32(b0["mlp_w0"]), self._f32(b0["mlp_b0"]),
+                self._f32(b0["mlp_w2"]), self._f32(b0["mlp_b2"]),
+                self._f32(net.out_norm_w), self._f32(net.out_norm_b),
+                self._f32(net.dir_w0), self._f32(net.dir_b0),
+                self._f32(net.dir_w2), self._f32(net.dir_b2),
+                self._f32(net.scl_w0), self._f32(net.scl_b0),
+                self._f32(net.scl_w2), self._f32(net.scl_b2),
+                self._f32(raw_grad),
+                self._f32(update),
+                self._f32(log_scale),
+            )
+        elif self._has_dn:
+            d = net.depth
+            ptr_arr_t = _C_F32_P * d
+            def _ptrs(key: str):
+                return ptr_arr_t(*(self._f32(blk[key]) for blk in net.blocks))
+
+            rc = self.lib.nedo_network_forward_dn(
+                n, net.width, d,
+                self._f32(grad),
+                self._f32(history.last_gradient),
+                self._f32(history.last_update),
+                self._f32(history.log_scale),
+                pin_u8.ctypes.data_as(_C_U8_P),
+                self._i32(graph.neighbors),
+                self._i32(graph.row_ptr),
+                self._f32(net.enc_w0), self._f32(net.enc_b0),
+                self._f32(net.enc_w2), self._f32(net.enc_b2),
+                _ptrs("norm1_w"), _ptrs("norm1_b"),
+                _ptrs("proj_w"), _ptrs("proj_b"),
+                _ptrs("norm2_w"), _ptrs("norm2_b"),
+                _ptrs("mlp_w0"), _ptrs("mlp_b0"),
+                _ptrs("mlp_w2"), _ptrs("mlp_b2"),
+                self._f32(net.out_norm_w), self._f32(net.out_norm_b),
+                self._f32(net.dir_w0), self._f32(net.dir_b0),
+                self._f32(net.dir_w2), self._f32(net.dir_b2),
+                self._f32(net.scl_w0), self._f32(net.scl_b0),
+                self._f32(net.scl_w2), self._f32(net.scl_b2),
+                self._f32(raw_grad),
+                self._f32(update),
+                self._f32(log_scale),
+            )
+        else:
+            rc = -1
+
         if rc != 0:
             return net.forward(grad, history, pinned, graph)
         return update, History(raw_grad, update, log_scale)

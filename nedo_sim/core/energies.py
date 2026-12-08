@@ -93,14 +93,17 @@ def cloth_stretching_gradient_numpy(
     tri_ka: float,
     grad: np.ndarray,
     active_mask: np.ndarray | None = None,
+    face_mu: np.ndarray | None = None,
+    face_bulk: np.ndarray | None = None,
+    face_slope: np.ndarray | None = None,
 ) -> float:
     """Exact 2D Neo-Hookean cloth stretching energy gradient (accumulates into grad)."""
     if len(faces) == 0:
         return 0.0
     bulk, slope = stretching_coefficients(tri_ke, tri_ka)
-    mu = np.float32(tri_ke)
-    bulk_f = np.float32(bulk)
-    slope_f = np.float32(slope)
+    mu = np.float32(tri_ke) if face_mu is None else face_mu.astype(np.float32, copy=False)
+    bulk_f = np.float32(bulk) if face_bulk is None else face_bulk.astype(np.float32, copy=False)
+    slope_f = np.float32(slope) if face_slope is None else face_slope.astype(np.float32, copy=False)
 
     i0, i1, i2 = faces[:, 0], faces[:, 1], faces[:, 2]
     a = x[i1] - x[i0]
@@ -123,9 +126,10 @@ def cloth_stretching_gradient_numpy(
     eff_area = area if active_mask is None else np.where(active_mask, area, np.float32(0.0))
     a_col = eff_area[:, None]
     d_col = (np.float32(2.0) * deriv)[:, None]
+    mu_col = mu if np.ndim(mu) == 0 else mu[:, None]
 
-    p0 = a_col * (mu * f0 + d_col * np.cross(f1, cross))
-    p1 = a_col * (mu * f1 + d_col * np.cross(cross, f0))
+    p0 = a_col * (mu_col * f0 + d_col * np.cross(f1, cross))
+    p1 = a_col * (mu_col * f1 + d_col * np.cross(cross, f0))
 
     g1 = p0 * dm00 + p1 * dm01
     g2 = p0 * dm10 + p1 * dm11
@@ -143,11 +147,17 @@ def cloth_stretching_energy_numpy(
     area: np.ndarray,
     tri_ke: float,
     tri_ka: float,
+    face_mu: np.ndarray | None = None,
+    face_bulk: np.ndarray | None = None,
+    face_slope: np.ndarray | None = None,
 ) -> float:
     """Exact 2D Neo-Hookean cloth stretching scalar energy (for verification & diagnostics)."""
     if len(faces) == 0:
         return 0.0
     bulk, slope = stretching_coefficients(tri_ke, tri_ka)
+    mu_v = tri_ke if face_mu is None else face_mu.astype(np.float64, copy=False)
+    bulk_v = bulk if face_bulk is None else face_bulk.astype(np.float64, copy=False)
+    slope_v = slope if face_slope is None else face_slope.astype(np.float64, copy=False)
     i0, i1, i2 = faces[:, 0], faces[:, 1], faces[:, 2]
     a = x[i1].astype(np.float64) - x[i0].astype(np.float64)
     b = x[i2].astype(np.float64) - x[i0].astype(np.float64)
@@ -158,9 +168,16 @@ def cloth_stretching_energy_numpy(
     det = np.sum(cross * cross, axis=-1)
     ratio = np.sqrt(np.maximum(det, 1e-20))
     inv = np.sum(f0 * f0, axis=-1) + np.sum(f1 * f1, axis=-1)
-    density = 0.5 * tri_ke * (inv - 2.0 * ratio) + 0.5 * bulk * (ratio - 1.0) ** 2
-    density = np.where(det < 1e-20, density + slope * (det - 1e-20), density)
+    density = 0.5 * mu_v * (inv - 2.0 * ratio) + 0.5 * bulk_v * (ratio - 1.0) ** 2
+    density = np.where(det < 1e-20, density + slope_v * (det - 1e-20), density)
     return float(np.sum(area.astype(np.float64) * density))
+
+
+def _wrap_pi(angle: np.ndarray) -> np.ndarray:
+    pi_f = np.float32(np.pi)
+    two_pi_f = np.float32(2.0 * np.pi)
+    diff = np.where(angle > pi_f, angle - two_pi_f, angle)
+    return np.where(diff < -pi_f, diff + two_pi_f, diff)
 
 
 def cloth_bending_gradient_numpy(
@@ -168,6 +185,7 @@ def cloth_bending_gradient_numpy(
     hinges: np.ndarray,
     weights: np.ndarray,
     grad: np.ndarray,
+    rest_angles: np.ndarray | None = None,
 ) -> None:
     """Exact dihedral-angle bending energy gradient (accumulates into grad)."""
     if len(hinges) == 0:
@@ -178,9 +196,9 @@ def cloth_bending_gradient_numpy(
     b = x3 - x0
     c = x3 - x1
     d = x2 - x1
+    edge = x3 - x2
     first = np.cross(a, b)
     second = np.cross(c, d)
-    edge = x3 - x2
 
     al = np.linalg.norm(first, axis=-1)
     bl = np.linalg.norm(second, axis=-1)
@@ -200,6 +218,8 @@ def cloth_bending_gradient_numpy(
     cosine = np.sum(n1 * n2, axis=-1)
     sine = np.sum(tang * cross, axis=-1)
     angle = np.arctan2(sine, cosine)
+    if rest_angles is not None:
+        angle = _wrap_pi(angle - rest_angles.astype(np.float32, copy=False))
 
     denom = np.maximum(cosine * cosine + sine * sine, np.float32(1e-12))
     scale = np.where(valid, weights * angle / denom, np.float32(0.0))
@@ -226,7 +246,12 @@ def cloth_bending_gradient_numpy(
     np.add.at(grad, h3, gb + gc + ge)
 
 
-def cloth_bending_energy_numpy(x: np.ndarray, hinges: np.ndarray, weights: np.ndarray) -> float:
+def cloth_bending_energy_numpy(
+    x: np.ndarray,
+    hinges: np.ndarray,
+    weights: np.ndarray,
+    rest_angles: np.ndarray | None = None,
+) -> float:
     if len(hinges) == 0:
         return 0.0
     x64 = x.astype(np.float64)
@@ -242,6 +267,10 @@ def cloth_bending_energy_numpy(x: np.ndarray, hinges: np.ndarray, weights: np.nd
     n2 = second / np.where(valid, bl, 1.0)[:, None]
     tang = edge / np.where(valid, el, 1.0)[:, None]
     angle = np.arctan2(np.sum(tang * np.cross(n1, n2), axis=-1), np.sum(n1 * n2, axis=-1))
+    if rest_angles is not None:
+        diff = angle - rest_angles.astype(np.float64, copy=False)
+        diff = np.where(diff > np.pi, diff - 2.0 * np.pi, diff)
+        angle = np.where(diff < -np.pi, diff + 2.0 * np.pi, diff)
     return float(np.sum(np.where(valid, 0.5 * weights.astype(np.float64) * angle * angle, 0.0)))
 
 
@@ -253,6 +282,7 @@ def tet_elasticity_gradient_numpy(
     mu: float,
     lam: float,
     grad: np.ndarray,
+    stiffness_scale: np.ndarray | None = None,
 ) -> None:
     """Exact 3D Stable Neo-Hookean tetrahedral elasticity gradient (accumulates into grad)."""
     if len(tets) == 0:
@@ -267,10 +297,17 @@ def tet_elasticity_gradient_numpy(
     c2 = np.cross(f0, f1)
 
     j_det = np.sum(f0 * c0, axis=-1)
-    pressure = (np.float32(lam) * (j_det - np.float32(1.0 + mu / max(lam, 1e-8))))[:, None]
-    mu_f = np.float32(mu)
+    if stiffness_scale is not None:
+        sc = stiffness_scale.astype(np.float32, copy=False)
+        mu_v = (np.float32(mu) * sc)[:, None]
+        lam_v = np.float32(lam) * sc
+        shift = np.float32(1.0) + np.float32(mu / max(lam, 1e-8))
+        pressure = (lam_v * (j_det - shift))[:, None]
+    else:
+        mu_v = np.float32(mu)
+        pressure = (np.float32(lam) * (j_det - np.float32(1.0 + mu / max(lam, 1e-8))))[:, None]
 
-    stress = np.stack([mu_f * f0 + pressure * c0, mu_f * f1 + pressure * c1, mu_f * f2 + pressure * c2], axis=-1)
+    stress = np.stack([mu_v * f0 + pressure * c0, mu_v * f1 + pressure * c1, mu_v * f2 + pressure * c2], axis=-1)
     h = (volume[:, None, None] * stress) @ np.swapaxes(dm_inv, 1, 2)  # (T, 3, 3)
     gj, gk, gl = h[:, :, 0], h[:, :, 1], h[:, :, 2]
 
@@ -287,6 +324,7 @@ def tet_elasticity_energy_numpy(
     volume: np.ndarray,
     mu: float,
     lam: float,
+    stiffness_scale: np.ndarray | None = None,
 ) -> float:
     if len(tets) == 0:
         return 0.0
@@ -297,10 +335,13 @@ def tet_elasticity_energy_numpy(
     f = ds @ dm_inv.astype(np.float64)
     f0, f1, f2 = f[:, :, 0], f[:, :, 1], f[:, :, 2]
     c0 = np.cross(f1, f2)
+    sc = 1.0 if stiffness_scale is None else stiffness_scale.astype(np.float64, copy=False)
+    mu_v = mu * sc
+    lam_v = lam * sc
     stretch = np.sum(f0 * c0, axis=-1) - 1.0 - mu / lam
     inv = np.sum(f * f, axis=(1, 2))
     return float(np.sum(volume.astype(np.float64) * (
-        0.5 * mu * (inv - 3.0) + 0.5 * lam * stretch * stretch - 0.5 * mu * mu / lam
+        0.5 * mu_v * (inv - 3.0) + 0.5 * lam_v * stretch * stretch - 0.5 * mu_v * mu_v / np.maximum(lam_v, 1e-12)
     )))
 
 
@@ -321,3 +362,17 @@ def stitch_gradient_numpy(
     np.add.at(grad, i, force)
     np.add.at(grad, j, -(np.float32(1.0) - r) * force)
     np.add.at(grad, k, -r * force)
+
+
+def attachment_gradient_numpy(
+    x: np.ndarray,
+    attachment_ids: np.ndarray,
+    attachment_targets: np.ndarray,
+    attachment_stiffness: float,
+    grad: np.ndarray,
+) -> None:
+    """Soft spring attachment constraint gradient matching upstream StitchEnergy."""
+    if len(attachment_ids) == 0 or attachment_stiffness <= 0.0:
+        return
+    gap = x[attachment_ids] - attachment_targets
+    np.add.at(grad, attachment_ids, np.float32(attachment_stiffness) * gap)

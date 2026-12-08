@@ -56,17 +56,21 @@ jobs:
             'nedo_backend_info',
             'nedo_vertex_grad',
             'nedo_cloth_elasticity_grad',
+            'nedo_cloth_elasticity_grad_ex',
             'nedo_tet_elasticity_grad',
+            'nedo_tet_elasticity_grad_ex',
             'nedo_detect_self_contacts',
             'nedo_cloth_contact_grad',
             'nedo_dat_project',
-            'nedo_network_forward_d1'
+            'nedo_network_forward_d1',
+            'nedo_network_forward_dn'
           )) {
             if (-not ($dump | Select-String -SimpleMatch $name)) { throw "Missing export: $name" }
           }
 
       - name: Run native runtime tests on Windows
         run: |
+          python tests/test_security_checkpoints.py
           python tests/test_core_parity.py
           python tests/test_physics_regressions.py
 

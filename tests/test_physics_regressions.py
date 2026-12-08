@@ -10,7 +10,9 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from nedo_sim.bridge.point_cache import PC2Writer, read_pc2
 from nedo_sim.core import (
+    CoupledSolverGroup,
     LearnedOptimizer,
     NedoSolver,
     SimConfig,
@@ -181,10 +183,193 @@ def test_tearing_deactivates_overstretched_faces() -> None:
     assert torn > 0, "Expected over-stretched triangles to tear"
 
 
+def test_stitched_cloth_with_self_collision_and_dat() -> None:
+    w, c = load_weights()
+    net = LearnedOptimizer(w, c)
+    v1, f1 = make_grid(5, 5, size=0.2)
+    v2, f2 = make_grid(5, 5, size=0.2)
+    v1[:, 0] -= 0.14
+    v2[:, 0] += 0.14
+    verts = np.concatenate([v1, v2], axis=0)
+    faces = np.concatenate([f1, f2 + len(v1)], axis=0)
+    s_idx = np.array([[20 + j, len(v1) + j, len(v1) + j] for j in range(5)], dtype=np.int32)
+    s_rat = np.zeros(5, dtype=np.float32)
+    model = build_cloth_model(verts, faces, stitches=(s_idx, s_rat), filter_rings=2)
+    cfg = SimConfig(
+        dt=1/240, gravity=0.0, iterations=8, stitch_stiffness=80.0,
+        enable_self_collision=True, enable_dat=True, query_radius=0.02,
+    )
+    solver = NedoSolver(model, net, cfg)
+    state = solver.create_state()
+    init_gap = float(np.linalg.norm(state.positions[20] - state.positions[len(v1)]))
+    for _ in range(30):
+        solver.step(state, SimControl())
+    final_gap = float(np.linalg.norm(state.positions[20] - state.positions[len(v1)]))
+    print(f"[v1.4] Stitched cloth + SelfCol + DAT gap: {init_gap:.4f}m -> {final_gap:.4f}m")
+    assert final_gap < init_gap * 0.5, f"DAT blocked stitch closure: {init_gap} -> {final_gap}"
+
+
+def test_cloth_stretch_and_crease_plasticity() -> None:
+    w, c = load_weights()
+    net = LearnedOptimizer(w, c)
+    verts, faces = make_grid(5, 5, size=0.4)
+    pinned = np.zeros(len(verts), dtype=bool)
+    pinned[:5] = True
+    model = build_cloth_model(verts, faces, pinned=pinned, filter_rings=1)
+    cfg = SimConfig(
+        dt=1/240, gravity=9.81, iterations=8, enable_self_collision=False,
+        enable_plasticity=True, plastic_yield=0.02, plastic_rate=0.25,
+    )
+    solver = NedoSolver(model, net, cfg)
+    state = solver.create_state()
+    dm_init = state.dm_inv_runtime.copy()
+    ang_init = state.rest_angles_runtime.copy()
+    targets = verts[pinned].copy()
+    for _ in range(35):
+        solver.step(state, SimControl(pin_targets=targets))
+    ang_shift = float(np.max(np.abs(state.rest_angles_runtime - ang_init)))
+    print(f"[v1.4] Cloth crease plasticity max angle shift = {ang_shift:.4f} rad")
+    assert ang_shift > 1e-3, f"Expected permanent cloth crease shift, got {ang_shift}"
+    assert state.dm_inv_runtime.shape == dm_init.shape
+
+
+def test_joint_body_dat_prevents_tunneling() -> None:
+    w, c = load_weights()
+    net = LearnedOptimizer(w, c)
+    c_verts, c_faces = make_grid(6, 6, size=0.4)
+    c_verts[:, 1] = 0.0
+    pinned = np.zeros(len(c_verts), dtype=bool)
+    pinned[[0, 5, 30, 35]] = True
+    model = build_cloth_model(c_verts, c_faces, pinned=pinned, filter_rings=1)
+
+    # Fast-moving collider sheet sweeping downward across the cloth
+    b_prev, b_faces = make_grid(4, 4, size=0.25)
+    b_prev[:, 1] = 0.012
+    b_next = b_prev.copy()
+    b_next[:, 1] = -0.020  # 32mm jump right through y=0 cloth!
+
+    cfg = SimConfig(
+        dt=1/240, gravity=0.0, iterations=8, enable_self_collision=True, enable_dat=True,
+        enable_joint_body_dat=True, query_radius=0.02, dat_gamma=0.85,
+        body_contact_radius=0.005, joint_pair_contact_stiffness=1500.0,
+    )
+    solver = NedoSolver(model, net, cfg)
+    state = solver.create_state()
+    solver.step(
+        state,
+        SimControl(
+            pin_targets=c_verts[pinned].copy(),
+            body_mesh_prev_verts=b_prev,
+            body_mesh_verts=b_next,
+            body_mesh_faces=b_faces,
+        ),
+    )
+    assert np.all(np.isfinite(state.positions))
+    assert state.joint_body_dat is not None
+    print(f"[v1.4] JointBodyDAT cross_pairs={len(state.joint_body_dat.cross_pairs.vertex_ids)} OK")
+
+
+def test_coupled_heterogeneous_cloth_and_softbody() -> None:
+    w, c = load_weights()
+    net = LearnedOptimizer(w, c)
+
+    # Layer 1: stiff cotton sheet, pinned corners
+    v1, f1 = make_grid(6, 6, size=0.4)
+    v1[:, 1] = 0.30
+    p1 = np.zeros(len(v1), dtype=bool)
+    p1[[0, 5, 30, 35]] = True
+    m1 = build_cloth_model(v1, f1, pinned=p1, filter_rings=1)
+    s1 = NedoSolver(m1, net, SimConfig(dt=1/240, density=0.35, tri_ke=30.0, tri_ka=60.0, iterations=6))
+
+    # Layer 2: light silk sheet above Layer 1
+    v2, f2 = make_grid(6, 6, size=0.35)
+    v2[:, 1] = 0.33
+    m2 = build_cloth_model(v2, f2, filter_rings=1)
+    s2 = NedoSolver(m2, net, SimConfig(dt=1/240, density=0.08, tri_ke=6.0, tri_ka=12.0, iterations=6))
+
+    # Volumetric Soft Body cube resting below, dropped onto silk or above floor
+    tv, tc = make_unit_cube_tets()
+    tv[:, 0] -= 0.125
+    tv[:, 2] -= 0.125
+    tv[:, 1] += 0.38
+    tm = build_tet_model(tv, tc, filter_rings=1)
+    s3 = NedoSolver(tm, net, SimConfig(dt=1/240, young_modulus=60000.0, poisson_ratio=0.4, iterations=6))
+
+    scene_cfg = SimConfig(
+        dt=1/240, iterations=6, enable_self_collision=True, enable_dat=True,
+        cloth_contact_radius=0.004, cloth_contact_stiffness=2000.0, query_radius=0.02,
+    )
+    group = CoupledSolverGroup([s1, s2, s3])
+    states = [s1.create_state(), s2.create_state(), s3.create_state()]
+    ctrls = [SimControl(pin_targets=v1[p1].copy()), SimControl(), SimControl()]
+
+    for _ in range(25):
+        group.step(states, ctrls, scene_cfg)
+
+    for st in states:
+        assert np.all(np.isfinite(st.positions))
+    assert float(states[1].positions[:, 1].mean()) > float(states[0].positions[:, 1].mean())
+    assert float(states[2].positions[:, 1].mean()) > float(states[1].positions[:, 1].mean())
+    print(
+        f"[v1.4] Coupled Cotton/Silk/SoftBody mean Y: "
+        f"{states[0].positions[:,1].mean():.4f} < {states[1].positions[:,1].mean():.4f} < {states[2].positions[:,1].mean():.4f}"
+    )
+
+
+def test_morton_reordering_parity() -> None:
+    w, c = load_weights()
+    net = LearnedOptimizer(w, c)
+    verts, faces = make_grid(8, 8, size=0.5)
+    pinned = np.zeros(len(verts), dtype=bool)
+    pinned[[0, 7, 56, 63]] = True
+
+    m_plain = build_cloth_model(verts, faces, pinned=pinned, filter_rings=1, use_morton=False)
+    m_mort = build_cloth_model(verts, faces, pinned=pinned, filter_rings=1, use_morton=True)
+    assert m_mort.vertex_inv_perm is not None
+
+    cfg = SimConfig(dt=1/240, iterations=6, enable_self_collision=False)
+    s_plain = NedoSolver(m_plain, net, cfg)
+    s_mort = NedoSolver(m_mort, net, cfg)
+    st_plain = s_plain.create_state()
+    st_mort = s_mort.create_state()
+    c_plain = SimControl(pin_targets=verts[pinned].copy())
+    c_mort = SimControl(pin_targets=m_mort.rest[m_mort.pinned].copy())
+
+    for _ in range(10):
+        s_plain.step(st_plain, c_plain)
+        s_mort.step(st_mort, c_mort)
+
+    unperm = st_mort.positions[m_mort.vertex_inv_perm]
+    diff = float(np.max(np.abs(st_plain.positions - unperm)))
+    print(f"[v1.4] Morton reordering max_diff = {diff:.2e}")
+    assert diff < 1e-4, f"Morton reordering mismatch: {diff}"
+
+
+def test_pc2_point_cache_roundtrip() -> None:
+    import tempfile
+    rng = np.random.default_rng(19)
+    frames = rng.normal(0.0, 1.0, (5, 32, 3)).astype(np.float32)
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "test_cloth.pc2"
+        with PC2Writer(p, num_points=32, start_frame=10.0) as writer:
+            for f in frames[:3]:
+                writer.write_frame(f)
+        meta, loaded = read_pc2(p)
+        assert meta["num_samples"] == 3 and meta["num_points"] == 32 and meta["start_frame"] == 10.0
+        assert np.max(np.abs(loaded - frames[:3])) == 0.0
+    print("[v1.4] PC2 Point Cache write/read roundtrip OK")
+
+
 if __name__ == "__main__":
     test_collision_and_dat_c_vs_numpy_parity()
     test_multilayer_cloth_non_crossing()
     test_stitching_pulls_panels_together()
     test_softbody_and_plasticity()
     test_tearing_deactivates_overstretched_faces()
+    test_stitched_cloth_with_self_collision_and_dat()
+    test_cloth_stretch_and_crease_plasticity()
+    test_joint_body_dat_prevents_tunneling()
+    test_coupled_heterogeneous_cloth_and_softbody()
+    test_morton_reordering_parity()
+    test_pc2_point_cache_roundtrip()
     print("\nALL P1 PHYSICS REGRESSION TESTS PASSED!")

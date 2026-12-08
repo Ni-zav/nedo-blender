@@ -5,6 +5,7 @@ import bpy
 from bpy.props import EnumProperty
 
 from .bridge import get_session
+from .bridge.point_cache import remove_mesh_cache_modifier
 from .core.native_bridge import compile_native_library, get_native_backend
 
 
@@ -122,8 +123,80 @@ class NEDO_OT_reset_sim(bpy.types.Operator):
 
 class NEDO_OT_bake_timeline(bpy.types.Operator):
     bl_idname = "nedo.bake_timeline"
-    bl_label = "Bake to Shape Keys"
-    bl_description = "Bake the NeDO simulation across the frame range into animated Shape Keys"
+    bl_label = "Bake Timeline"
+    bl_description = "Bake the NeDO simulation across the frame range into Point Cache (.pc2) or Shape Keys (ESC to cancel)"
+
+    _timer = None
+    _bake_ctx = None
+    _cur_frame: int = 0
+    _total_frames: int = 1
+
+    def _cleanup_modal(self, context):
+        wm = context.window_manager
+        if self._timer is not None:
+            wm.event_timer_remove(self._timer)
+            self._timer = None
+        wm.progress_end()
+
+    def invoke(self, context, event):
+        if context.window is None:
+            return self.execute(context)
+        session = get_session()
+        session.is_live_playing = False
+        s = context.scene.nedo_scene
+        f_start = min(s.bake_start, s.bake_end)
+        f_end = max(s.bake_start, s.bake_end)
+        self._bake_ctx = session.begin_bake(context, f_start, f_end)
+        if self._bake_ctx is None:
+            self.report({"WARNING"}, "No NeDO Cloth or Soft Body objects to bake")
+            return {"CANCELLED"}
+        self._cur_frame = f_start
+        self._total_frames = max(1, f_end - f_start + 1)
+        wm = context.window_manager
+        wm.progress_begin(0, self._total_frames)
+        self._timer = wm.event_timer_add(0.001, window=context.window)
+        wm.modal_handler_add(self)
+        return {"RUNNING_MODAL"}
+
+    def modal(self, context, event):
+        session = get_session()
+        if event.type in {"ESC", "RIGHTMOUSE"} and event.value == "PRESS":
+            self._cleanup_modal(context)
+            frames, secs = session.finish_bake(context, self._bake_ctx, restore=True)
+            self._bake_ctx = None
+            self.report({"WARNING"}, f"Bake cancelled after {frames} frame(s) ({secs:.2f}s)")
+            return {"CANCELLED"}
+
+        if event.type == "TIMER":
+            ctx = self._bake_ctx
+            if ctx is None:
+                self._cleanup_modal(context)
+                return {"CANCELLED"}
+            if self._cur_frame <= ctx.frame_end:
+                try:
+                    session.step_bake_frame(context, ctx, self._cur_frame)
+                except Exception as exc:
+                    self._cleanup_modal(context)
+                    session.finish_bake(context, ctx, restore=True)
+                    self._bake_ctx = None
+                    self.report({"ERROR"}, f"Bake failed at frame {self._cur_frame}: {exc}")
+                    return {"CANCELLED"}
+                done = self._cur_frame - ctx.frame_start + 1
+                context.window_manager.progress_update(done)
+                self._cur_frame += 1
+                return {"RUNNING_MODAL"}
+
+            self._cleanup_modal(context)
+            frames, secs = session.finish_bake(context, ctx, restore=True)
+            self._bake_ctx = None
+            self.report(
+                {"INFO"},
+                f"Baked {frames} frames ({ctx.mode.replace('_', ' ').title()}) in {secs:.2f}s "
+                f"({frames / max(secs, 1e-4):.1f} fps)",
+            )
+            return {"FINISHED"}
+
+        return {"PASS_THROUGH"}
 
     def execute(self, context):
         session = get_session()
@@ -131,7 +204,7 @@ class NEDO_OT_bake_timeline(bpy.types.Operator):
         s = context.scene.nedo_scene
         f_start = min(s.bake_start, s.bake_end)
         f_end = max(s.bake_start, s.bake_end)
-        frames, secs = session.bake_to_shape_keys(context, f_start, f_end)
+        frames, secs = session.bake_timeline(context, f_start, f_end)
         if frames == 0:
             self.report({"WARNING"}, "No NeDO Cloth or Soft Body objects to bake")
             return {"CANCELLED"}
@@ -142,18 +215,22 @@ class NEDO_OT_bake_timeline(bpy.types.Operator):
 class NEDO_OT_clear_bake(bpy.types.Operator):
     bl_idname = "nedo.clear_bake"
     bl_label = "Clear Bake"
-    bl_description = "Remove baked NeDO Shape Keys from simulated objects"
+    bl_description = "Remove baked NeDO Point Cache modifiers and Shape Keys from simulated objects"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         removed = 0
         for obj in context.scene.objects:
-            if obj.type == "MESH" and obj.data.shape_keys:
+            if obj.type != "MESH":
+                continue
+            if remove_mesh_cache_modifier(obj):
+                removed += 1
+            if obj.data.shape_keys:
                 for kb in list(obj.data.shape_keys.key_blocks):
                     if kb.name.startswith("NeDO_F"):
                         obj.shape_key_remove(kb)
                         removed += 1
-        self.report({"INFO"}, f"Removed {removed} baked NeDO shape key(s)")
+        self.report({"INFO"}, f"Cleared {removed} baked NeDO cache/shape key item(s)")
         return {"FINISHED"}
 
 

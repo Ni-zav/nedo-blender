@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
+import re
+import tempfile
 import time
 
 import numpy as np
@@ -9,6 +12,7 @@ import bpy
 
 from ..core import (
     ClothModel,
+    CoupledSolverGroup,
     LearnedOptimizer,
     NedoSolver,
     SimConfig,
@@ -19,25 +23,46 @@ from ..core import (
 )
 from .blender_mesh import (
     ColliderManager,
+    PinBinding,
     apply_positions_to_object,
     blender_to_nedo,
-    evaluate_pin_targets,
+    clear_torn_faces_on_object,
     extract_cloth_from_object,
-    extract_merged_cloth_from_objects,
+    extract_cloth_pin_indices,
     extract_softbody_from_object,
+    extract_softbody_pin_node_indices,
+    extract_tri_to_poly,
+    positions_to_local_z_up,
+    sync_torn_faces_to_object,
 )
+from .point_cache import PC2Writer, attach_mesh_cache_modifier, remove_mesh_cache_modifier
 
 
 @dataclass
 class ObjectSimEntry:
     obj_name: str
-    role: str  # "CLOTH" | "SOFTBODY" | "CLOTH_MERGED"
+    role: str  # "CLOTH" | "SOFTBODY"
     model: ClothModel | TetModel
     solver: NedoSolver
     state: SimState
     local_rest: np.ndarray
-    # For merged multi-layer cloth: list of (obj_name, v_start, v_end, local_rest)
-    member_slices: list[tuple[str, int, int, np.ndarray]] = field(default_factory=list)
+    pin_binding: PinBinding
+    pin_mode: str = "HARD"  # "HARD" | "ATTACH"
+    tri_to_poly: np.ndarray | None = None
+    last_torn_count: int = 0
+
+
+@dataclass
+class BakeSession:
+    mode: str  # "POINT_CACHE" | "SHAPE_KEYS"
+    frame_start: int
+    frame_end: int
+    orig_frame: int
+    t0: float
+    obj_names: list[str]
+    writers: dict[str, PC2Writer] = field(default_factory=dict)
+    cache_paths: dict[str, Path] = field(default_factory=dict)
+    frames_baked: int = 0
 
 
 class SimulationSession:
@@ -46,6 +71,7 @@ class SimulationSession:
     def __init__(self) -> None:
         self.entries: dict[str, ObjectSimEntry] = {}
         self.colliders = ColliderManager()
+        self._coupled_group: CoupledSolverGroup | None = None
         self.is_live_playing: bool = False
         self._network_cache: tuple[str, LearnedOptimizer] | None = None
         self.last_frame_ms: float = 0.0
@@ -94,6 +120,8 @@ class SimulationSession:
             cloth_contact_stiffness=s_props.cloth_contact_stiffness,
             friction_eps=s_props.friction_eps,
             stitch_stiffness=o_props.stitch_stiffness,
+            attachment_stiffness=o_props.attachment_stiffness,
+            preserve_rest_angles=o_props.preserve_rest_angles,
             enable_plasticity=o_props.enable_plasticity,
             plastic_yield=o_props.plastic_yield,
             plastic_rate=o_props.plastic_rate,
@@ -101,6 +129,7 @@ class SimulationSession:
             tear_threshold=o_props.tear_threshold,
             iterations=s_props.iterations,
             enable_dat=s_props.enable_dat,
+            enable_joint_body_dat=s_props.enable_joint_body_dat,
             query_radius=s_props.query_radius,
             dat_gamma=s_props.dat_gamma,
             reuse_contacts=s_props.reuse_contacts,
@@ -121,86 +150,81 @@ class SimulationSession:
         ]
 
     def _iter_member_objects(self, scene: bpy.types.Scene):
-        """Yield (obj, local_rest) for every simulated Blender object (handles merged multi-layer cloth)."""
+        """Yield (obj, local_rest) for every simulated Blender object."""
         for entry in self.entries.values():
-            if entry.member_slices:
-                for m_name, _s, _e, m_rest in entry.member_slices:
-                    obj = scene.objects.get(m_name)
-                    if obj is not None and obj.type == "MESH":
-                        yield obj, m_rest
-            else:
-                obj = scene.objects.get(entry.obj_name)
-                if obj is not None and obj.type == "MESH":
-                    yield obj, entry.local_rest
+            obj = scene.objects.get(entry.obj_name)
+            if obj is not None and obj.type == "MESH":
+                yield obj, entry.local_rest
 
-    def initialize(self, scene: bpy.types.Scene) -> int:
-        """Build solvers for all Cloth and Soft Body objects in the scene.
-
-        When Self-Collision is enabled and 2+ Cloth objects exist, merges them into a single
-        unified NeDO ClothModel so stacked garment layers collide penetration-free via DAT.
-        """
+    def initialize(self, scene: bpy.types.Scene, depsgraph: bpy.types.Depsgraph | None = None) -> int:
+        """Build per-object solvers and optional unified CoupledSurfaceContacts across Cloth & Soft Body."""
         self.reset(scene, restore_meshes=False)
         s_props = scene.nedo_scene
         net = self._get_network(s_props.weights_path)
         sim_objs = self._active_sim_objects(scene)
 
-        cloth_objs = [o for o in sim_objs if o.nedo_obj.role == "CLOTH"]
-        soft_objs = [o for o in sim_objs if o.nedo_obj.role == "SOFTBODY"]
-
-        if len(cloth_objs) >= 2 and s_props.enable_self_collision:
-            merged_model, slices = extract_merged_cloth_from_objects(
-                cloth_objs, filter_rings=s_props.filter_rings
-            )
-            cfg = self._build_config(scene, cloth_objs[0])
-            solver = NedoSolver(merged_model, net, cfg)
-            state = solver.create_state()
-            self.entries["__NeDO_MultiLayer_Cloth__"] = ObjectSimEntry(
-                obj_name=cloth_objs[0].name,
-                role="CLOTH_MERGED",
-                model=merged_model,
-                solver=solver,
-                state=state,
-                local_rest=np.empty((0, 3), dtype=np.float32),
-                member_slices=slices,
-            )
-            self.last_backend = solver.backend_name
-        else:
-            for obj in cloth_objs:
+        for obj in sim_objs:
+            o_props = obj.nedo_obj
+            freeze_pins = (o_props.pin_mode == "HARD")
+            if o_props.role == "CLOTH":
+                use_morton = len(obj.data.vertices) >= 2048
                 model, local_rest = extract_cloth_from_object(
-                    obj, pin_group=obj.nedo_obj.pin_group, filter_rings=s_props.filter_rings
+                    obj,
+                    pin_group=o_props.pin_group,
+                    filter_rings=s_props.filter_rings,
+                    preserve_rest_angles=o_props.preserve_rest_angles,
+                    density_group=o_props.density_group,
+                    stiffness_group=o_props.stiffness_group,
+                    bending_group=o_props.bending_group,
+                    weight_min_scale=o_props.weight_min_scale,
+                    use_morton=use_morton,
+                    freeze_pins=freeze_pins,
                 )
-                cfg = self._build_config(scene, obj)
-                solver = NedoSolver(model, net, cfg)
-                state = solver.create_state()
-                self.entries[obj.name] = ObjectSimEntry(
-                    obj_name=obj.name,
-                    role="CLOTH",
-                    model=model,
-                    solver=solver,
-                    state=state,
-                    local_rest=local_rest,
+                pin_idx = (
+                    np.nonzero(model.pinned)[0].astype(np.int32)
+                    if freeze_pins
+                    else extract_cloth_pin_indices(obj, model, o_props.pin_group)
                 )
-                self.last_backend = solver.backend_name
+                tri_poly = extract_tri_to_poly(obj)
+            else:
+                model, local_rest = extract_softbody_from_object(
+                    obj,
+                    pin_group=o_props.pin_group,
+                    resolution=o_props.tet_resolution,
+                    filter_rings=s_props.filter_rings,
+                    density_group=o_props.density_group,
+                    stiffness_group=o_props.stiffness_group,
+                    weight_min_scale=o_props.weight_min_scale,
+                    freeze_pins=freeze_pins,
+                )
+                pin_idx = (
+                    np.nonzero(model.pinned)[0].astype(np.int32)
+                    if freeze_pins
+                    else extract_softbody_pin_node_indices(obj, model, o_props.pin_group)
+                )
+                tri_poly = None
 
-        for obj in soft_objs:
-            model, local_rest = extract_softbody_from_object(
-                obj,
-                pin_group=obj.nedo_obj.pin_group,
-                resolution=obj.nedo_obj.tet_resolution,
-                filter_rings=s_props.filter_rings,
-            )
             cfg = self._build_config(scene, obj)
             solver = NedoSolver(model, net, cfg)
             state = solver.create_state()
+            pin_binding = PinBinding.build(obj, model, pin_idx, depsgraph=depsgraph)
             self.entries[obj.name] = ObjectSimEntry(
                 obj_name=obj.name,
-                role="SOFTBODY",
+                role=o_props.role,
                 model=model,
                 solver=solver,
                 state=state,
                 local_rest=local_rest,
+                pin_binding=pin_binding,
+                pin_mode=o_props.pin_mode,
+                tri_to_poly=tri_poly,
             )
             self.last_backend = solver.backend_name
+
+        if s_props.enable_self_collision and len(self.entries) >= 2:
+            self._coupled_group = CoupledSolverGroup([e.solver for e in self.entries.values()])
+        else:
+            self._coupled_group = None
 
         self.colliders.reset()
         self.total_steps = 0
@@ -214,140 +238,260 @@ class SimulationSession:
                         "co", np.ascontiguousarray(local_rest, dtype=np.float32).ravel()
                     )
                     obj.data.update()
+                clear_torn_faces_on_object(obj)
         self.entries.clear()
+        self._coupled_group = None
         self.colliders.reset()
         self.total_steps = 0
         self.last_frame_ms = 0.0
 
-    def _eval_entry_pins(self, scene: bpy.types.Scene, entry: ObjectSimEntry) -> np.ndarray | None:
-        if not entry.solver.has_pins:
-            return None
-        if not entry.member_slices:
-            obj = scene.objects.get(entry.obj_name)
-            if obj is None:
-                return None
-            return evaluate_pin_targets(obj, entry.local_rest, entry.model, entry.solver.pin_indices)
+    def _build_substep_control(
+        self,
+        entry: ObjectSimEntry,
+        obj: bpy.types.Object,
+        colliders: list[bpy.types.Object],
+        depsgraph: bpy.types.Depsgraph,
+        alpha: float,
+        inv_substeps: float,
+        body_mesh: tuple[np.ndarray, np.ndarray, np.ndarray] | None,
+    ) -> SimControl:
+        targets = entry.pin_binding.evaluate(obj, entry.local_rest, entry.model, substep_alpha=alpha)
+        pin_targets = targets if entry.pin_mode == "HARD" else None
+        attach_ids = entry.pin_binding.pin_indices if (entry.pin_mode == "ATTACH" and targets is not None) else None
+        attach_targets = targets if entry.pin_mode == "ATTACH" else None
 
-        # Merged multi-layer cloth: assemble world-space pin targets across member objects
-        pin_idx = entry.solver.pin_indices
-        targets = entry.model.rest[pin_idx].copy()
-        for m_name, v_start, v_end, m_rest in entry.member_slices:
-            obj = scene.objects.get(m_name)
-            if obj is None:
-                continue
-            mask = (pin_idx >= v_start) & (pin_idx < v_end)
-            if np.any(mask):
-                local_ids = pin_idx[mask] - v_start
-                mat = np.array(obj.matrix_world, dtype=np.float32)
-                world_z = (m_rest[local_ids] @ mat[:3, :3].T) + mat[:3, 3]
-                targets[mask] = blender_to_nedo(world_z)
-        return targets
+        b_pts, b_disp, b_nrm = self.colliders.query(
+            entry.state.positions,
+            colliders,
+            depsgraph=depsgraph,
+            cull_radius=max(entry.solver.config.body_contact_radius * 6.0, 0.05),
+            substep_alpha=alpha,
+            inv_substeps=inv_substeps,
+        )
+        return SimControl(
+            pin_targets=pin_targets,
+            body_points=b_pts,
+            body_disp=b_disp,
+            body_normals=b_nrm,
+            attachment_ids=attach_ids,
+            attachment_targets=attach_targets,
+            body_mesh_prev_verts=(body_mesh[0] if body_mesh is not None else None),
+            body_mesh_verts=(body_mesh[1] if body_mesh is not None else None),
+            body_mesh_faces=(body_mesh[2] if body_mesh is not None else None),
+        )
 
     def step_frame(self, context: bpy.types.Context) -> float:
         """Advance all simulated objects by one Blender frame (N substeps)."""
         scene = context.scene
+        depsgraph = context.evaluated_depsgraph_get()
         if not self.entries:
-            count = self.initialize(scene)
+            count = self.initialize(scene, depsgraph=depsgraph)
             if count == 0:
                 return 0.0
 
-        depsgraph = context.evaluated_depsgraph_get()
         colliders = self._active_colliders(scene)
-        substeps = max(1, int(scene.nedo_scene.substeps))
+        s_props = scene.nedo_scene
+        substeps = max(1, int(s_props.substeps))
         inv_substeps = 1.0 / substeps
 
         t0 = time.perf_counter()
-        # Extract collider meshes once per frame (static BVHs cached, moving colliders interpolated)
         self.colliders.begin_frame(colliders, depsgraph)
 
+        active_items: list[tuple[ObjectSimEntry, bpy.types.Object]] = []
         for entry in list(self.entries.values()):
-            primary_obj = scene.objects.get(entry.obj_name)
-            if primary_obj is None or primary_obj.type != "MESH":
+            obj = scene.objects.get(entry.obj_name)
+            if obj is None or obj.type != "MESH":
                 continue
-            entry.solver.config = self._build_config(scene, primary_obj)
+            entry.solver.config = self._build_config(scene, obj)
+            entry.pin_binding.begin_frame(scene, depsgraph)
+            active_items.append((entry, obj))
 
+        if not active_items:
+            return 0.0
+
+        use_coupled = (
+            self._coupled_group is not None
+            and s_props.enable_self_collision
+            and len(active_items) == len(self._coupled_group.solvers)
+            and len(active_items) >= 2
+        )
+
+        if use_coupled:
+            scene_cfg = self._build_config(scene, active_items[0][1])
+            states = [entry.state for entry, _ in active_items]
             for s in range(substeps):
                 alpha = (s + 1) * inv_substeps
-                pins = self._eval_entry_pins(scene, entry)
-                b_pts, b_disp, b_nrm = self.colliders.query(
-                    entry.state.positions,
-                    colliders,
-                    depsgraph=depsgraph,
-                    cull_radius=max(entry.solver.config.body_contact_radius * 6.0, 0.05),
-                    substep_alpha=alpha,
-                    inv_substeps=inv_substeps,
-                )
-                ctrl = SimControl(
-                    pin_targets=pins,
-                    body_points=b_pts,
-                    body_disp=b_disp,
-                    body_normals=b_nrm,
-                )
-                entry.solver.step(entry.state, ctrl)
+                controls = [
+                    self._build_substep_control(entry, obj, colliders, depsgraph, alpha, inv_substeps, None)
+                    for entry, obj in active_items
+                ]
+                self._coupled_group.step(states, controls, scene_cfg)
+        else:
+            for entry, obj in active_items:
+                for s in range(substeps):
+                    prev_alpha = s * inv_substeps
+                    alpha = (s + 1) * inv_substeps
+                    body_mesh = (
+                        self.colliders.combined_mesh_substep(prev_alpha, alpha)
+                        if (entry.solver.config.enable_joint_body_dat and entry.role == "CLOTH")
+                        else None
+                    )
+                    ctrl = self._build_substep_control(
+                        entry, obj, colliders, depsgraph, alpha, inv_substeps, body_mesh
+                    )
+                    entry.solver.step(entry.state, ctrl)
 
-            if entry.member_slices:
-                for m_name, v_start, v_end, _m_rest in entry.member_slices:
-                    m_obj = scene.objects.get(m_name)
-                    if m_obj is not None and m_obj.type == "MESH":
-                        apply_positions_to_object(
-                            m_obj, entry.state.positions[v_start:v_end], entry.model
-                        )
-            else:
-                apply_positions_to_object(primary_obj, entry.state.positions, entry.model)
-
+        for entry, obj in active_items:
+            apply_positions_to_object(obj, entry.state.positions, entry.model)
+            if (
+                entry.role == "CLOTH"
+                and entry.solver.config.enable_tearing
+                and entry.state.active_faces is not None
+                and entry.tri_to_poly is not None
+            ):
+                torn_n = int(np.count_nonzero(~entry.state.active_faces))
+                if torn_n > 0 or torn_n != entry.last_torn_count:
+                    sync_torn_faces_to_object(
+                        obj, entry.state.active_faces, entry.tri_to_poly, face_perm=entry.model.face_perm
+                    )
+                    entry.last_torn_count = torn_n
             self.last_backend = entry.solver.backend_name
 
         self.total_steps += 1
         self.last_frame_ms = (time.perf_counter() - t0) * 1000.0
         return self.last_frame_ms
 
-    def bake_to_shape_keys(
-        self, context: bpy.types.Context, frame_start: int, frame_end: int
-    ) -> tuple[int, float]:
-        """Bake frames [frame_start..frame_end] into animated Blender Shape Keys."""
+    @staticmethod
+    def _resolve_cache_dir(scene: bpy.types.Scene) -> Path:
+        raw = scene.nedo_scene.cache_dir.strip()
+        if raw:
+            return Path(bpy.path.abspath(raw))
+        if bpy.data.filepath:
+            return Path(bpy.data.filepath).parent / "nedo_cache"
+        return Path(tempfile.gettempdir()) / "nedo_cache"
+
+    @staticmethod
+    def _clear_object_shape_keys(obj: bpy.types.Object) -> None:
+        if obj.data.shape_keys:
+            for kb in list(obj.data.shape_keys.key_blocks):
+                if kb.name.startswith("NeDO_F"):
+                    obj.shape_key_remove(kb)
+
+    def begin_bake(
+        self, context: bpy.types.Context, frame_start: int, frame_end: int, mode: str | None = None
+    ) -> BakeSession | None:
         scene = context.scene
         t0 = time.perf_counter()
         orig_frame = scene.frame_current
+        bake_mode = mode or scene.nedo_scene.bake_mode
 
         scene.frame_set(frame_start)
-        count = self.initialize(scene)
+        depsgraph = context.evaluated_depsgraph_get()
+        count = self.initialize(scene, depsgraph=depsgraph)
         if count == 0:
-            return 0, 0.0
+            scene.frame_set(orig_frame)
+            return None
 
         member_objs = [obj for obj, _ in self._iter_member_objects(scene)]
-        for obj in member_objs:
-            if obj.data.shape_keys:
-                for kb in list(obj.data.shape_keys.key_blocks):
-                    if kb.name.startswith("NeDO_F"):
-                        obj.shape_key_remove(kb)
-            if not obj.data.shape_keys:
-                obj.shape_key_add(name="Basis", from_mix=False)
+        bake_ctx = BakeSession(
+            mode=bake_mode,
+            frame_start=frame_start,
+            frame_end=frame_end,
+            orig_frame=orig_frame,
+            t0=t0,
+            obj_names=[o.name for o in member_objs],
+        )
 
-        frames_baked = 0
-        for f in range(frame_start, frame_end + 1):
-            scene.frame_set(f)
-            if f > frame_start:
-                self.step_frame(context)
+        if bake_mode == "POINT_CACHE":
+            cache_dir = self._resolve_cache_dir(scene)
+            cache_dir.mkdir(parents=True, exist_ok=True)
             for obj in member_objs:
-                kb = obj.shape_key_add(name=f"NeDO_F{f:04d}", from_mix=False)
+                remove_mesh_cache_modifier(obj)
+                self._clear_object_shape_keys(obj)
+                safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", obj.name).strip("_") or "nedo_mesh"
+                pc2_path = cache_dir / f"{safe}.pc2"
+                writer = PC2Writer(pc2_path, len(obj.data.vertices), start_frame=float(frame_start))
+                writer.open()
+                bake_ctx.writers[obj.name] = writer
+                bake_ctx.cache_paths[obj.name] = pc2_path
+        else:
+            for obj in member_objs:
+                remove_mesh_cache_modifier(obj)
+                self._clear_object_shape_keys(obj)
+                if not obj.data.shape_keys:
+                    obj.shape_key_add(name="Basis", from_mix=False)
+
+        return bake_ctx
+
+    def step_bake_frame(self, context: bpy.types.Context, bake_ctx: BakeSession, frame: int) -> None:
+        scene = context.scene
+        scene.frame_set(frame)
+        if frame > bake_ctx.frame_start:
+            self.step_frame(context)
+
+        for name in bake_ctx.obj_names:
+            obj = scene.objects.get(name)
+            entry = self.entries.get(name)
+            if obj is None or entry is None:
+                continue
+            if bake_ctx.mode == "POINT_CACHE":
+                local_z = positions_to_local_z_up(obj, entry.state.positions, entry.model)
+                bake_ctx.writers[name].write_frame(local_z)
+            else:
+                kb = obj.shape_key_add(name=f"NeDO_F{frame:04d}", from_mix=False)
                 n_v = len(obj.data.vertices)
                 coords = np.empty(n_v * 3, dtype=np.float32)
                 obj.data.vertices.foreach_get("co", coords)
                 kb.data.foreach_set("co", coords)
-
-                if f > frame_start:
+                if frame > bake_ctx.frame_start:
                     kb.value = 0.0
-                    kb.keyframe_insert("value", frame=f - 1)
+                    kb.keyframe_insert("value", frame=frame - 1)
                 kb.value = 1.0
-                kb.keyframe_insert("value", frame=f)
-                if f < frame_end:
+                kb.keyframe_insert("value", frame=frame)
+                if frame < bake_ctx.frame_end:
                     kb.value = 0.0
-                    kb.keyframe_insert("value", frame=f + 1)
-            frames_baked += 1
+                    kb.keyframe_insert("value", frame=frame + 1)
+        bake_ctx.frames_baked += 1
 
-        self.reset(scene, restore_meshes=True)
-        scene.frame_set(orig_frame)
-        return frames_baked, (time.perf_counter() - t0)
+    def finish_bake(
+        self, context: bpy.types.Context, bake_ctx: BakeSession, restore: bool = True
+    ) -> tuple[int, float]:
+        scene = context.scene
+        for writer in bake_ctx.writers.values():
+            writer.close()
+
+        self.reset(scene, restore_meshes=restore)
+
+        if bake_ctx.mode == "POINT_CACHE" and bake_ctx.frames_baked > 0:
+            for name, pc2_path in bake_ctx.cache_paths.items():
+                obj = scene.objects.get(name)
+                if obj is not None and pc2_path.exists():
+                    attach_mesh_cache_modifier(obj, pc2_path, frame_start=bake_ctx.frame_start)
+
+        scene.frame_set(bake_ctx.orig_frame)
+        return bake_ctx.frames_baked, (time.perf_counter() - bake_ctx.t0)
+
+    def bake_to_shape_keys(
+        self, context: bpy.types.Context, frame_start: int, frame_end: int
+    ) -> tuple[int, float]:
+        """Bake frames [frame_start..frame_end] into animated Blender Shape Keys."""
+        return self.bake_timeline(context, frame_start, frame_end, mode="SHAPE_KEYS")
+
+    def bake_to_point_cache(
+        self, context: bpy.types.Context, frame_start: int, frame_end: int
+    ) -> tuple[int, float]:
+        """Bake frames [frame_start..frame_end] into .pc2 Point Cache + MESH_CACHE modifiers."""
+        return self.bake_timeline(context, frame_start, frame_end, mode="POINT_CACHE")
+
+    def bake_timeline(
+        self, context: bpy.types.Context, frame_start: int, frame_end: int, mode: str | None = None
+    ) -> tuple[int, float]:
+        bake_ctx = self.begin_bake(context, frame_start, frame_end, mode=mode)
+        if bake_ctx is None:
+            return 0, 0.0
+        for f in range(frame_start, frame_end + 1):
+            self.step_bake_frame(context, bake_ctx, f)
+        return self.finish_bake(context, bake_ctx, restore=True)
 
 
 _SESSION = SimulationSession()
