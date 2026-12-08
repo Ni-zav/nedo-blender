@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install NumPy
+        run: python -m pip install --no-cache-dir numpy
+      - name: Compile C99 native accelerator
+        run: python scripts/build_native.py
+      - name: Run C99 ASan + UBSan memory safety tests
+        run: |
+          cc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer tests/test_native_asan.c -lm -lpthread -o /tmp/test_native_asan
+          /tmp/test_native_asan
+      - name: Run security checkpoint regressions
+        run: python tests/test_security_checkpoints.py
+      - name: Run core parity and finite-difference gradient tests
+        run: python tests/test_core_parity.py
+      - name: Run physics and collision regressions
+        run: python tests/test_physics_regressions.py
+      - name: Build deterministic release package and verify checksums
+        run: |
+          python scripts/package_addon.py
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+
+  test-macos-arm64:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install NumPy
+        run: python -m pip install --no-cache-dir numpy
+      - name: Compile Apple Accelerate + GCD C99 native accelerator
+        run: python scripts/build_native.py
+      - name: Run C99 UBSan tests
+        run: |
+          clang -O1 -g -fsanitize=undefined -fno-omit-frame-pointer -fblocks tests/test_native_asan.c -framework Accelerate -lm -o /tmp/test_native_ubsan
+          /tmp/test_native_ubsan
+      - name: Run security, parity & physics suites
+        run: |
+          python tests/test_security_checkpoints.py
+          python tests/test_core_parity.py
+          python tests/test_physics_regressions.py

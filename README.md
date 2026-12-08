@@ -1,83 +1,78 @@
-# NeDO Neural Physics for Blender (4.2 LTS – 5.2+ LTS)
+# NeDO Neural Physics for Blender
 
-A fast, zero-dependency Blender add-on / extension powered by **Neural Deformable Optimizer (NeDO)** — the 113K-parameter learned iterative physics solver by Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles Macklin, and Anka He Chen (NVIDIA & Dalian University of Technology).
-
-- **Super Easy by Default**: 1-click **Cloth**, **Soft Body**, **Collider**, **Material Presets**, **Play Live**, **Bake Timeline**, and **Demo Scenes**.
-- **Full Complexity Inside `Advanced`**: All physical elasticity parameters, DAT penetration-free self-collision, loose-edge sewing/stitching, plasticity, tearing/fracture, wind, custom `.pt`/`.npz` checkpoints, and live diagnostics — tucked cleanly inside a collapsed **Advanced** section.
-- **Zero External Python Dependencies**: Ships with the official pretrained 113K-parameter NeDO weights (`nedo_2026_12_05.npz`) and a pure-Python `.pt` checkpoint loader. **No PyTorch, CUDA, Warp, or Conda required.**
-- **Blazing Fast**: Includes a compiled **Native C99 + Apple Accelerate BLAS / vForce SIMD** accelerator (`3.5x–10x` faster than pure NumPy), with automatic cross-platform NumPy fallback.
-
----
-
-## Benchmarks (Apple M4 MacBook Air, Blender 5.2.5 LTS)
-
-| Scenario | Mesh Complexity | Backend | Speed |
-|---|---|---|---|
-| Cloth Drop on Sphere | 841 verts / 1,568 tris (4 substeps × 6 iters) | Native C99 + Accelerate | **26.9 FPS** live / **26.6 FPS** bake |
-| Squishy Soft Body | 320 tetrahedra + barycentric skinning | Native C99 + Accelerate | **76.2 FPS** live |
-| Core Substep Microbenchmark | 1,089 verts / 2,048 tris (6 iters) | Native C99 + Accelerate | **6.25 ms/substep** (vs 21.71 ms NumPy) |
+> **Independent, Unofficial Integration**: This repository is an independent, community-built Blender add-on/extension integrating **Neural Deformable Optimizer (NeDO)**. It is **not** officially affiliated with, endorsed by, or maintained by NVIDIA, Dalian University of Technology, or the original NeDO authors.
+>
+> - **Original NeDO Research & Authors**: Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles Macklin, and Anka He Chen (Dalian University of Technology & NVIDIA)
+> - **Upstream Repository**: https://github.com/zhojyu/nedo
+> - **Official Project Page & WebGPU Demo**: https://zhoujingyu.com/nedo/
+> - **Original Paper**: https://zhoujingyu.com/nedo.pdf
 
 ---
 
-## Installation (Blender 5.2 LTS / 4.5 LTS / 4.2 LTS)
+## What Is Upstream vs. What This Project Contributes
 
-### Option A — Install Pre-Packaged Zip (Recommended)
-1. Locate `dist/nedo_sim-1.0.0.zip` (or build it via `python3 scripts/package_addon.py`).
-2. In Blender: **Edit → Preferences → Get Extensions** (or **Add-ons**) → click the top-right dropdown `▾` → **Install from Disk...**
-3. Select `dist/nedo_sim-1.0.0.zip` and enable **NeDO Neural Physics**.
-4. Open the 3D Viewport sidebar (`N` key) → click the **NeDO** tab.
-
-### Option B — Symlink for Live Development
-```bash
-# macOS (Blender 5.2)
-ln -s /Users/nigel/Documents/code/blender/nedo-blender/nedo_sim \
-  "$HOME/Library/Application Support/Blender/5.2/scripts/addons/nedo_sim"
-```
-(Replace `5.2` with `4.2` or `4.5` for other LTS versions.)
+- **From Upstream Research (`zhojyu/nedo` & Newton Physics, Apache-2.0)**:
+  - The 113,574-parameter `LearnedOptimizer` neural network architecture and physical incremental-potential formulation.
+  - Pretrained weights converted from `checkpoints/2026-12-05.pt` (SHA-256 verified; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+  - Divide-and-Truncate (DAT) separating-plane contact truncation adapted from Newton Physics (`Copyright (c) 2025-2026 The Newton Developers`).
+- **Original Engineering in This Repository (GPL-3.0-or-later)**:
+  - Zero-external-dependency Blender 4.2+ / 5.2 integration (no PyTorch, CUDA, Warp, or Conda required).
+  - Non-executable `.npz` weight loading (`allow_pickle=False`) with SHA-256 integrity checks and an offline fail-closed `.pt` converter (`scripts/convert_weights.py`).
+  - Native multi-threaded C99 + Apple Accelerate BLAS / vForce SIMD / GCD physics, self-collision, DAT, and neural inference kernels with automatic NumPy fallback.
+  - Easy-first Blender N-Panel UI (`View3D > N > NeDO`), material & quality presets, cached/interpolated BVH colliders, unified multi-layer cloth solver, automatic tetrahedral cage skinning for soft bodies, live viewport playback, and Shape Key baking.
 
 ---
 
-## Quick Start (30 Seconds)
+## Verified Benchmarks (Apple M4 MacBook Air)
 
-1. Open **3D Viewport → Sidebar (`N`) → NeDO**.
-2. Click **Demo: Cloth**, **2-Layer**, or **Soft Body** — or select your own mesh and click **Cloth** / **Soft Body** / **Collider**.
-3. Pick a **Preset** (*Cotton*, *Silk*, *Denim*, *Leather*, *Squishy Rubber*, *Soft Jelly*, etc.).
-4. Click **Play Live** to watch real-time simulation in the viewport, or **Bake Timeline** to bake animated Shape Keys for Cycles/Eevee rendering and FBX/USD/glTF export.
+Reproducible core solver timings (`dt = 1/240`, `5` NeDO iterations, `scripts/benchmark.py`; full report in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)):
 
----
+| Scenario | Vertices | Triangles | Backend | Mean / Substep |
+|---|---:|---:|---|---:|
+| 1K Cloth (no self-col) | 1,024 | 1,922 | Native C99 + Accelerate + GCD | **6.14 ms** (vs 32.91 ms NumPy) |
+| 5K Cloth (no self-col) | 5,041 | 9,800 | Native C99 + Accelerate + GCD | **21.21 ms** (vs 157.63 ms NumPy) |
+| 10K Cloth (no self-col) | 10,000 | 19,602 | Native C99 + Accelerate + GCD | **48.49 ms** |
+| 25K Cloth (no self-col) | 24,964 | 49,298 | Native C99 + Accelerate + GCD | **124.88 ms** |
+| 50K Cloth (no self-col) | 50,176 | 99,458 | Native C99 + Accelerate + GCD | **238.21 ms** |
+| 2-Layer Cloth + Self-Col + DAT | 1,152 | 2,116 | Native C99 + Accelerate + GCD | **20.64 ms** |
 
-## Folder Structure
-
-```text
-nedo-blender/
-├── README.md                      # This overview
-├── docs/
-│   ├── USER_GUIDE.md              # Easy mode + every Advanced parameter explained
-│   └── ARCHITECTURE.md            # Exact NeDO math, Y-up<->Z-up bridge, C99/Accelerate kernel
-├── dist/
-│   └── nedo_sim-1.0.0.zip         # Ready-to-install Blender 4.2–5.2+ LTS addon/extension zip
-├── nedo_sim/                      # The Blender addon package
-│   ├── blender_manifest.toml      # Blender 4.2+/5.2 Extension manifest
-│   ├── __init__.py                # Registration, bl_info, Add-on Preferences
-│   ├── properties.py              # Scene/Object properties & material presets
-│   ├── operators.py               # 1-click setup, Play Live, Bake, Demo Scenes, Native Build
-│   ├── ui.py                      # Easy-first N-Panel with collapsible Advanced section
-│   ├── weights/
-│   │   └── nedo_2026_12_05.npz    # Bundled 113K-param official NeDO weights
-│   ├── core/                      # Pure-NumPy + Native C99/Accelerate solver engine
-│   └── bridge/                    # Blender Mesh, BVHTree colliders, Tet cage, Shape Key baker
-├── scripts/
-│   ├── convert_weights.py         # Convert any official NeDO .pt checkpoint -> .npz (no PyTorch)
-│   ├── build_native.py            # Compile nedo_core.c for current CPU/OS
-│   └── package_addon.py           # Build dist/nedo_sim-1.0.0.zip
-└── tests/
-    └── test_core_parity.py        # Finite-diff gradient checks, C vs NumPy parity & benchmark
-```
+In Blender 5.2.5 LTS headless integration tests (including Blender BVH queries and mesh sync):
+- Single-layer Cloth Demo (`LIVE` quality, 4 substeps × 5 iters): **46.1 FPS**
+- Two-layer Cloth + Self-Collision + DAT (2 substeps × 4 iters): **33.1 FPS**
 
 ---
 
-## Credits & License
+## Installation (Blender 4.2+ / Tested on Blender 5.2.5 LTS)
 
-- **NeDO Paper & Pretrained Weights**: Zhou et al., *Neural Deformable Optimizer* (2026), [zhoujingyu.com/nedo](https://zhoujingyu.com/nedo/) ([Apache-2.0](reference_nedo/LICENSE)).
-- **DAT Collision**: Adapted from Newton Physics (Apache-2.0).
-- **NeDO Blender Add-on**: Licensed under **Apache-2.0**.
+1. Download `nedo_sim-1.3.0.zip` from [GitHub Releases](https://github.com/Ni-zav/nedo-blender/releases) (verify its SHA-256 against `SHA256SUMS.txt`).
+2. In Blender: **Edit → Preferences → Get Extensions** (or **Add-ons**) → `▾` → **Install from Disk...** → select `nedo_sim-1.3.0.zip`.
+3. Enable **NeDO Neural Physics** and open **3D Viewport → Sidebar (`N`) → NeDO**.
+
+---
+
+## Security & Offline Weight Conversion
+
+- **No `.pt` pickle execution inside Blender**: The runtime loader strictly accepts non-executable `.npz` files with `allow_pickle=False` and verifies the bundled weights against their SHA-256 checksum.
+- **No network access**: The add-on performs zero network requests.
+- **Explicit native compilation**: Pre-built Apple Silicon native acceleration is optional; compiling on other platforms only runs if the user explicitly clicks *Compile Native Accelerator*.
+- To convert a new upstream `.pt` checkpoint offline: `python3 scripts/convert_weights.py path/to/checkpoint.pt path/to/output.npz`.
+- See [SECURITY.md](SECURITY.md) for full security architecture and vulnerability reporting.
+
+---
+
+## Documentation
+
+- [User Guide](docs/USER_GUIDE.md)
+- [Technical Architecture](docs/ARCHITECTURE.md)
+- [Reproducible Benchmarks](docs/BENCHMARKS.md)
+- [Security Policy](SECURITY.md)
+- [Third-Party Notices & Provenance](THIRD_PARTY_NOTICES.md)
+- [Changelog](CHANGELOG.md)
+- [Audit Report](AUDIT_REPORT.md)
+
+---
+
+## License
+
+This Blender add-on/extension is licensed under the **GNU General Public License v3.0 or later (GPL-3.0-or-later)** — see [LICENSE](LICENSE).
+Upstream Apache-2.0 copyright notices and attributions (Neural Deformable Optimizer and Newton Physics DAT) are preserved in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
