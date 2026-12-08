@@ -50,6 +50,7 @@ jobs:
         run: |
           $dll = 'nedo_sim\core\native\libnedo_core_amd64.dll'
           $dump = dumpbin /exports $dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $dump
           foreach ($name in @(
             'nedo_backend_info',
