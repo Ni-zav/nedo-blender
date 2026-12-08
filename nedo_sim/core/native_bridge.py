@@ -55,8 +55,10 @@ def compile_native_library() -> tuple[bool, str]:
         res = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if res.returncode != 0:
             return False, f"Compiler failed ({res.returncode}): {res.stderr.strip()}"
-        global _CACHED_BACKEND
+        global _CACHED_BACKEND, _TRIED_LOAD, _TRIED_PATH_KEY
         _CACHED_BACKEND = None
+        _TRIED_LOAD = False
+        _TRIED_PATH_KEY = None
         return True, f"Built {dst.name}"
     except FileNotFoundError:
         return False, "C compiler (clang/cc) not found; using pure NumPy fallback."
@@ -379,16 +381,31 @@ class NativeBackend:
 
 _CACHED_BACKEND: NativeBackend | None = None
 _TRIED_LOAD = False
+_TRIED_PATH_KEY: tuple[str, int, int] | None = None
+
+
+def _lib_key(path: Path) -> tuple[str, int, int] | None:
+    """Fingerprint the native library so a newly added/replaced DLL is re-probed."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (str(path), st.st_mtime_ns, st.st_size)
 
 
 def get_native_backend(force_reload: bool = False) -> NativeBackend | None:
-    global _CACHED_BACKEND, _TRIED_LOAD
+    global _CACHED_BACKEND, _TRIED_LOAD, _TRIED_PATH_KEY
+    path = native_lib_path()
+    key = _lib_key(path)
+    if key != _TRIED_PATH_KEY:
+        _TRIED_PATH_KEY = key
+        _TRIED_LOAD = False
+        _CACHED_BACKEND = None
     if _CACHED_BACKEND is not None and not force_reload:
         return _CACHED_BACKEND
     if _TRIED_LOAD and not force_reload:
         return None
     _TRIED_LOAD = True
-    path = native_lib_path()
     if not path.exists():
         return None
     try:
