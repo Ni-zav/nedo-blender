@@ -26,6 +26,9 @@ jobs:
         with:
           python-version: "3.13"
 
+      - name: Install NumPy for Windows runtime verification
+        run: python -m pip install --no-cache-dir numpy
+
       # Provides cl/link environment; clang-cl is already present on windows-latest.
       - uses: ilammy/msvc-dev-cmd@v1
 
@@ -37,6 +40,10 @@ jobs:
           & $clang /nologo /O2 /LD /MT /D_CRT_SECURE_NO_WARNINGS `
             nedo_sim\core\native\nedo_core.c `
             /Fe:nedo_sim\core\native\libnedo_core_amd64.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -Force -ErrorAction SilentlyContinue `
+            nedo_sim\core\native\libnedo_core_amd64.lib, `
+            nedo_sim\core\native\libnedo_core_amd64.exp
           if (-not (Test-Path nedo_sim\core\native\libnedo_core_amd64.dll)) { throw "DLL not produced" }
 
       - name: Verify exported symbols
@@ -56,6 +63,11 @@ jobs:
           )) {
             if (-not ($dump | Select-String -SimpleMatch $name)) { throw "Missing export: $name" }
           }
+
+      - name: Run native runtime tests on Windows
+        run: |
+          python tests/test_core_parity.py
+          python tests/test_physics_regressions.py
 
       - name: Package addon including the Windows DLL
         run: python scripts/package_addon.py
