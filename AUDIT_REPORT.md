@@ -93,7 +93,7 @@ Full machine-readable results in `benchmarks/results.json` and report in `docs/B
 ## 7. Verified Release Artifacts & Checksums (`v1.3.0`)
 
 - **Package**: `dist/nedo_sim-1.3.0.zip` (`498.6 KB`, 21 files, deterministic/reproducible verified across two consecutive builds)
-- **ZIP SHA-256**: `731330c9efacc730e3049de84d5cc53cc179b1bc8f8a3e29c3802694b5951bf1`
+- **ZIP SHA-256**: `f85779d6bec7831639ea246c808ea16c8c3eceabd2e4ad2d98d127bca70a37b0`
 - **Bundled Weights SHA-256**: `6665e3b9d8669491e8de8759cb71a579cd96b47b0b83cbb63806e889453727c1`
 - **Checksums & Inventory**: `dist/SHA256SUMS.txt`, `dist/MANIFEST_INVENTORY.txt`
 
