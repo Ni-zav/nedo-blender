@@ -37,12 +37,15 @@ jobs:
           & $clang /nologo /O2 /LD /MT /D_CRT_SECURE_NO_WARNINGS `
             nedo_sim\core\native\nedo_core.c `
             /Fe:nedo_sim\core\native\libnedo_core_amd64.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path nedo_sim\core\native\libnedo_core_amd64.dll)) { throw "DLL not produced" }
+          Remove-Item -Force -ErrorAction SilentlyContinue nedo_sim\core\native\*.lib, nedo_sim\core\native\*.exp
 
       - name: Verify exported symbols
         run: |
           $dll = 'nedo_sim\core\native\libnedo_core_amd64.dll'
           $dump = dumpbin /exports $dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $dump
           foreach ($name in @(
             'nedo_backend_info',
@@ -56,6 +59,12 @@ jobs:
           )) {
             if (-not ($dump | Select-String -SimpleMatch $name)) { throw "Missing export: $name" }
           }
+
+      - name: Install NumPy and run Windows native parity & physics tests
+        run: |
+          python -m pip install --no-cache-dir numpy
+          python tests/test_core_parity.py
+          python tests/test_physics_regressions.py
 
       - name: Package addon including the Windows DLL
         run: python scripts/package_addon.py
