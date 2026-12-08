@@ -156,8 +156,15 @@ def detect_self_contacts_numpy(
     for f_id in range(num_faces):
         lx, ly, lz = tri_lo[f_id].tolist()
         hx, hy, hz = tri_hi[f_id].tolist()
-        # Cap degenerate giant triangles
         if (hx - lx + 1) * (hy - ly + 1) * (hz - lz + 1) > 64:
+            # Oversized triangle fallback: vectorized AABB check against all vertices
+            t_min = tri_pts[f_id].min(axis=0)
+            t_max = tri_pts[f_id].max(axis=0)
+            gap = np.maximum(np.maximum(t_min - positions, positions - t_max), 0.0)
+            hits = np.nonzero(np.sum(gap * gap, axis=-1) <= query_radius * query_radius)[0]
+            for v_id in hits.tolist():
+                vt_v.append(v_id)
+                vt_f.append(f_id)
             continue
         for cx in range(lx, hx + 1):
             for cy in range(ly, hy + 1):
@@ -167,8 +174,6 @@ def detect_self_contacts_numpy(
                         for v_id in bucket:
                             vt_v.append(v_id)
                             vt_f.append(f_id)
-        if len(vt_v) >= max_pairs:
-            break
 
     if vt_v:
         v_arr = np.array(vt_v, dtype=np.int32)

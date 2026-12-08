@@ -22,12 +22,24 @@
 #define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
 #include <dispatch/dispatch.h>
+#include <pthread.h>
 #define NEDO_USE_ACCELERATE 1
 #define NEDO_USE_GCD 1
+#define NEDO_USE_PTHREAD 1
+#elif defined(__linux__)
+#include <pthread.h>
+#define NEDO_USE_ACCELERATE 0
+#define NEDO_USE_GCD 0
+#define NEDO_USE_PTHREAD 1
 #else
 #define NEDO_USE_ACCELERATE 0
 #define NEDO_USE_GCD 0
+#define NEDO_USE_PTHREAD 0
 #endif
+
+static inline int valid_idx(int32_t idx, int limit) {
+    return idx >= 0 && idx < limit;
+}
 
 #if defined(_WIN32)
 #define NEDO_EXPORT __declspec(dllexport)
@@ -152,6 +164,7 @@ NEDO_EXPORT void nedo_vertex_grad(
  * 2. Cloth 2D Neo-Hookean Stretching + Dihedral Bending Gradient
  * ========================================================================= */
 NEDO_EXPORT void nedo_cloth_elasticity_grad(
+    int num_verts,
     const float *x,
     int num_faces,
     const int32_t *faces,
@@ -165,6 +178,7 @@ NEDO_EXPORT void nedo_cloth_elasticity_grad(
     float slope,
     float *grad
 ) {
+    if (num_verts <= 0 || !x || !grad) return;
     for (int f = 0; f < num_faces; ++f) {
         float ar = area[f];
         if (ar <= 0.0f) continue;
@@ -172,6 +186,7 @@ NEDO_EXPORT void nedo_cloth_elasticity_grad(
         int i0 = faces[f * 3 + 0];
         int i1 = faces[f * 3 + 1];
         int i2 = faces[f * 3 + 2];
+        if (!valid_idx(i0, num_verts) || !valid_idx(i1, num_verts) || !valid_idx(i2, num_verts)) continue;
 
         const float *x0 = x + i0 * 3;
         const float *x1 = x + i1 * 3;
@@ -252,6 +267,8 @@ NEDO_EXPORT void nedo_cloth_elasticity_grad(
         int h1 = hinges[h * 4 + 1];
         int h2 = hinges[h * 4 + 2];
         int h3 = hinges[h * 4 + 3];
+        if (!valid_idx(h0, num_verts) || !valid_idx(h1, num_verts) ||
+            !valid_idx(h2, num_verts) || !valid_idx(h3, num_verts)) continue;
 
         const float *x0 = x + h0 * 3;
         const float *x1 = x + h1 * 3;
@@ -330,6 +347,7 @@ NEDO_EXPORT void nedo_cloth_elasticity_grad(
  * 3. Volumetric 3D Stable Neo-Hookean Tetrahedral Elasticity Gradient
  * ========================================================================= */
 NEDO_EXPORT void nedo_tet_elasticity_grad(
+    int num_verts,
     const float *x,
     int num_tets,
     const int32_t *tets,
@@ -339,12 +357,15 @@ NEDO_EXPORT void nedo_tet_elasticity_grad(
     float lam,
     float *grad
 ) {
+    if (num_verts <= 0 || !x || !grad) return;
     float shift = 1.0f + mu / (lam > 1e-8f ? lam : 1e-8f);
     for (int t = 0; t < num_tets; ++t) {
         int i0 = tets[t * 4 + 0];
         int i1 = tets[t * 4 + 1];
         int i2 = tets[t * 4 + 2];
         int i3 = tets[t * 4 + 3];
+        if (!valid_idx(i0, num_verts) || !valid_idx(i1, num_verts) ||
+            !valid_idx(i2, num_verts) || !valid_idx(i3, num_verts)) continue;
 
         const float *x0 = x + i0 * 3;
         const float *x1 = x + i1 * 3;
@@ -524,17 +545,18 @@ NEDO_EXPORT void nedo_detect_self_contacts(
     int32_t *out_vt_f,
     int32_t *out_ee_a,
     int32_t *out_ee_b,
-    int32_t *out_counts /* [vt_count, ee_count] */
+    int32_t *out_counts /* [vt_count, ee_count, vt_overflow, ee_overflow] */
 ) {
     out_counts[0] = 0;
     out_counts[1] = 0;
-    if (num_faces <= 0 || query_radius <= 0.0f) return;
+    out_counts[2] = 0;
+    out_counts[3] = 0;
+    if (num_verts <= 0 || num_faces <= 0 || !pos || !faces || query_radius <= 0.0f || max_pairs <= 0) return;
 
     float cell_size = query_radius * 1.5f;
     if (cell_size < 1e-4f) cell_size = 1e-4f;
     float inv_cell = 1.0f / cell_size;
 
-    /* Power-of-two hash table size >= 2 * num_verts */
     uint32_t table_sz = 1024u;
     while (table_sz < (uint32_t)(num_verts * 2 + 16) && table_sz < (1u << 20)) table_sz <<= 1;
     uint32_t mask = table_sz - 1u;
@@ -560,42 +582,66 @@ NEDO_EXPORT void nedo_detect_self_contacts(
         head[h] = v;
     }
 
-    /* VT candidates */
+    /* VT candidates (with oversized-triangle fallback + exact overflow signaling) */
     int vt_n = 0;
+    int vt_overflow = 0;
     float r2_pad = query_radius * query_radius;
-    for (int f = 0; f < num_faces && vt_n < max_pairs; ++f) {
-        const float *p0 = pos + faces[f * 3 + 0] * 3;
-        const float *p1 = pos + faces[f * 3 + 1] * 3;
-        const float *p2 = pos + faces[f * 3 + 2] * 3;
-        float lo[3], hi[3];
+    for (int f = 0; f < num_faces; ++f) {
+        int fi0 = faces[f * 3 + 0], fi1 = faces[f * 3 + 1], fi2 = faces[f * 3 + 2];
+        if (!valid_idx(fi0, num_verts) || !valid_idx(fi1, num_verts) || !valid_idx(fi2, num_verts)) continue;
+        const float *p0 = pos + fi0 * 3;
+        const float *p1 = pos + fi1 * 3;
+        const float *p2 = pos + fi2 * 3;
+        float mn_raw[3], mx_raw[3], lo[3], hi[3];
         for (int k = 0; k < 3; ++k) {
             float mn = p0[k] < p1[k] ? p0[k] : p1[k];
             if (p2[k] < mn) mn = p2[k];
             float mx = p0[k] > p1[k] ? p0[k] : p1[k];
             if (p2[k] > mx) mx = p2[k];
+            mn_raw[k] = mn; mx_raw[k] = mx;
             lo[k] = mn - query_radius;
             hi[k] = mx + query_radius;
         }
         int lx = (int)floorf(lo[0] * inv_cell), hx = (int)floorf(hi[0] * inv_cell);
         int ly = (int)floorf(lo[1] * inv_cell), hy = (int)floorf(hi[1] * inv_cell);
         int lz = (int)floorf(lo[2] * inv_cell), hz = (int)floorf(hi[2] * inv_cell);
-        if ((hx - lx + 1) * (hy - ly + 1) * (hz - lz + 1) > 64) continue;
+        int64_t span_cells = (int64_t)(hx - lx + 1) * (int64_t)(hy - ly + 1) * (int64_t)(hz - lz + 1);
 
-        for (int cx = lx; cx <= hx && vt_n < max_pairs; ++cx) {
-            for (int cy = ly; cy <= hy && vt_n < max_pairs; ++cy) {
-                for (int cz = lz; cz <= hz && vt_n < max_pairs; ++cz) {
+        if (span_cells > 64) {
+            /* Oversized / elongated triangle fallback: direct AABB test against all vertices */
+            for (int v = 0; v < num_verts; ++v) {
+                const float *pv = pos + v * 3;
+                float d2 = 0.0f;
+                for (int k = 0; k < 3; ++k) {
+                    float g = pv[k] < mn_raw[k] ? (mn_raw[k] - pv[k]) : (pv[k] > mx_raw[k] ? (pv[k] - mx_raw[k]) : 0.0f);
+                    d2 += g * g;
+                }
+                if (d2 > r2_pad) continue;
+                if (num_vt_filter > 0) {
+                    int64_t key = (int64_t)v * (int64_t)num_faces + (int64_t)f;
+                    if (binary_search_i64(vt_filter, num_vt_filter, key)) continue;
+                }
+                if (vt_n < max_pairs) {
+                    out_vt_v[vt_n] = v;
+                    out_vt_f[vt_n] = f;
+                    vt_n++;
+                } else {
+                    vt_overflow = 1;
+                }
+            }
+            continue;
+        }
+
+        for (int cx = lx; cx <= hx; ++cx) {
+            for (int cy = ly; cy <= hy; ++cy) {
+                for (int cz = lz; cz <= hz; ++cz) {
                     uint32_t h = hash_cell(cx, cy, cz, mask);
-                    for (int v = head[h]; v >= 0 && vt_n < max_pairs; v = next[v]) {
+                    for (int v = head[h]; v >= 0; v = next[v]) {
                         if (v_cx[v * 3 + 0] != cx || v_cx[v * 3 + 1] != cy || v_cx[v * 3 + 2] != cz) continue;
                         const float *pv = pos + v * 3;
-                        /* Tight AABB distance check */
                         float d2 = 0.0f;
                         for (int k = 0; k < 3; ++k) {
-                            float mn = lo[k] + query_radius;
-                            float mx = hi[k] - query_radius;
-                            float g = 0.0f;
-                            if (pv[k] < mn) g = mn - pv[k];
-                            else if (pv[k] > mx) g = pv[k] - mx;
+                            float g = pv[k] < mn_raw[k] ? (mn_raw[k] - pv[k]) : (pv[k] > mx_raw[k] ? (pv[k] - mx_raw[k]) : 0.0f);
                             d2 += g * g;
                         }
                         if (d2 > r2_pad) continue;
@@ -603,85 +649,136 @@ NEDO_EXPORT void nedo_detect_self_contacts(
                             int64_t key = (int64_t)v * (int64_t)num_faces + (int64_t)f;
                             if (binary_search_i64(vt_filter, num_vt_filter, key)) continue;
                         }
-                        out_vt_v[vt_n] = v;
-                        out_vt_f[vt_n] = f;
-                        vt_n++;
+                        if (vt_n < max_pairs) {
+                            out_vt_v[vt_n] = v;
+                            out_vt_f[vt_n] = f;
+                            vt_n++;
+                        } else {
+                            vt_overflow = 1;
+                        }
                     }
                 }
             }
         }
     }
     out_counts[0] = vt_n;
+    out_counts[2] = vt_overflow;
 
-    /* EE candidates via edge midpoint spatial hash */
-    uint32_t etable_sz = 1024u;
-    while (etable_sz < (uint32_t)(num_edges * 2 + 16) && etable_sz < (1u << 20)) etable_sz <<= 1;
-    uint32_t emask = etable_sz - 1u;
-    int32_t *ehead = (int32_t *)malloc((size_t)etable_sz * sizeof(int32_t));
-    int32_t *enext = (int32_t *)malloc((size_t)num_edges * sizeof(int32_t));
-    int32_t *e_cx  = (int32_t *)malloc((size_t)num_edges * 3 * sizeof(int32_t));
-    if (ehead && enext && e_cx) {
-        memset(ehead, -1, (size_t)etable_sz * sizeof(int32_t));
-        for (int e = 0; e < num_edges; ++e) {
-            const float *p0 = pos + edges[e * 2 + 0] * 3;
-            const float *p1 = pos + edges[e * 2 + 1] * 3;
-            int cx = (int)floorf(0.5f * (p0[0] + p1[0]) * inv_cell);
-            int cy = (int)floorf(0.5f * (p0[1] + p1[1]) * inv_cell);
-            int cz = (int)floorf(0.5f * (p0[2] + p1[2]) * inv_cell);
-            e_cx[e * 3 + 0] = cx; e_cx[e * 3 + 1] = cy; e_cx[e * 3 + 2] = cz;
-            uint32_t h = hash_cell(cx, cy, cz, emask);
-            enext[e] = ehead[h];
-            ehead[h] = e;
-        }
-        int ee_n = 0;
-        for (int e = 0; e < num_edges && ee_n < max_pairs; ++e) {
-            const float *a0 = pos + edges[e * 2 + 0] * 3;
-            const float *a1 = pos + edges[e * 2 + 1] * 3;
-            float lo0[3], hi0[3];
-            for (int k = 0; k < 3; ++k) {
-                lo0[k] = (a0[k] < a1[k] ? a0[k] : a1[k]) - query_radius;
-                hi0[k] = (a0[k] > a1[k] ? a0[k] : a1[k]) + query_radius;
+    /* EE candidates via edge midpoint spatial hash + oversized fallback + overflow signaling */
+    if (num_edges > 0 && edges != NULL) {
+        uint32_t etable_sz = 1024u;
+        while (etable_sz < (uint32_t)(num_edges * 2 + 16) && etable_sz < (1u << 20)) etable_sz <<= 1;
+        uint32_t emask = etable_sz - 1u;
+        int32_t *ehead = (int32_t *)malloc((size_t)etable_sz * sizeof(int32_t));
+        int32_t *enext = (int32_t *)malloc((size_t)num_edges * sizeof(int32_t));
+        int32_t *e_cx  = (int32_t *)malloc((size_t)num_edges * 3 * sizeof(int32_t));
+        if (ehead && enext && e_cx) {
+            memset(ehead, -1, (size_t)etable_sz * sizeof(int32_t));
+            for (int e = 0; e < num_edges; ++e) {
+                int ea0 = edges[e * 2 + 0], ea1 = edges[e * 2 + 1];
+                if (!valid_idx(ea0, num_verts) || !valid_idx(ea1, num_verts)) {
+                    e_cx[e * 3 + 0] = e_cx[e * 3 + 1] = e_cx[e * 3 + 2] = 0;
+                    enext[e] = -1;
+                    continue;
+                }
+                const float *p0 = pos + ea0 * 3;
+                const float *p1 = pos + ea1 * 3;
+                int cx = (int)floorf(0.5f * (p0[0] + p1[0]) * inv_cell);
+                int cy = (int)floorf(0.5f * (p0[1] + p1[1]) * inv_cell);
+                int cz = (int)floorf(0.5f * (p0[2] + p1[2]) * inv_cell);
+                e_cx[e * 3 + 0] = cx; e_cx[e * 3 + 1] = cy; e_cx[e * 3 + 2] = cz;
+                uint32_t h = hash_cell(cx, cy, cz, emask);
+                enext[e] = ehead[h];
+                ehead[h] = e;
             }
-            int lx = (int)floorf(lo0[0] * inv_cell), hx = (int)floorf(hi0[0] * inv_cell);
-            int ly = (int)floorf(lo0[1] * inv_cell), hy = (int)floorf(hi0[1] * inv_cell);
-            int lz = (int)floorf(lo0[2] * inv_cell), hz = (int)floorf(hi0[2] * inv_cell);
-            if ((hx - lx + 1) * (hy - ly + 1) * (hz - lz + 1) > 27) continue;
+            int ee_n = 0;
+            int ee_overflow = 0;
+            for (int e = 0; e < num_edges; ++e) {
+                int ea0 = edges[e * 2 + 0], ea1 = edges[e * 2 + 1];
+                if (!valid_idx(ea0, num_verts) || !valid_idx(ea1, num_verts)) continue;
+                const float *a0 = pos + ea0 * 3;
+                const float *a1 = pos + ea1 * 3;
+                float mn0[3], mx0[3], lo0[3], hi0[3];
+                for (int k = 0; k < 3; ++k) {
+                    mn0[k] = a0[k] < a1[k] ? a0[k] : a1[k];
+                    mx0[k] = a0[k] > a1[k] ? a0[k] : a1[k];
+                    lo0[k] = mn0[k] - query_radius;
+                    hi0[k] = mx0[k] + query_radius;
+                }
+                int lx = (int)floorf(lo0[0] * inv_cell), hx = (int)floorf(hi0[0] * inv_cell);
+                int ly = (int)floorf(lo0[1] * inv_cell), hy = (int)floorf(hi0[1] * inv_cell);
+                int lz = (int)floorf(lo0[2] * inv_cell), hz = (int)floorf(hi0[2] * inv_cell);
+                int64_t span_cells = (int64_t)(hx - lx + 1) * (int64_t)(hy - ly + 1) * (int64_t)(hz - lz + 1);
 
-            for (int cx = lx; cx <= hx && ee_n < max_pairs; ++cx) {
-                for (int cy = ly; cy <= hy && ee_n < max_pairs; ++cy) {
-                    for (int cz = lz; cz <= hz && ee_n < max_pairs; ++cz) {
-                        uint32_t h = hash_cell(cx, cy, cz, emask);
-                        for (int o = ehead[h]; o >= 0 && ee_n < max_pairs; o = enext[o]) {
-                            if (o <= e) continue;
-                            if (e_cx[o * 3 + 0] != cx || e_cx[o * 3 + 1] != cy || e_cx[o * 3 + 2] != cz) continue;
-                            const float *b0 = pos + edges[o * 2 + 0] * 3;
-                            const float *b1 = pos + edges[o * 2 + 1] * 3;
-                            float d2 = 0.0f;
-                            for (int k = 0; k < 3; ++k) {
-                                float mn0 = lo0[k] + query_radius, mx0 = hi0[k] - query_radius;
-                                float mn1 = b0[k] < b1[k] ? b0[k] : b1[k];
-                                float mx1 = b0[k] > b1[k] ? b0[k] : b1[k];
-                                float g = 0.0f;
-                                if (mn0 > mx1) g = mn0 - mx1;
-                                else if (mn1 > mx0) g = mn1 - mx0;
-                                d2 += g * g;
-                            }
-                            if (d2 > r2_pad) continue;
-                            if (num_ee_filter > 0) {
-                                int64_t key = (int64_t)e * (int64_t)num_edges + (int64_t)o;
-                                if (binary_search_i64(ee_filter, num_ee_filter, key)) continue;
-                            }
+                if (span_cells > 27) {
+                    /* Oversized edge fallback: direct AABB test */
+                    for (int o = e + 1; o < num_edges; ++o) {
+                        int eb0 = edges[o * 2 + 0], eb1 = edges[o * 2 + 1];
+                        if (!valid_idx(eb0, num_verts) || !valid_idx(eb1, num_verts)) continue;
+                        const float *b0 = pos + eb0 * 3, *b1 = pos + eb1 * 3;
+                        float d2 = 0.0f;
+                        for (int k = 0; k < 3; ++k) {
+                            float mn1 = b0[k] < b1[k] ? b0[k] : b1[k];
+                            float mx1 = b0[k] > b1[k] ? b0[k] : b1[k];
+                            float g = mn0[k] > mx1 ? (mn0[k] - mx1) : (mn1 > mx0[k] ? (mn1 - mx0[k]) : 0.0f);
+                            d2 += g * g;
+                        }
+                        if (d2 > r2_pad) continue;
+                        if (num_ee_filter > 0) {
+                            int64_t key = (int64_t)e * (int64_t)num_edges + (int64_t)o;
+                            if (binary_search_i64(ee_filter, num_ee_filter, key)) continue;
+                        }
+                        if (ee_n < max_pairs) {
                             out_ee_a[ee_n] = e;
                             out_ee_b[ee_n] = o;
                             ee_n++;
+                        } else {
+                            ee_overflow = 1;
+                        }
+                    }
+                    continue;
+                }
+
+                for (int cx = lx; cx <= hx; ++cx) {
+                    for (int cy = ly; cy <= hy; ++cy) {
+                        for (int cz = lz; cz <= hz; ++cz) {
+                            uint32_t h = hash_cell(cx, cy, cz, emask);
+                            for (int o = ehead[h]; o >= 0; o = enext[o]) {
+                                if (o <= e) continue;
+                                if (e_cx[o * 3 + 0] != cx || e_cx[o * 3 + 1] != cy || e_cx[o * 3 + 2] != cz) continue;
+                                int eb0 = edges[o * 2 + 0], eb1 = edges[o * 2 + 1];
+                                if (!valid_idx(eb0, num_verts) || !valid_idx(eb1, num_verts)) continue;
+                                const float *b0 = pos + eb0 * 3;
+                                const float *b1 = pos + eb1 * 3;
+                                float d2 = 0.0f;
+                                for (int k = 0; k < 3; ++k) {
+                                    float mn1 = b0[k] < b1[k] ? b0[k] : b1[k];
+                                    float mx1 = b0[k] > b1[k] ? b0[k] : b1[k];
+                                    float g = mn0[k] > mx1 ? (mn0[k] - mx1) : (mn1 > mx0[k] ? (mn1 - mx0[k]) : 0.0f);
+                                    d2 += g * g;
+                                }
+                                if (d2 > r2_pad) continue;
+                                if (num_ee_filter > 0) {
+                                    int64_t key = (int64_t)e * (int64_t)num_edges + (int64_t)o;
+                                    if (binary_search_i64(ee_filter, num_ee_filter, key)) continue;
+                                }
+                                if (ee_n < max_pairs) {
+                                    out_ee_a[ee_n] = e;
+                                    out_ee_b[ee_n] = o;
+                                    ee_n++;
+                                } else {
+                                    ee_overflow = 1;
+                                }
+                            }
                         }
                     }
                 }
             }
+            out_counts[1] = ee_n;
+            out_counts[3] = ee_overflow;
         }
-        out_counts[1] = ee_n;
+        free(ehead); free(enext); free(e_cx);
     }
-    free(ehead); free(enext); free(e_cx);
     free(head); free(next); free(v_cx);
 }
 
@@ -736,6 +833,9 @@ static inline void scatter_contact_force(
 }
 
 NEDO_EXPORT void nedo_cloth_contact_grad(
+    int num_verts,
+    int num_faces,
+    int num_edges,
     const float *x,
     const float *current,
     const int32_t *faces,
@@ -754,7 +854,7 @@ NEDO_EXPORT void nedo_cloth_contact_grad(
     float edge_eps,
     float *grad
 ) {
-    if (stiffness <= 0.0f || radius <= 0.0f) return;
+    if (num_verts <= 0 || !x || !current || !grad || stiffness <= 0.0f || radius <= 0.0f) return;
     float eps = friction_eps * dt;
     float inv_eps = 1.0f / (eps > 1e-12f ? eps : 1e-12f);
     float k_over_r = stiffness / (radius > 1e-8f ? radius : 1e-8f);
@@ -762,7 +862,9 @@ NEDO_EXPORT void nedo_cloth_contact_grad(
 
     for (int p = 0; p < vt_count; ++p) {
         int v = vt_v[p], f = vt_f[p];
+        if (!valid_idx(v, num_verts) || !valid_idx(f, num_faces)) continue;
         int f0 = faces[f * 3 + 0], f1 = faces[f * 3 + 1], f2 = faces[f * 3 + 2];
+        if (!valid_idx(f0, num_verts) || !valid_idx(f1, num_verts) || !valid_idx(f2, num_verts)) continue;
         const float *pv = x + v * 3;
         const float *a = x + f0 * 3, *b = x + f1 * 3, *c = x + f2 * 3;
         float d2 = 0.0f;
@@ -783,8 +885,11 @@ NEDO_EXPORT void nedo_cloth_contact_grad(
 
     for (int p = 0; p < ee_count; ++p) {
         int ea = ee_a[p], eb = ee_b[p];
+        if (!valid_idx(ea, num_edges) || !valid_idx(eb, num_edges)) continue;
         int i0 = edges[ea * 2 + 0], i1 = edges[ea * 2 + 1];
         int j0 = edges[eb * 2 + 0], j1 = edges[eb * 2 + 1];
+        if (!valid_idx(i0, num_verts) || !valid_idx(i1, num_verts) ||
+            !valid_idx(j0, num_verts) || !valid_idx(j1, num_verts)) continue;
         const float *a0 = x + i0 * 3, *a1 = x + i1 * 3, *b0 = x + j0 * 3, *b1 = x + j1 * 3;
         float d2 = 0.0f;
         for (int k = 0; k < 3; ++k) {
@@ -822,6 +927,8 @@ static inline void dat_clip_vertex(
 
 NEDO_EXPORT int nedo_dat_project(
     int N,
+    int num_faces,
+    int num_edges,
     const float *reference,
     const float *proposed,
     const float *current,
@@ -837,6 +944,7 @@ NEDO_EXPORT int nedo_dat_project(
     float gamma,
     float *out_positions
 ) {
+    if (N <= 0 || !reference || !proposed || !current || !out_positions) return 0;
     float *disp = (float *)malloc((size_t)N * 3 * sizeof(float));
     float *frac = (float *)malloc((size_t)N * sizeof(float));
     if (!disp || !frac) {
@@ -853,7 +961,9 @@ NEDO_EXPORT int nedo_dat_project(
 
     for (int p = 0; p < vt_count; ++p) {
         int v = vt_v[p], f = vt_f[p];
+        if (!valid_idx(v, N) || !valid_idx(f, num_faces)) continue;
         int f0 = faces[f * 3 + 0], f1 = faces[f * 3 + 1], f2 = faces[f * 3 + 2];
+        if (!valid_idx(f0, N) || !valid_idx(f1, N) || !valid_idx(f2, N)) continue;
         const float *pv = current + v * 3;
         const float *p0 = current + f0 * 3, *p1 = current + f1 * 3, *p2 = current + f2 * 3;
         float cl[3], bary[3];
@@ -885,8 +995,11 @@ NEDO_EXPORT int nedo_dat_project(
 
     for (int p = 0; p < ee_count; ++p) {
         int ea = ee_a[p], eb = ee_b[p];
+        if (!valid_idx(ea, num_edges) || !valid_idx(eb, num_edges)) continue;
         int i0 = edges[ea * 2 + 0], i1 = edges[ea * 2 + 1];
         int j0 = edges[eb * 2 + 0], j1 = edges[eb * 2 + 1];
+        if (!valid_idx(i0, N) || !valid_idx(i1, N) ||
+            !valid_idx(j0, N) || !valid_idx(j1, N)) continue;
         const float *pa0 = current + i0 * 3, *pa1 = current + i1 * 3;
         const float *pb0 = current + j0 * 3, *pb1 = current + j1 * 3;
         float s, t;
@@ -993,10 +1106,14 @@ static inline float silu_f(float v) {
     return v / (1.0f + expf(-v));
 }
 
+#if NEDO_USE_PTHREAD
+static pthread_mutex_t g_nn_mutex = PTHREAD_MUTEX_INITIALIZER;
+#endif
 static float *g_scratch = NULL;
 static size_t g_scratch_cap = 0;
 
 static float *ensure_scratch(size_t floats_needed) {
+    if (floats_needed > (SIZE_MAX / sizeof(float)) / 2u) return NULL;
     if (floats_needed > g_scratch_cap) {
         size_t new_cap = floats_needed + (floats_needed >> 2) + 4096;
         float *p = (float *)realloc(g_scratch, new_cap * sizeof(float));
@@ -1115,6 +1232,17 @@ NEDO_EXPORT int nedo_network_forward_d1(
     float *update_out,
     float *log_scale_out
 ) {
+    if (N <= 0 || W <= 0 || W > 512 || !grad_in || !last_grad || !last_update ||
+        !log_scale_in || !pinned || !neighbors || !row_ptr || !raw_grad_out ||
+        !update_out || !log_scale_out) {
+        return -1;
+    }
+    const int num_edges_csr = row_ptr[N];
+    if (num_edges_csr < 0) return -1;
+
+#if NEDO_USE_PTHREAD
+    pthread_mutex_lock(&g_nn_mutex);
+#endif
     const float tiny = 1.17549435e-38f;
     float peak = 0.0f;
     int free_verts = 0;
@@ -1160,7 +1288,12 @@ NEDO_EXPORT int nedo_network_forward_d1(
     size_t sz_4w = (size_t)N * (size_t)(4 * W);
     /* Extra sz_4w slice for thread-safe vForce scratch */
     float *buf = ensure_scratch(sz_feat + sz_w * 3 + sz_4w * 2 + (size_t)N * 3 + (size_t)W * 2);
-    if (!buf) return -1;
+    if (!buf) {
+#if NEDO_USE_PTHREAD
+        pthread_mutex_unlock(&g_nn_mutex);
+#endif
+        return -1;
+    }
 
     float *feat = buf;
     float *h = feat + sz_feat;
@@ -1206,11 +1339,15 @@ NEDO_EXPORT int nedo_network_forward_d1(
         for (int i = s; i < e; ++i) {
             int start = row_ptr[i];
             int end = row_ptr[i + 1];
+            if (start < 0) start = 0;
+            if (end > num_edges_csr) end = num_edges_csr;
             float inv_deg = 1.0f / (float)(end > start ? (end - start) : 1);
             float *dst = tmp2 + (size_t)i * W;
             memset(dst, 0, (size_t)W * sizeof(float));
             for (int edge = start; edge < end; ++edge) {
-                const float *src = tmp1 + (size_t)neighbors[edge] * W;
+                int nb = neighbors[edge];
+                if (!valid_idx(nb, N)) continue;
+                const float *src = tmp1 + (size_t)nb * W;
                 for (int j = 0; j < W; ++j) dst[j] += src[j];
             }
             for (int j = 0; j < W; ++j) dst[j] *= inv_deg;
@@ -1283,6 +1420,9 @@ NEDO_EXPORT int nedo_network_forward_d1(
         }
     });
 
+#if NEDO_USE_PTHREAD
+    pthread_mutex_unlock(&g_nn_mutex);
+#endif
     return 0;
 }
 

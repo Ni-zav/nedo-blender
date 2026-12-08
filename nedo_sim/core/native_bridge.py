@@ -82,7 +82,7 @@ class NativeBackend:
         self.lib.nedo_vertex_grad.restype = None
 
         self.lib.nedo_cloth_elasticity_grad.argtypes = [
-            _C_F32_P, ctypes.c_int, _C_I32_P, _C_F32_P, _C_F32_P,
+            ctypes.c_int, _C_F32_P, ctypes.c_int, _C_I32_P, _C_F32_P, _C_F32_P,
             ctypes.c_int, _C_I32_P, _C_F32_P,
             ctypes.c_float, ctypes.c_float, ctypes.c_float,
             _C_F32_P,
@@ -90,7 +90,7 @@ class NativeBackend:
         self.lib.nedo_cloth_elasticity_grad.restype = None
 
         self.lib.nedo_tet_elasticity_grad.argtypes = [
-            _C_F32_P, ctypes.c_int, _C_I32_P, _C_F32_P, _C_F32_P,
+            ctypes.c_int, _C_F32_P, ctypes.c_int, _C_I32_P, _C_F32_P, _C_F32_P,
             ctypes.c_float, ctypes.c_float, _C_F32_P,
         ]
         self.lib.nedo_tet_elasticity_grad.restype = None
@@ -107,6 +107,7 @@ class NativeBackend:
         self.lib.nedo_detect_self_contacts.restype = None
 
         self.lib.nedo_cloth_contact_grad.argtypes = [
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,
             _C_F32_P, _C_F32_P, _C_I32_P, _C_I32_P,
             ctypes.c_int, _C_I32_P, _C_I32_P,
             ctypes.c_int, _C_I32_P, _C_I32_P,
@@ -116,7 +117,8 @@ class NativeBackend:
         self.lib.nedo_cloth_contact_grad.restype = None
 
         self.lib.nedo_dat_project.argtypes = [
-            ctypes.c_int, _C_F32_P, _C_F32_P, _C_F32_P, _C_I32_P, _C_I32_P,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            _C_F32_P, _C_F32_P, _C_F32_P, _C_I32_P, _C_I32_P,
             ctypes.c_int, _C_I32_P, _C_I32_P,
             ctypes.c_int, _C_I32_P, _C_I32_P,
             ctypes.c_float, ctypes.c_float, _C_F32_P,
@@ -132,13 +134,15 @@ class NativeBackend:
         ]
         self.lib.nedo_network_forward_d1.restype = ctypes.c_int
 
-        # Reusable contact candidate buffers
+        # Dynamically resizable contact candidate buffers (never silently drops pairs!)
         self._max_pairs = 65536
+        self._hard_cap_pairs = 2_097_152
         self._vt_v_buf = np.empty(self._max_pairs, dtype=np.int32)
         self._vt_f_buf = np.empty(self._max_pairs, dtype=np.int32)
         self._ee_a_buf = np.empty(self._max_pairs, dtype=np.int32)
         self._ee_b_buf = np.empty(self._max_pairs, dtype=np.int32)
-        self._counts_buf = np.zeros(2, dtype=np.int32)
+        self._counts_buf = np.zeros(4, dtype=np.int32)
+        self.last_overflow_events = 0
 
     @staticmethod
     def _f32(arr: np.ndarray | None) -> ctypes.POINTER(ctypes.c_float):
@@ -215,7 +219,7 @@ class NativeBackend:
         grad: np.ndarray,
     ) -> None:
         self.lib.nedo_cloth_elasticity_grad(
-            self._f32(x),
+            len(x), self._f32(x),
             len(faces), self._i32(faces), self._f32(dm_inv), self._f32(area),
             len(hinges), self._i32(hinges), self._f32(bending_weight),
             float(mu), float(bulk), float(slope), self._f32(grad),
@@ -232,9 +236,16 @@ class NativeBackend:
         grad: np.ndarray,
     ) -> None:
         self.lib.nedo_tet_elasticity_grad(
-            self._f32(x), len(tets), self._i32(tets), self._f32(dm_inv), self._f32(volume),
+            len(x), self._f32(x), len(tets), self._i32(tets), self._f32(dm_inv), self._f32(volume),
             float(mu), float(lam), self._f32(grad),
         )
+
+    def _grow_contact_buffers(self, new_cap: int) -> None:
+        self._max_pairs = min(new_cap, self._hard_cap_pairs)
+        self._vt_v_buf = np.empty(self._max_pairs, dtype=np.int32)
+        self._vt_f_buf = np.empty(self._max_pairs, dtype=np.int32)
+        self._ee_a_buf = np.empty(self._max_pairs, dtype=np.int32)
+        self._ee_b_buf = np.empty(self._max_pairs, dtype=np.int32)
 
     def detect_self_contacts(
         self,
@@ -245,17 +256,27 @@ class NativeBackend:
         ee_filter: np.ndarray,
         query_radius: float,
     ) -> ContactPairs:
-        self.lib.nedo_detect_self_contacts(
-            len(positions), self._f32(positions),
-            len(faces), self._i32(faces),
-            len(edges), self._i32(edges),
-            len(vt_filter), self._i64(vt_filter),
-            len(ee_filter), self._i64(ee_filter),
-            float(query_radius), self._max_pairs,
-            self._i32(self._vt_v_buf), self._i32(self._vt_f_buf),
-            self._i32(self._ee_a_buf), self._i32(self._ee_b_buf),
-            self._i32(self._counts_buf),
-        )
+        while True:
+            self._counts_buf[:] = 0
+            self.lib.nedo_detect_self_contacts(
+                len(positions), self._f32(positions),
+                len(faces), self._i32(faces),
+                len(edges), self._i32(edges),
+                len(vt_filter), self._i64(vt_filter),
+                len(ee_filter), self._i64(ee_filter),
+                float(query_radius), self._max_pairs,
+                self._i32(self._vt_v_buf), self._i32(self._vt_f_buf),
+                self._i32(self._ee_a_buf), self._i32(self._ee_b_buf),
+                self._i32(self._counts_buf),
+            )
+            vt_ov = int(self._counts_buf[2])
+            ee_ov = int(self._counts_buf[3])
+            if (vt_ov or ee_ov) and self._max_pairs < self._hard_cap_pairs:
+                self.last_overflow_events += 1
+                self._grow_contact_buffers(self._max_pairs * 2)
+                continue
+            break
+
         n_vt = int(self._counts_buf[0])
         n_ee = int(self._counts_buf[1])
         return ContactPairs(
@@ -281,6 +302,7 @@ class NativeBackend:
         grad: np.ndarray,
     ) -> None:
         self.lib.nedo_cloth_contact_grad(
+            len(x), len(faces), len(edges),
             self._f32(x), self._f32(current), self._i32(faces), self._i32(edges),
             len(pairs.vertex_ids), self._i32(pairs.vertex_ids), self._i32(pairs.face_ids),
             len(pairs.edge_a), self._i32(pairs.edge_a), self._i32(pairs.edge_b),
@@ -301,7 +323,7 @@ class NativeBackend:
         out = np.empty_like(current, dtype=np.float32)
         pairs = snapshot.contacts
         refresh = self.lib.nedo_dat_project(
-            len(current),
+            len(current), len(faces), len(edges),
             self._f32(snapshot.reference), self._f32(proposed), self._f32(current),
             self._i32(faces), self._i32(edges),
             len(pairs.vertex_ids), self._i32(pairs.vertex_ids), self._i32(pairs.face_ids),

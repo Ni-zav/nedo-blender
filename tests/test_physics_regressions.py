@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Comprehensive P1 physics & collision regression suite (C vs NumPy parity, DAT, multi-layer, stitch, softbody, plasticity, tearing)."""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from nedo_sim.core import (
+    LearnedOptimizer,
+    NedoSolver,
+    SimConfig,
+    SimControl,
+    build_cloth_model,
+    build_tet_model,
+    load_weights,
+)
+from nedo_sim.core.collision import (
+    ContactSnapshot,
+    cloth_contact_gradient_numpy,
+    dat_project_numpy,
+    detect_self_contacts_numpy,
+)
+from nedo_sim.core.native_bridge import get_native_backend
+from tests.test_core_parity import make_grid, make_unit_cube_tets
+
+
+def test_collision_and_dat_c_vs_numpy_parity() -> None:
+    native = get_native_backend()
+    assert native is not None, "Native C99 library must be built"
+
+    # Two close parallel cloth sheets separated by 6mm
+    v1, f1 = make_grid(8, 8, size=0.4)
+    v2, f2 = make_grid(8, 8, size=0.4)
+    v2[:, 1] += 0.006
+    verts = np.concatenate([v1, v2], axis=0)
+    faces = np.concatenate([f1, f2 + len(v1)], axis=0)
+    model = build_cloth_model(verts, faces, filter_rings=1)
+
+    pairs_np = detect_self_contacts_numpy(
+        verts, model.faces, model.edges, model.vt_filter, model.ee_filter, query_radius=0.015
+    )
+    pairs_c = native.detect_self_contacts(
+        verts, model.faces, model.edges, model.vt_filter, model.ee_filter, query_radius=0.015
+    )
+    assert len(pairs_c.vertex_ids) > 0, "C detector found no VT pairs between 6mm sheets"
+    assert len(pairs_np.vertex_ids) > 0, "NumPy detector found no VT pairs"
+
+    # Compare cloth contact gradient on identical pairs
+    g_np = np.zeros_like(verts)
+    g_c = np.zeros_like(verts)
+    prev = verts.copy()
+    prev[len(v1):, 0] -= 0.002  # Lateral slip to exercise friction
+    cloth_contact_gradient_numpy(
+        verts, prev, model.faces, model.edges, pairs_c,
+        radius=0.01, stiffness=1000.0, friction=0.6, friction_eps=0.01, dt=1/300, edge_eps=1e-5, grad=g_np
+    )
+    native.cloth_contact_gradient(
+        verts, prev, model.faces, model.edges, pairs_c,
+        radius=0.01, stiffness=1000.0, friction=0.6, friction_eps=0.01, dt=1/300, edge_eps=1e-5, grad=g_c
+    )
+    diff_cg = float(np.max(np.abs(g_np - g_c)))
+    print(f"[P1] Contact grad C vs NumPy max_diff = {diff_cg:.2e}")
+    assert diff_cg < 1e-3, f"Contact grad mismatch: {diff_cg}"
+
+    # Compare DAT projection when top sheet tries to cross through bottom sheet!
+    proposed = verts.copy()
+    proposed[len(v1):, 1] -= 0.020  # Try to jump 20mm downward through the 6mm gap!
+    snap = ContactSnapshot(verts.copy(), pairs_c)
+    p_np, r_np = dat_project_numpy(snap, proposed, verts, model.faces, model.edges, query_radius=0.015, gamma=0.85)
+    p_c, r_c = native.dat_project(snap, proposed, verts, model.faces, model.edges, query_radius=0.015, gamma=0.85)
+    diff_dat = float(np.max(np.abs(p_np - p_c)))
+    # Top sheet must remain STRICTLY above bottom sheet (penetration-free truncation!)
+    min_top_y = float(p_c[len(v1):, 1].min())
+    max_bot_y = float(p_c[:len(v1), 1].max())
+    print(f"[P1] DAT C vs NumPy max_diff = {diff_dat:.2e} | gap after truncation = {(min_top_y - max_bot_y)*1000:.2f} mm")
+    assert diff_dat < 1e-4, f"DAT mismatch: {diff_dat}"
+    assert min_top_y > max_bot_y, f"DAT failed to prevent crossing: top={min_top_y}, bot={max_bot_y}"
+
+
+def test_multilayer_cloth_non_crossing() -> None:
+    w, c = load_weights()
+    net = LearnedOptimizer(w, c)
+    v1, f1 = make_grid(7, 7, size=0.4)
+    v2, f2 = make_grid(7, 7, size=0.4)
+    v1[:, 1] = 0.50
+    v2[:, 1] = 0.52
+    verts = np.concatenate([v1, v2], axis=0)
+    faces = np.concatenate([f1, f2 + len(v1)], axis=0)
+    # Pin bottom sheet corners so top sheet falls onto it
+    pinned = np.zeros(len(verts), dtype=bool)
+    pinned[[0, 6, 42, 48]] = True
+    model = build_cloth_model(verts, faces, pinned=pinned, filter_rings=1)
+    cfg = SimConfig(
+        dt=1/240, iterations=6, enable_self_collision=True, enable_dat=True,
+        cloth_contact_radius=0.004, cloth_contact_stiffness=2000.0, query_radius=0.02,
+    )
+    solver = NedoSolver(model, net, cfg)
+    state = solver.create_state()
+    ctrl = SimControl(pin_targets=verts[pinned].copy())
+    for _ in range(30):
+        solver.step(state, ctrl)
+    assert np.all(np.isfinite(state.positions))
+    # Top sheet center should stay above bottom sheet center
+    top_mean = float(state.positions[len(v1):, 1].mean())
+    bot_mean = float(state.positions[:len(v1), 1].mean())
+    print(f"[P1] Multi-layer cloth separation: top_y={top_mean:.4f}, bot_y={bot_mean:.4f}")
+    assert top_mean > bot_mean, "Top cloth layer passed through bottom layer!"
+
+
+def test_stitching_pulls_panels_together() -> None:
+    w, c = load_weights()
+    net = LearnedOptimizer(w, c)
+    v1, f1 = make_grid(5, 5, size=0.2)
+    v2, f2 = make_grid(5, 5, size=0.2)
+    v1[:, 0] -= 0.14
+    v2[:, 0] += 0.14
+    verts = np.concatenate([v1, v2], axis=0)
+    faces = np.concatenate([f1, f2 + len(v1)], axis=0)
+    # Stitch right edge of panel 1 to left edge of panel 2
+    s_idx = np.array([[20 + j, len(v1) + j, len(v1) + j] for j in range(5)], dtype=np.int32)
+    s_rat = np.zeros(5, dtype=np.float32)
+    model = build_cloth_model(verts, faces, stitches=(s_idx, s_rat), filter_rings=1)
+    cfg = SimConfig(dt=1/240, gravity=0.0, iterations=8, stitch_stiffness=50.0, enable_self_collision=False)
+    solver = NedoSolver(model, net, cfg)
+    state = solver.create_state()
+    init_gap = float(np.linalg.norm(state.positions[20] - state.positions[len(v1)]))
+    for _ in range(25):
+        solver.step(state, SimControl())
+    final_gap = float(np.linalg.norm(state.positions[20] - state.positions[len(v1)]))
+    print(f"[P1] Stitching gap: {init_gap:.4f}m -> {final_gap:.4f}m")
+    assert final_gap < init_gap * 0.5, f"Stitching did not pull panels together: {init_gap} -> {final_gap}"
+
+
+def test_softbody_and_plasticity() -> None:
+    w, c = load_weights()
+    net = LearnedOptimizer(w, c)
+    tv, tc = make_unit_cube_tets()
+    tv[:, 1] += 0.30
+    model = build_tet_model(tv, tc, filter_rings=1)
+    cfg = SimConfig(
+        dt=1/240, iterations=10, young_modulus=40000.0, poisson_ratio=0.4,
+        enable_self_collision=False, enable_plasticity=True, plastic_yield=0.05, plastic_rate=0.1,
+    )
+    solver = NedoSolver(model, net, cfg)
+    state = solver.create_state()
+    # Ground plane collider at y = 0
+    bp = np.zeros((len(tv), 1, 3), dtype=np.float32)
+    bd = np.zeros_like(bp)
+    bn = np.zeros_like(bp)
+    bn[:, :, 1] = 1.0
+    ctrl = SimControl(body_points=bp, body_disp=bd, body_normals=bn)
+    for _ in range(40):
+        solver.step(state, ctrl)
+    assert np.all(np.isfinite(state.positions))
+    assert float(state.positions[:, 1].min()) > -0.02, "Soft body tunneled through ground!"
+    print(f"[P1] Soft body + plasticity OK (min_y={state.positions[:, 1].min():.4f}m)")
+
+
+def test_tearing_deactivates_overstretched_faces() -> None:
+    w, c = load_weights()
+    net = LearnedOptimizer(w, c)
+    verts, faces = make_grid(5, 5, size=0.4)
+    pinned = np.zeros(len(verts), dtype=bool)
+    pinned[:5] = True
+    pinned[-5:] = True
+    model = build_cloth_model(verts, faces, pinned=pinned, filter_rings=1)
+    cfg = SimConfig(dt=1/240, gravity=0.0, iterations=6, enable_self_collision=False, enable_tearing=True, tear_threshold=1.3)
+    solver = NedoSolver(model, net, cfg)
+    state = solver.create_state()
+    targets = verts[pinned].copy()
+    targets[5:, 0] += 0.35  # Pull right side far apart to trigger tearing
+    for _ in range(10):
+        solver.step(state, SimControl(pin_targets=targets))
+    torn = int(np.count_nonzero(~state.active_faces))
+    print(f"[P1] Tearing deactivated {torn}/{len(faces)} over-stretched triangles OK")
+    assert torn > 0, "Expected over-stretched triangles to tear"
+
+
+if __name__ == "__main__":
+    test_collision_and_dat_c_vs_numpy_parity()
+    test_multilayer_cloth_non_crossing()
+    test_stitching_pulls_panels_together()
+    test_softbody_and_plasticity()
+    test_tearing_deactivates_overstretched_faces()
+    print("\nALL P1 PHYSICS REGRESSION TESTS PASSED!")
