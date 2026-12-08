@@ -1,146 +1,174 @@
-"""Weight loader supporting both bundled .npz and official PyTorch .pt checkpoints without PyTorch."""
+"""Safe, non-executable NeDO weight loader (.npz only, allow_pickle=False, SHA-256 verified).
+
+Direct PyTorch (.pt) pickle deserialization is intentionally disabled inside Blender
+to eliminate arbitrary code execution risks from untrusted checkpoints.
+To convert an official NeDO .pt checkpoint to .npz offline, use `scripts/convert_weights.py`.
+"""
 from __future__ import annotations
 
-from collections import OrderedDict
-import io
+import hashlib
 import json
-import pickle
 from pathlib import Path
 from typing import Any
 import zipfile
 
 import numpy as np
 
+# Verified SHA-256 of bundled nedo_2026_12_05.npz (converted from zhojyu/nedo checkpoints/2026-12-05.pt)
+BUNDLED_WEIGHTS_SHA256 = "6665e3b9d8669491e8de8759cb71a579cd96b47b0b83cbb63806e889453727c1"
 
-_STORAGE_DTYPES = {
-    "FloatStorage": np.float32,
-    "DoubleStorage": np.float64,
-    "HalfStorage": np.float16,
-    "IntStorage": np.int32,
-    "LongStorage": np.int64,
-    "ShortStorage": np.int16,
-    "CharStorage": np.int8,
-    "ByteStorage": np.uint8,
-    "BoolStorage": np.bool_,
-}
-
-
-class _StoragePlaceholder:
-    def __init__(self, key: str, dtype: np.dtype, numel: int):
-        self.key = key
-        self.dtype = dtype
-        self.numel = numel
-
-
-def _rebuild_tensor_v2(
-    storage: _StoragePlaceholder,
-    storage_offset: int,
-    size: tuple[int, ...],
-    stride: tuple[int, ...],
-    requires_grad: bool,
-    backward_hooks: Any,
-    metadata: Any = None,
-) -> dict[str, Any]:
-    return {
-        "__nedo_tensor__": True,
-        "key": storage.key,
-        "dtype": storage.dtype,
-        "offset": int(storage_offset),
-        "size": tuple(int(s) for s in size),
-        "stride": tuple(int(s) for s in stride),
-    }
-
-
-class _TorchUnpickler(pickle.Unpickler):
-    def find_class(self, module: str, name: str) -> Any:
-        if module == "torch._utils" and name == "_rebuild_tensor_v2":
-            return _rebuild_tensor_v2
-        if module == "collections" and name == "OrderedDict":
-            return OrderedDict
-        if module == "torch" and name in _STORAGE_DTYPES:
-            return _STORAGE_DTYPES[name]
-        if module == "builtins":
-            return super().find_class(module, name)
-        return lambda *args, **kwargs: None
-
-    def persistent_load(self, pid: Any) -> Any:
-        if isinstance(pid, tuple) and len(pid) >= 5 and pid[0] == "storage":
-            _, storage_type, key, _location, numel = pid[:5]
-            dtype = storage_type if isinstance(storage_type, type) else np.float32
-            return _StoragePlaceholder(str(key), np.dtype(dtype), int(numel))
-        raise pickle.UnpicklingError(f"Unsupported persistent id: {pid!r}")
-
-
-def _load_pt_pure_python(pt_path: Path) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
-    with zipfile.ZipFile(pt_path, "r") as zf:
-        pkl_name = next((n for n in zf.namelist() if n.endswith("data.pkl")), None)
-        if pkl_name is None:
-            raise ValueError(f"Invalid PyTorch checkpoint (missing data.pkl): {pt_path}")
-        prefix = pkl_name[: -len("data.pkl")]
-        data = _TorchUnpickler(io.BytesIO(zf.read(pkl_name))).load()
-
-        if isinstance(data, dict) and "network" in data and isinstance(data["network"], dict):
-            state_dict = data["network"]
-            net_cfg = (data.get("config") or {}).get("network") or {}
-        elif isinstance(data, dict):
-            state_dict = data
-            net_cfg = {}
-        else:
-            raise ValueError(f"Unexpected checkpoint payload type: {type(data)}")
-
-        weights: dict[str, np.ndarray] = {}
-        for k, v in state_dict.items():
-            if isinstance(v, dict) and v.get("__nedo_tensor__"):
-                raw = zf.read(f"{prefix}data/{v['key']}")
-                arr = np.frombuffer(raw, dtype=v["dtype"])
-                offset = v["offset"]
-                size = v["size"]
-                if not size:
-                    weights[k] = np.asarray(arr[offset], dtype=np.float32)
-                else:
-                    itemsize = np.dtype(v["dtype"]).itemsize
-                    byte_strides = tuple(s * itemsize for s in v["stride"])
-                    view = np.lib.stride_tricks.as_strided(
-                        arr[offset:], shape=size, strides=byte_strides
-                    )
-                    weights[k] = np.ascontiguousarray(view, dtype=np.float32)
-
-        if not net_cfg and "input_encoder.0.weight" in weights:
-            width = int(weights["input_encoder.0.weight"].shape[0])
-            depth = sum(
-                1 for k in weights if k.startswith("blocks.") and k.endswith(".norm1.weight")
-            )
-            net_cfg = {"width": width, "depth": depth, "initial_scale": 1e-4}
-
-        return weights, net_cfg
+# Strict safety limits against malformed/zip-bomb weight files
+MAX_ARCHIVE_BYTES = 16 * 1024 * 1024        # 16 MB compressed
+MAX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024   # 64 MB decompressed total
+MAX_TENSOR_ELEMENTS = 4_000_000             # 4M float32 (~16 MB per tensor)
+MAX_NETWORK_WIDTH = 512
+MAX_NETWORK_DEPTH = 8
 
 
 def default_weights_path() -> Path:
     return Path(__file__).resolve().parent.parent / "weights" / "nedo_2026_12_05.npz"
 
 
-def load_weights(path: str | Path | None = None) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
-    """Load NeDO network weights from .npz or .pt without requiring PyTorch."""
-    target = Path(path) if path else default_weights_path()
-    if not target.exists():
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _validate_zip_limits(path: Path) -> None:
+    size = path.stat().st_size
+    if size <= 0 or size > MAX_ARCHIVE_BYTES:
+        raise ValueError(f"Weight archive size ({size} bytes) exceeds limit ({MAX_ARCHIVE_BYTES} bytes)")
+    with zipfile.ZipFile(path, "r") as zf:
+        total_uncompressed = 0
+        for info in zf.infolist():
+            if info.file_size < 0 or info.file_size > MAX_UNCOMPRESSED_BYTES:
+                raise ValueError(f"Weight archive entry {info.filename!r} exceeds size limit")
+            total_uncompressed += info.file_size
+            if total_uncompressed > MAX_UNCOMPRESSED_BYTES:
+                raise ValueError(
+                    f"Weight archive decompressed size exceeds limit ({MAX_UNCOMPRESSED_BYTES} bytes)"
+                )
+
+
+def _validate_model_schema(weights: dict[str, np.ndarray], net_cfg: dict[str, Any]) -> dict[str, Any]:
+    if "input_encoder.0.weight" not in weights:
+        raise ValueError("Invalid NeDO weights: missing 'input_encoder.0.weight'")
+
+    w0 = weights["input_encoder.0.weight"]
+    if w0.ndim != 2 or w0.shape[1] != 9:
+        raise ValueError(f"Invalid input_encoder.0.weight shape {w0.shape}; expected (width, 9)")
+
+    width = int(w0.shape[0])
+    depth = sum(1 for k in weights if k.startswith("blocks.") and k.endswith(".norm1.weight"))
+    if width <= 0 or width > MAX_NETWORK_WIDTH:
+        raise ValueError(f"Unsupported NeDO network width {width} (max {MAX_NETWORK_WIDTH})")
+    if depth <= 0 or depth > MAX_NETWORK_DEPTH:
+        raise ValueError(f"Unsupported NeDO network depth {depth} (max {MAX_NETWORK_DEPTH})")
+
+    expected_shapes: dict[str, tuple[int, ...]] = {
+        "input_encoder.0.weight": (width, 9),
+        "input_encoder.0.bias": (width,),
+        "input_encoder.2.weight": (width, width),
+        "input_encoder.2.bias": (width,),
+        "output_norm.weight": (width,),
+        "output_norm.bias": (width,),
+        "direction_head.0.weight": (width, width),
+        "direction_head.0.bias": (width,),
+        "direction_head.2.weight": (3, width),
+        "direction_head.2.bias": (3,),
+        "scale_head.0.weight": (width, width),
+        "scale_head.0.bias": (width,),
+        "scale_head.2.weight": (3, width),
+        "scale_head.2.bias": (3,),
+    }
+    for i in range(depth):
+        p = f"blocks.{i}."
+        expected_shapes.update({
+            p + "norm1.weight": (width,),
+            p + "norm1.bias": (width,),
+            p + "projection.weight": (width, width),
+            p + "projection.bias": (width,),
+            p + "norm2.weight": (width,),
+            p + "norm2.bias": (width,),
+            p + "mlp.0.weight": (4 * width, width),
+            p + "mlp.0.bias": (4 * width,),
+            p + "mlp.2.weight": (width, 4 * width),
+            p + "mlp.2.bias": (width,),
+        })
+
+    for key, exp_shape in expected_shapes.items():
+        if key not in weights:
+            raise ValueError(f"Missing required NeDO weight tensor: {key!r}")
+        arr = weights[key]
+        if arr.shape != exp_shape:
+            raise ValueError(f"Weight {key!r} has shape {arr.shape}, expected {exp_shape}")
+        if arr.size > MAX_TENSOR_ELEMENTS:
+            raise ValueError(f"Weight {key!r} exceeds max tensor elements ({MAX_TENSOR_ELEMENTS})")
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(f"Weight {key!r} contains non-finite values (NaN/Inf)")
+
+    initial_scale = float(net_cfg.get("initial_scale", 1e-4))
+    if not (1e-10 <= initial_scale <= 1.0):
+        raise ValueError(f"Invalid initial_scale {initial_scale}")
+
+    return {"width": width, "depth": depth, "initial_scale": initial_scale}
+
+
+def load_weights(
+    path: str | Path | None = None,
+    *,
+    verify_bundled_checksum: bool = True,
+) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+    """Load NeDO network weights strictly from a non-executable .npz file (allow_pickle=False)."""
+    is_bundled = path is None or str(path).strip() == ""
+    target = default_weights_path() if is_bundled else Path(path).expanduser().resolve()
+    if not target.exists() or not target.is_file():
         raise FileNotFoundError(f"NeDO weights file not found: {target}")
 
     if target.suffix.lower() == ".pt":
-        return _load_pt_pure_python(target)
+        raise ValueError(
+            "Direct PyTorch .pt loading is disabled inside Blender for security "
+            "(pickle deserialization). Convert the checkpoint offline using "
+            "'scripts/convert_weights.py' to a safe .npz file first."
+        )
+    if target.suffix.lower() != ".npz":
+        raise ValueError(f"Unsupported weight format {target.suffix!r}; only .npz is accepted.")
+
+    if is_bundled and verify_bundled_checksum:
+        actual = sha256_file(target)
+        if actual != BUNDLED_WEIGHTS_SHA256:
+            raise ValueError(
+                f"Bundled weights integrity check failed!\n"
+                f"  Expected SHA-256: {BUNDLED_WEIGHTS_SHA256}\n"
+                f"  Actual SHA-256:   {actual}"
+            )
+
+    _validate_zip_limits(target)
 
     with np.load(target, allow_pickle=False) as data:
         net_cfg: dict[str, Any] = {}
         if "__config_json__" in data:
-            net_cfg = json.loads(str(data["__config_json__"]))
-        weights = {
-            k: np.ascontiguousarray(data[k], dtype=np.float32)
-            for k in data.files
-            if k != "__config_json__"
-        }
-        if not net_cfg and "input_encoder.0.weight" in weights:
-            width = int(weights["input_encoder.0.weight"].shape[0])
-            depth = sum(
-                1 for k in weights if k.startswith("blocks.") and k.endswith(".norm1.weight")
-            )
-            net_cfg = {"width": width, "depth": depth, "initial_scale": 1e-4}
-        return weights, net_cfg
+            raw_cfg = data["__config_json__"]
+            if raw_cfg.dtype.kind not in ("U", "S") or raw_cfg.ndim != 0:
+                raise ValueError("Invalid __config_json__ metadata in .npz")
+            parsed = json.loads(str(raw_cfg.item()))
+            if not isinstance(parsed, dict):
+                raise ValueError("Invalid __config_json__ object")
+            net_cfg = parsed
+
+        weights: dict[str, np.ndarray] = {}
+        for k in data.files:
+            if k == "__config_json__":
+                continue
+            arr = data[k]
+            if arr.dtype.kind not in ("f",):
+                raise ValueError(f"Weight {k!r} has non-float dtype {arr.dtype}")
+            if arr.size > MAX_TENSOR_ELEMENTS:
+                raise ValueError(f"Weight {k!r} exceeds max tensor size")
+            weights[k] = np.ascontiguousarray(arr, dtype=np.float32)
+
+    validated_cfg = _validate_model_schema(weights, net_cfg)
+    return weights, validated_cfg

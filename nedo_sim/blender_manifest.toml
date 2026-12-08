@@ -17,4 +17,4 @@ license = [
 tags = ["Physics", "Animation", "3D View"]
 
 [permissions]
-files = "Load custom NeDO weight checkpoints (.npz / .pt)"
+files = "Load non-executable NeDO weight files (.npz)"

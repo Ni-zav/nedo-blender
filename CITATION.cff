@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+message: "If you use NeDO Neural Physics for Blender, please cite the original NeDO research paper and optionally this independent Blender integration."
+title: "NeDO Neural Physics for Blender (Unofficial Integration)"
+type: software
+version: "1.3.0"
+license: GPL-3.0-or-later
+repository-code: "https://github.com/Ni-zav/nedo-blender"
+authors:
+  - alias: "Ni-zav"
+references:
+  - type: article
+    title: "Neural Deformable Optimizer"
+    year: 2026
+    url: "https://zhoujingyu.com/nedo.pdf"
+    repository-code: "https://github.com/zhojyu/nedo"
+    authors:
+      - family-names: "Zhou"
+        given-names: "Jingyu"
+      - family-names: "Zhou"
+        given-names: "Chenyang"
+      - family-names: "Cao"
+        given-names: "Junjie"
+      - family-names: "Macklin"
+        given-names: "Miles"
+      - family-names: "Chen"
+        given-names: "Anka He"

@@ -239,8 +239,8 @@ class NedoSceneProperties(bpy.types.PropertyGroup):
         default="AUTO",
     )
     weights_path: StringProperty(
-        name="Custom Weights (.npz / .pt)",
-        description="Leave blank to use bundled official NeDO 2026-12-05 checkpoint (113K params)",
+        name="Custom Weights (.npz)",
+        description="Leave blank to use bundled NeDO 2026-12-05 weights. Convert .pt offline via scripts/convert_weights.py",
         subtype="FILE_PATH",
         default="",
     )
