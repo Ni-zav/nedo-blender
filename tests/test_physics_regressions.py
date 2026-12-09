@@ -165,6 +165,35 @@ def test_softbody_and_plasticity() -> None:
     print(f"[P1] Soft body + plasticity OK (min_y={state.positions[:, 1].min():.4f}m)")
 
 
+def test_softbody_impact_projection() -> None:
+    w, c = load_weights()
+    net = LearnedOptimizer(w, c)
+    verts, tets = make_unit_cube_tets()
+    verts *= 8.0
+    verts[:, 1] += 0.06
+    model = build_tet_model(verts, tets)
+    points = verts.copy()
+    points[:, 1] = 0.0
+    normals = np.zeros_like(points)
+    normals[:, 1] = 1.0
+    control = SimControl(body_points=points, body_disp=np.zeros_like(points), body_normals=normals)
+
+    for use_native in (False, True):
+        cfg = SimConfig(dt=0.01, enable_self_collision=False, use_native=use_native)
+        solver = NedoSolver(model, net, cfg)
+        for stiffness in (2000.0, 0.0):
+            cfg.body_contact_stiffness = stiffness
+            state = solver.create_state()
+            state.velocity[:, 1] = -8.0
+            solver.step(state, control)
+            min_height = float(state.positions[:, 1].min())
+            if stiffness > 0.0:
+                assert 0.0 <= min_height <= cfg.body_contact_radius, min_height
+            else:
+                assert min_height < 0.0, min_height
+        print(f"[P1] {solver.backend_name}: soft body impact and disabled contact OK")
+
+
 def test_tearing_deactivates_overstretched_faces() -> None:
     w, c = load_weights()
     net = LearnedOptimizer(w, c)
@@ -416,6 +445,7 @@ if __name__ == "__main__":
     test_multilayer_cloth_non_crossing()
     test_stitching_pulls_panels_together()
     test_softbody_and_plasticity()
+    test_softbody_impact_projection()
     test_tearing_deactivates_overstretched_faces()
     test_stitched_cloth_with_self_collision_and_dat()
     test_cloth_stretch_and_crease_plasticity()
