@@ -15,6 +15,7 @@ from ..core.geometry import ClothModel, TetModel, build_cloth_model, build_tet_m
 NO_TEAR_FRAME = np.iinfo(np.int32).max
 _BAKED_TEAR_ATTR = "nedo_tear_frame"
 _BAKED_TEAR_MODIFIER = "NeDO_BakedTearMask"
+_PREVIEW_REST_ATTR = ".nedo_preview_rest"
 
 
 def blender_to_nedo(pts_z_up: np.ndarray) -> np.ndarray:
@@ -514,6 +515,25 @@ def apply_positions_to_object(
     if len(local_z) == len(mesh.vertices):
         mesh.vertices.foreach_set("co", local_z.ravel())
         mesh.update()
+
+
+def store_preview_rest(mesh: bpy.types.Mesh, local_rest: np.ndarray) -> None:
+    """Keep the pre-preview coordinates with the mesh when the blend is saved."""
+    if mesh.attributes.get(_PREVIEW_REST_ATTR) is None and len(mesh.vertices) == len(local_rest):
+        attr = mesh.attributes.new(_PREVIEW_REST_ATTR, "FLOAT_VECTOR", "POINT")
+        attr.data.foreach_set("vector", local_rest.ravel())
+
+
+def restore_preview_rest(mesh: bpy.types.Mesh) -> bool:
+    attr = mesh.attributes.get(_PREVIEW_REST_ATTR)
+    if attr is None or attr.domain != "POINT" or attr.data_type != "FLOAT_VECTOR":
+        return False
+    coords = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
+    attr.data.foreach_get("vector", coords)
+    mesh.vertices.foreach_set("co", coords)
+    mesh.attributes.remove(attr)
+    mesh.update()
+    return True
 
 
 def _tri_barycentric(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarray:

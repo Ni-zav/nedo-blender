@@ -102,12 +102,17 @@ class NEDO_OT_play_live(bpy.types.Operator):
 
     def execute(self, context):
         session = get_session()
+        if session.is_baking:
+            self.report({"WARNING"}, "A NeDO bake is in progress")
+            return {"CANCELLED"}
         if session.is_live_playing:
             session.is_live_playing = False
             session.cancel_async(wait=False)
             self.report({"INFO"}, "NeDO live simulation paused")
             return {"FINISHED"}
 
+        if session.is_async_busy:
+            session.cancel_async(wait=True)
         if not session.entries:
             count = session.initialize(context.scene)
             if count == 0:
@@ -128,6 +133,9 @@ class NEDO_OT_step_once(bpy.types.Operator):
 
     def execute(self, context):
         session = get_session()
+        if session.is_baking:
+            self.report({"WARNING"}, "A NeDO bake is in progress")
+            return {"CANCELLED"}
         ms = session.step_frame(context)
         if not session.entries:
             self.report({"WARNING"}, "No NeDO Cloth or Soft Body objects in scene")
@@ -143,6 +151,9 @@ class NEDO_OT_reset_sim(bpy.types.Operator):
 
     def execute(self, context):
         session = get_session()
+        if session.is_baking:
+            self.report({"WARNING"}, "A NeDO bake is in progress")
+            return {"CANCELLED"}
         session.is_live_playing = False
         session.reset(context.scene, restore_meshes=True)
         self.report({"INFO"}, "NeDO simulation reset to rest pose")
@@ -171,8 +182,9 @@ class NEDO_OT_bake_timeline(bpy.types.Operator):
         if context.window is None:
             return self.execute(context)
         session = get_session()
-        session.is_live_playing = False
-        session.cancel_async(wait=True)
+        if session.is_baking:
+            self.report({"WARNING"}, "A NeDO bake is already in progress")
+            return {"CANCELLED"}
         s = context.scene.nedo_scene
         f_start = min(s.bake_start, s.bake_end)
         f_end = max(s.bake_start, s.bake_end)
@@ -265,7 +277,9 @@ class NEDO_OT_bake_timeline(bpy.types.Operator):
 
     def execute(self, context):
         session = get_session()
-        session.is_live_playing = False
+        if session.is_baking:
+            self.report({"WARNING"}, "A NeDO bake is already in progress")
+            return {"CANCELLED"}
         s = context.scene.nedo_scene
         f_start = min(s.bake_start, s.bake_end)
         f_end = max(s.bake_start, s.bake_end)

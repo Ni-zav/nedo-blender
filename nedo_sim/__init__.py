@@ -47,22 +47,16 @@ if _HAS_BPY:
     def _on_load_pre(_dummy):
         session = get_session()
         session.is_live_playing = False
-        session.cancel_async(wait=True)
-        session.entries.clear()
-        session.colliders.reset()
+        session.is_baking = False
+        session.reset(bpy.context.scene, restore_meshes=False)
 
+    @persistent
     def _on_frame_change_post(scene: bpy.types.Scene, depsgraph=None):
         if not hasattr(scene, "nedo_scene") or not scene.nedo_scene.sync_timeline:
             return
-        session = get_session()
-        if session.is_live_playing:
-            return
-        if scene.frame_current <= scene.frame_start:
-            session.reset(scene, restore_meshes=True)
-            return
         ctx = bpy.context
-        if ctx is not None:
-            session.step_frame(ctx)
+        if ctx.scene == scene:
+            get_session().seek_timeline(ctx)
 
     _ALL_CLASSES = (
         *properties.CLASSES,

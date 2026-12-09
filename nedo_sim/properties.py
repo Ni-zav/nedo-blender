@@ -228,7 +228,7 @@ class NedoSceneProperties(bpy.types.PropertyGroup):
     # --- Timeline & Bake ---
     sync_timeline: BoolProperty(
         name="Sync with Timeline",
-        description="Automatically step NeDO simulation when advancing frames on the timeline",
+        description="Simulate unbaked objects on timeline seeks. Rewind and replay from rest when seeking backward",
         default=False,
     )
     bake_start: IntProperty(name="Start Frame", default=1, min=0)

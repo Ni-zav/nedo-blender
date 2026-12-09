@@ -38,6 +38,8 @@ from .blender_mesh import (
     extract_tri_to_poly,
     positions_to_local_z_up,
     remove_baked_tear_mask,
+    restore_preview_rest,
+    store_preview_rest,
     sync_torn_faces_to_object,
     torn_polygon_mask,
 )
@@ -89,9 +91,13 @@ class SimulationSession:
 
     def __init__(self) -> None:
         self.entries: dict[str, ObjectSimEntry] = {}
+        self._scene_id: int | None = None
         self.colliders = ColliderManager()
         self._coupled_group: CoupledSolverGroup | None = None
         self.is_live_playing: bool = False
+        self.is_baking: bool = False
+        self._seeking_timeline = False
+        self._timeline_cursor: tuple[int, int] | None = None
         self._network_cache: tuple[str, LearnedOptimizer] | None = None
         self.last_frame_ms: float = 0.0
         self.total_steps: int = 0
@@ -112,7 +118,7 @@ class SimulationSession:
         return self._frame_plan is not None or self._inflight_future is not None
 
     def cancel_async(self, wait: bool = False) -> None:
-        self._cancel_requested = True
+        self._cancel_requested = self._inflight_future is not None and not wait
         self._frame_plan = None
         self.async_status = ""
         if wait and self._inflight_future is not None:
@@ -207,15 +213,29 @@ class SimulationSession:
             if obj is not None and obj.type == "MESH":
                 yield obj, entry.local_rest
 
-    def initialize(self, scene: bpy.types.Scene, depsgraph: bpy.types.Depsgraph | None = None) -> int:
+    @staticmethod
+    def _is_baked(obj: bpy.types.Object) -> bool:
+        keys = obj.data.shape_keys
+        return obj.modifiers.get("NeDO_Cache") is not None or (
+            keys is not None and any(key.name.startswith("NeDO_F") for key in keys.key_blocks)
+        )
+
+    def initialize(
+        self, scene: bpy.types.Scene, depsgraph: bpy.types.Depsgraph | None = None, *, unbaked_only: bool = False
+    ) -> int:
         """Build per-object solvers and optional unified CoupledSurfaceContacts across Cloth & Soft Body."""
         self.cancel_async(wait=True)
         self.reset(scene, restore_meshes=False)
+        self._scene_id = scene.as_pointer()
         s_props = scene.nedo_scene
         net = self._get_network(s_props.weights_path)
         sim_objs = self._active_sim_objects(scene)
 
         for obj in sim_objs:
+            if unbaked_only and self._is_baked(obj):
+                continue
+            if restore_preview_rest(obj.data):
+                clear_torn_faces_on_object(obj)
             o_props = obj.nedo_obj
             freeze_pins = (o_props.pin_mode == "HARD")
             if o_props.role == "CLOTH":
@@ -285,18 +305,64 @@ class SimulationSession:
     def reset(self, scene: bpy.types.Scene, restore_meshes: bool = True) -> None:
         self.cancel_async(wait=True)
         if restore_meshes:
-            for obj, local_rest in self._iter_member_objects(scene):
-                if len(obj.data.vertices) == len(local_rest):
-                    obj.data.vertices.foreach_set(
-                        "co", np.ascontiguousarray(local_rest, dtype=np.float32).ravel()
-                    )
-                    obj.data.update()
-                clear_torn_faces_on_object(obj)
+            restored = set()
+            for obj in scene.objects:
+                if obj.type == "MESH" and restore_preview_rest(obj.data):
+                    restored.add(obj.data.as_pointer())
+                    clear_torn_faces_on_object(obj)
+            if self._scene_id == scene.as_pointer():
+                for obj, local_rest in self._iter_member_objects(scene):
+                    if obj.data.as_pointer() not in restored and len(obj.data.vertices) == len(local_rest):
+                        obj.data.vertices.foreach_set("co", local_rest.ravel())
+                        obj.data.update()
+                    clear_torn_faces_on_object(obj)
         self.entries.clear()
+        self._scene_id = None
         self._coupled_group = None
         self.colliders.reset()
+        self._timeline_cursor = None
         self.total_steps = 0
         self.last_frame_ms = 0.0
+
+    def seek_timeline(self, context: bpy.types.Context) -> None:
+        """Rebuild from the start on rewinds and integrate each intermediate frame on jumps."""
+        if self.is_live_playing or self.is_baking or self._seeking_timeline:
+            return
+        scene = context.scene
+        target = scene.frame_current
+        start = scene.frame_start
+        scene_id = scene.as_pointer()
+        if self._timeline_cursor == (scene_id, target):
+            return
+        if not any(not self._is_baked(obj) for obj in self._active_sim_objects(scene)):
+            return
+
+        self._seeking_timeline = True
+        subframe = scene.frame_subframe
+        try:
+            # A sequential seek continues the existing state. A rewind replays
+            # from rest so velocities, pin targets and collision history agree.
+            cursor = self._timeline_cursor
+            if cursor is not None and cursor[0] == scene_id and start < cursor[1] < target:
+                last_frame = cursor[1]
+            else:
+                self.reset(scene)
+                if target <= start:
+                    return
+                scene.frame_set(start)
+                if not self.initialize(scene, context.evaluated_depsgraph_get(), unbaked_only=True):
+                    return
+                last_frame = start
+
+            for frame in range(last_frame + 1, target + 1):
+                if scene.frame_current != frame or scene.frame_subframe:
+                    scene.frame_set(frame)
+                self.step_frame(context)
+            self._timeline_cursor = (scene_id, target)
+        finally:
+            if scene.frame_current != target or scene.frame_subframe != subframe:
+                scene.frame_set(target, subframe=subframe)
+            self._seeking_timeline = False
 
     def _build_substep_control(
         self,
@@ -348,6 +414,8 @@ class SimulationSession:
             obj = scene.objects.get(name)
             if entry is None or obj is None or obj.type != "MESH":
                 continue
+            if not self.is_baking:
+                store_preview_rest(obj.data, entry.local_rest)
             apply_positions_to_object(obj, entry.state.positions, entry.model)
             if (
                 entry.role == "CLOTH"
@@ -364,6 +432,8 @@ class SimulationSession:
             self.last_backend = entry.solver.backend_name
 
         self.total_steps += 1
+        if not self._seeking_timeline:
+            self._timeline_cursor = None
         self.last_frame_ms = (time.perf_counter() - t0) * 1000.0
         return self.last_frame_ms
 
@@ -617,50 +687,55 @@ class SimulationSession:
     def begin_bake(
         self, context: bpy.types.Context, frame_start: int, frame_end: int, mode: str | None = None
     ) -> BakeSession | None:
-        scene = context.scene
-        t0 = time.perf_counter()
-        orig_frame = scene.frame_current
-        bake_mode = mode or scene.nedo_scene.bake_mode
-
-        scene.frame_set(frame_start)
-        depsgraph = context.evaluated_depsgraph_get()
-        count = self.initialize(scene, depsgraph=depsgraph)
-        if count == 0:
-            scene.frame_set(orig_frame)
+        if self.is_baking:
             return None
-
-        member_objs = [obj for obj, _ in self._iter_member_objects(scene)]
+        scene = context.scene
         bake_ctx = BakeSession(
-            mode=bake_mode,
+            mode=mode or scene.nedo_scene.bake_mode,
             frame_start=frame_start,
             frame_end=frame_end,
-            orig_frame=orig_frame,
-            t0=t0,
-            obj_names=[o.name for o in member_objs],
+            orig_frame=scene.frame_current,
+            t0=time.perf_counter(),
+            obj_names=[],
         )
+        self.is_live_playing = False
+        self.is_baking = True
+        try:
+            self.reset(scene)
+            scene.frame_set(frame_start)
+            if not self.initialize(scene, context.evaluated_depsgraph_get()):
+                self.finish_bake(context, bake_ctx)
+                return None
+            self._prepare_bake_targets(scene, bake_ctx)
+        except Exception:
+            if self.is_baking:
+                self.finish_bake(context, bake_ctx)
+            raise
+        return bake_ctx
 
+    def _prepare_bake_targets(self, scene: bpy.types.Scene, bake_ctx: BakeSession) -> None:
+        member_objs = [obj for obj, _ in self._iter_member_objects(scene)]
+        bake_ctx.obj_names = [obj.name for obj in member_objs]
         for obj in member_objs:
             remove_mesh_cache_modifier(obj)
             remove_baked_tear_mask(obj)
             clear_torn_faces_on_object(obj)
             self._clear_object_shape_keys(obj)
 
-        if bake_mode == "POINT_CACHE":
+        if bake_ctx.mode == "POINT_CACHE":
             cache_dir = self._resolve_cache_dir(scene)
             cache_dir.mkdir(parents=True, exist_ok=True)
             for obj in member_objs:
                 safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", obj.name).strip("_") or "nedo_mesh"
                 pc2_path = cache_dir / f"{safe}.pc2"
-                writer = PC2Writer(pc2_path, len(obj.data.vertices), start_frame=float(frame_start))
-                writer.open()
+                writer = PC2Writer(pc2_path, len(obj.data.vertices), start_frame=float(bake_ctx.frame_start))
                 bake_ctx.writers[obj.name] = writer
+                writer.open()
                 bake_ctx.cache_paths[obj.name] = pc2_path
         else:
             for obj in member_objs:
                 if not obj.data.shape_keys:
                     obj.shape_key_add(name="Basis", from_mix=False)
-
-        return bake_ctx
 
     def record_baked_frame(self, context: bpy.types.Context, bake_ctx: BakeSession, frame: int) -> None:
         """Write current simulated state for `frame` into the active bake target."""
@@ -719,23 +794,26 @@ class SimulationSession:
         self, context: bpy.types.Context, bake_ctx: BakeSession, restore: bool = True
     ) -> tuple[int, float]:
         scene = context.scene
-        for writer in bake_ctx.writers.values():
-            writer.close()
+        try:
+            for writer in bake_ctx.writers.values():
+                writer.close()
 
-        self.reset(scene, restore_meshes=restore)
+            self.reset(scene, restore_meshes=restore)
 
-        if bake_ctx.mode == "POINT_CACHE" and bake_ctx.frames_baked > 0:
-            for name, pc2_path in bake_ctx.cache_paths.items():
+            if bake_ctx.mode == "POINT_CACHE" and bake_ctx.frames_baked > 0:
+                for name, pc2_path in bake_ctx.cache_paths.items():
+                    obj = scene.objects.get(name)
+                    if obj is not None and pc2_path.exists():
+                        attach_mesh_cache_modifier(obj, pc2_path, frame_start=bake_ctx.frame_start)
+
+            for name, tear_frames in bake_ctx.tear_frames.items():
                 obj = scene.objects.get(name)
-                if obj is not None and pc2_path.exists():
-                    attach_mesh_cache_modifier(obj, pc2_path, frame_start=bake_ctx.frame_start)
+                if obj is not None and obj.type == "MESH" and len(obj.data.polygons) == len(tear_frames):
+                    attach_baked_tear_mask(obj, tear_frames)
 
-        for name, tear_frames in bake_ctx.tear_frames.items():
-            obj = scene.objects.get(name)
-            if obj is not None and obj.type == "MESH" and len(obj.data.polygons) == len(tear_frames):
-                attach_baked_tear_mask(obj, tear_frames)
-
-        scene.frame_set(bake_ctx.orig_frame)
+            scene.frame_set(bake_ctx.orig_frame)
+        finally:
+            self.is_baking = False
         return bake_ctx.frames_baked, (time.perf_counter() - bake_ctx.t0)
 
     def bake_to_shape_keys(
@@ -756,8 +834,12 @@ class SimulationSession:
         bake_ctx = self.begin_bake(context, frame_start, frame_end, mode=mode)
         if bake_ctx is None:
             return 0, 0.0
-        for f in range(frame_start, frame_end + 1):
-            self.step_bake_frame(context, bake_ctx, f)
+        try:
+            for f in range(frame_start, frame_end + 1):
+                self.step_bake_frame(context, bake_ctx, f)
+        except Exception:
+            self.finish_bake(context, bake_ctx)
+            raise
         return self.finish_bake(context, bake_ctx, restore=True)
 
 
