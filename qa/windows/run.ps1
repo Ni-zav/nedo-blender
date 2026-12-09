@@ -10,16 +10,30 @@ $env:NEDO_QA_CPU = (Get-CimInstance -ClassName Win32_Processor).Name
 $env:NEDO_QA_OUT = Join-Path $PWD "qa-output\$Mode-$Phase"
 New-Item -ItemType Directory $env:NEDO_QA_OUT -Force | Out-Null
 $script = 'qa/windows/stress.py'
-switch ($Phase) {
-    'retests' { $env:NEDO_QA_CASES = '03-tears,04-plane,04-cube' }
-    'stress' { $env:NEDO_QA_CASES = 'hard-pin,animated-attach,fast-collider,dense,layered' }
-    'layered-bake-parity' { $script = 'qa/windows/layered_bake_parity.py' }
-    'layered-modal' {
+switch -Regex ($Phase) {
+    '^fast$' {
+        $env:NEDO_QA_CASES = 'fast-collider'
+        $env:NEDO_QA_SYNC_BAKE = '1'
+    }
+    '^(quads|triangles)-(auto|numpy)-(pc|sk)$' {
+        $env:NEDO_QA_CASES = $Matches[1]
+        $env:NEDO_QA_BACKENDS = $Matches[2].ToUpper()
+        $env:NEDO_QA_BAKE_MODES = if ($Matches[3] -eq 'pc') { 'POINT_CACHE' } else { 'SHAPE_KEYS' }
+        if ($Matches[3] -eq 'sk') { $env:NEDO_QA_SYNC_BAKE = '1' }
+    }
+    '^smoke-(auto|numpy)$' {
+        $env:NEDO_QA_CASES = 'hard-pin,animated-attach,dense'
+        $env:NEDO_QA_BACKENDS = $Matches[1].ToUpper()
+    }
+    '^retests$' { $env:NEDO_QA_CASES = '03-tears,04-plane,04-cube' }
+    '^stress$' { $env:NEDO_QA_CASES = 'hard-pin,animated-attach,fast-collider,dense,layered' }
+    '^layered-bake-parity$' { $script = 'qa/windows/layered_bake_parity.py' }
+    '^layered-modal$' {
         $env:NEDO_QA_CASES = 'layered'
         $env:NEDO_QA_BACKENDS = 'NUMPY'
     }
-    'viewport-edges' { $script = 'qa/windows/viewport_edges.py' }
-    'edges' { $script = 'qa/windows/workflow_edges.py' }
+    '^viewport-edges$' { $script = 'qa/windows/viewport_edges.py' }
+    '^edges$' { $script = 'qa/windows/workflow_edges.py' }
     default { throw "Unknown phase $Phase" }
 }
 $log = Join-Path $env:NEDO_QA_OUT "$Mode.log"
@@ -70,7 +84,7 @@ if (-not $process) {
     $process = Start-Viewport
     if (-not $process) { throw 'Blender viewport could not start with the system OpenGL driver or Mesa' }
 }
-if (-not $process.WaitForExit(780000)) {
+if (-not $process.WaitForExit(1500000)) {
     $process.Kill()
     $process.WaitForExit()
     throw 'Blender viewport timed out'

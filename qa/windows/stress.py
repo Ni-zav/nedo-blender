@@ -14,8 +14,9 @@ import bpy
 import numpy as np
 from mathutils.bvhtree import BVHTree
 
-ROOT = Path(os.environ.get("NEDO_QA_SOURCE_ROOT", Path(__file__).resolve().parents[2]))
-sys.path.insert(0, str(ROOT))
+SCRIPT_DIR = Path(__file__).resolve().parent
+ROOT = Path(os.environ.get("NEDO_QA_SOURCE_ROOT", SCRIPT_DIR.parents[1]))
+sys.path[:0] = [str(ROOT), str(SCRIPT_DIR)]
 import nedo_sim
 from nedo_sim.bridge import get_session
 from nedo_sim.core.native_bridge import get_active_backend_status
@@ -43,8 +44,16 @@ CASES = {
     "hard-pin": 18,
     "animated-attach": 18,
     "layered": 28,
+    "quads": 28,
+    "triangles": 13,
     "fast-collider": 9,
     "dense": 18,
+}
+FIXTURES = SCRIPT_DIR / "fixtures"
+FILED_CASES = {
+    "fast-collider": FIXTURES / "fast-plane-collider.blend",
+    "quads": FIXTURES / "layered-cloth.blend",
+    "triangles": FIXTURES / "layered-cloth-triangles.blend",
 }
 RESULTS = []
 SESSION = get_session()
@@ -255,8 +264,9 @@ def difference(expected, actual, tolerance=0.0005):
     return None
 
 
-def live_samples(case, start, end):
+def live_samples(case, start, end, measure=None):
     states, details, ms = {start: sample_at(start)}, {}, []
+    measurements = {start: measure(states[start])} if measure else {}
     expected_frame = start
     old_begin = SESSION.begin_frame_async
     old_finalize = SESSION._finalize_frame
@@ -273,6 +283,8 @@ def live_samples(case, start, end):
         elapsed = old_finalize(scene, active_names, started)
         ms.append(elapsed)
         states[expected_frame] = snapshot()
+        if measure:
+            measurements[expected_frame] = measure(states[expected_frame])
         if case.startswith("04-"):
             details[expected_frame] = float(SESSION.entries["Soft Body"].state.positions[:, 1].min())
         if case == "layered":
@@ -310,14 +322,14 @@ def live_samples(case, start, end):
         reset_delta = difference(states[start], sample_at(start))
         if reset_delta:
             raise AssertionError(f"Reset failed on frame {start}: {reset_delta}")
-        return states, details, ms, actual_backend, rewind_delta, first_start_stopped
+        return states, details, ms, actual_backend, rewind_delta, first_start_stopped, measurements
     finally:
         del SESSION.begin_frame_async
         del SESSION._finalize_frame
 
 
-def bake():
-    if bpy.app.background:
+def bake(*, synchronous=False):
+    if bpy.app.background or synchronous:
         assert bpy.ops.nedo.bake_timeline("EXEC_DEFAULT") == {"FINISHED"}
         return
     old_finish = SESSION.finish_bake
@@ -392,9 +404,61 @@ def live_checks(case, states, details, start, end):
     return None
 
 
+def spatial_measurement(case):
+    if case == "fast-collider":
+        def measure(sample):
+            z = sample["Cloth"][1][:, 2]
+            collider = bpy.context.scene.objects["Sweeping Plane"]
+            evaluated = collider.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            return {"cloth_min_z": float(z.min()), "cloth_max_z": float(z.max()),
+                    "collider_z": float(evaluated.matrix_world.translation.z)}
+        return measure
+    if case in {"quads", "triangles"}:
+        import intersections
+
+        faces = {}
+        expected_sides = 4 if case == "quads" else 3
+        for name in intersections.names:
+            mesh = bpy.context.scene.objects[name].data
+            assert all(len(poly.vertices) == expected_sides for poly in mesh.polygons)
+            mesh.calc_loop_triangles()
+            faces[name] = [tuple(tri.vertices) for tri in mesh.loop_triangles]
+
+        def measure(sample):
+            return intersections.measure(faces)
+        return measure
+    return None
+
+
+def spatial_report(case, measurements):
+    if not measurements:
+        return {}
+    if case == "fast-collider":
+        failures = ({"frame": frame, **row} for frame, row in sorted(measurements.items())
+                    if row["collider_z"] >= 0 and row["cloth_min_z"] < row["collider_z"] - 0.01)
+    else:
+        failures = ({"frame": frame, **row} for frame, row in sorted(measurements.items())
+                    if row["evaluated_crossings"])
+    bad = next(failures, None)
+    return {"first_spatial_failure": bad, "spatial_by_frame": measurements}
+
+
 def test(case, backend):
-    setup(case, backend)
-    scene = bpy.context.scene
+    if case in FILED_CASES:
+        reopen(FILED_CASES[case])
+        if not bpy.app.background:
+            yield 0.04
+        scene = bpy.context.scene
+        scene.frame_start, scene.frame_end = 1, CASES[case]
+        scene.nedo_scene.bake_start, scene.nedo_scene.bake_end = 1, CASES[case]
+        scene.nedo_scene.backend = backend
+        scene.nedo_scene.sync_timeline = False
+        scene.nedo_scene.property_unset("cache_dir")
+        scene.frame_set(1)
+    else:
+        setup(case, backend)
+        scene = bpy.context.scene
+    measure = spatial_measurement(case)
     start, end = scene.frame_start, scene.frame_end
     folder = OUT / f"{case}-{backend.lower()}"
     folder.mkdir(exist_ok=True)
@@ -404,7 +468,9 @@ def test(case, backend):
     wanted, native, warning = get_active_backend_status(backend == "AUTO")
     if backend == "AUTO" and not native:
         raise RuntimeError(f"Native C99 unavailable: {warning}")
-    states, details, timings, label, live_rewind, first_start_stopped = yield from live_samples(case, start, end)
+    states, details, timings, label, live_rewind, first_start_stopped, measured_live = (
+        yield from live_samples(case, start, end, measure)
+    )
     if label != wanted:
         raise RuntimeError(f"Backend mismatch: expected {wanted}, got {label}")
     failed_live = live_checks(case, states, details, start, end)
@@ -414,7 +480,8 @@ def test(case, backend):
           "detail_min": min(details.values()) if details else None,
           "detail_max": max(details.values()) if details else None,
           "first_play_stopped_before_step": first_start_stopped,
-          "backward_scrub_preserved_live_state": live_rewind is not None})
+          "backward_scrub_preserved_live_state": live_rewind is not None,
+          **spatial_report(case, measured_live)})
     reopen(source)
     if not bpy.app.background:
         yield 0.02
@@ -422,6 +489,26 @@ def test(case, backend):
     emit({"case": case, "backend": label, "path": "Live source reopen",
           "first_difference": difference(states[start], restarted)})
     for mode in os.environ.get("NEDO_QA_BAKE_MODES", "POINT_CACHE,SHAPE_KEYS").split(","):
+        if measure and os.environ.get("NEDO_QA_SYNC_BAKE") == "1":
+            sync_folder = folder / "synchronous"
+            sync_folder.mkdir(exist_ok=True)
+            reopen(source)
+            if not bpy.app.background:
+                yield 0.04
+            sync_file = sync_folder / f"{mode.lower()}.blend"
+            save(sync_file)
+            bpy.context.scene.nedo_scene.bake_mode = mode
+            yield from bake(synchronous=True)
+            assert SESSION.last_backend == label
+            synchronous = {}
+            metrics = {}
+            for frame in range(start, end + 1):
+                synchronous[frame] = sample_at(frame)
+                metrics[frame] = measure(synchronous[frame])
+            save(sync_file)
+            emit({"case": case, "backend": label, "path": f"{mode} synchronous",
+                  "range": [start, end], "first_live_mismatch": first_diff(states, synchronous),
+                  **spatial_report(case, metrics)})
         reopen(source)
         if not bpy.app.background:
             yield 0.02
@@ -429,13 +516,24 @@ def test(case, backend):
         save(baked_file)
         bpy.context.scene.nedo_scene.bake_mode = mode
         yield from bake()
-        baked = {f: sample_at(f) for f in range(start, end + 1)}
+        assert SESSION.last_backend == label
+        baked = {}
+        measured_bake = {}
+        for frame in range(start, end + 1):
+            baked[frame] = sample_at(frame)
+            if measure:
+                measured_bake[frame] = measure(baked[frame])
         scrubbed = {f: sample_at(f) for f in range(end, start - 1, -1)}
         save(baked_file)
         reopen(baked_file)
         if not bpy.app.background:
             yield 0.02
-        reopened = {f: sample_at(f) for f in range(end, start - 1, -1)}
+        reopened = {}
+        measured_reopen = {}
+        for frame in range(end, start - 1, -1):
+            reopened[frame] = sample_at(frame)
+            if measure:
+                measured_reopen[frame] = measure(reopened[frame])
         assert bpy.ops.nedo.clear_bake() == {"FINISHED"}
         cleared = sample_at(start)
         lingering = []
@@ -448,7 +546,13 @@ def test(case, backend):
                 lingering.extend(key.name for key in obj.data.shape_keys.key_blocks
                                  if key.name.startswith("NeDO_F"))
         yield from bake()
-        rebaked = {f: sample_at(f) for f in range(end, start - 1, -1)}
+        assert SESSION.last_backend == label
+        rebaked = {}
+        measured_rebake = {}
+        for frame in range(end, start - 1, -1):
+            rebaked[frame] = sample_at(frame)
+            if measure:
+                measured_rebake[frame] = measure(rebaked[frame])
         record = {
             "case": case, "backend": label, "path": mode, "range": [start, end],
             "first_live_mismatch": first_diff(states, baked),
@@ -457,7 +561,11 @@ def test(case, backend):
             "clear_mismatch": difference(states[start], cleared),
             "clear_lingering": lingering,
             "first_rebake_mismatch": first_diff(baked, rebaked),
+            **spatial_report(case, measured_bake),
         }
+        if measure:
+            record["reopened_spatial_result"] = spatial_report(case, measured_reopen)
+            record["rebaked_spatial_result"] = spatial_report(case, measured_rebake)
         if case == "03-tears":
             record["baked_polygon_counts"] = {f: baked[f]["Cloth"][0] for f in sorted(baked)}
         emit(record)
@@ -466,6 +574,9 @@ def test(case, backend):
 def run():
     print("QA environment " + json.dumps(META), flush=True)
     (OUT / ("background.started" if bpy.app.background else "viewport.started")).touch()
+    if os.environ.get("NEDO_QA_SOURCE_SHA"):
+        assert bpy.app.version_string == "5.3.0" and bpy.app.build_hash == b"02f0899d78e3"
+        assert np.__version__ == "2.3.4" and META["architecture"] == "AMD64"
     nedo_sim.register()
     for case in os.environ.get("NEDO_QA_CASES", ",".join(CASES)).split(","):
         for backend in os.environ.get("NEDO_QA_BACKENDS", "AUTO,NUMPY").split(","):
@@ -476,6 +587,8 @@ def run():
                 if SESSION.is_live_playing:
                     bpy.ops.nedo.play_live()
     print("QA COMPLETE", flush=True)
+    if any("error" in result for result in RESULTS):
+        raise RuntimeError("A Blender QA case aborted. See the artifact JSON and logs.")
     (OUT / ("background.done" if bpy.app.background else "viewport.done")).touch()
 
 
@@ -498,6 +611,9 @@ if __name__ == "__main__":
                     return next(runner)
                 except StopIteration:
                     bpy.ops.wm.quit_blender()
-                    return None
+                except Exception:
+                    traceback.print_exc()
+                    bpy.ops.wm.quit_blender()
+                return None
 
         bpy.app.timers.register(advance, first_interval=0.1, persistent=True)

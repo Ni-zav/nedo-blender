@@ -14,7 +14,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        phase: [viewport-edges]
+        phase:
+          - fast
+          - quads-auto-pc
+          - quads-auto-sk
+          - quads-numpy-pc
+          - quads-numpy-sk
+          - triangles-auto-pc
+          - triangles-auto-sk
+          - triangles-numpy-pc
+          - triangles-numpy-sk
     steps:
       - uses: actions/checkout@v4
       - name: Select exact add-on revision
