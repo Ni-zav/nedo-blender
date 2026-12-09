@@ -11,6 +11,10 @@ jobs:
   blender-qa:
     runs-on: windows-latest
     timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [background, viewport]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -33,6 +37,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Blender extraction failed' }
       - name: Retest issues 3 and 4, then run the stress matrix
         shell: pwsh
+        env:
+          QA_MODE: ${{ matrix.mode }}
         run: |
           $blender = Join-Path $env:RUNNER_TEMP 'blender-5.3.0-windows-x64\blender.exe'
           $description = Get-CimInstance -ClassName Win32_OperatingSystem
@@ -41,12 +47,27 @@ jobs:
           $env:NEDO_QA_OUT = Join-Path $PWD 'qa-output'
           $env:NEDO_QA_BLENDER = $blender
           New-Item -ItemType Directory $env:NEDO_QA_OUT -Force | Out-Null
-          & $blender --background --factory-startup --python-exit-code 2 --python qa/windows/stress.py 2>&1 | Tee-Object 'qa-output\background.log'
-          if ($LASTEXITCODE -ne 0) { throw "Blender exited $LASTEXITCODE" }
+          if ($env:QA_MODE -eq 'background') {
+            & $blender --background --factory-startup --python-exit-code 2 --python qa/windows/stress.py 2>&1 | Tee-Object 'qa-output\background.log'
+            if ($LASTEXITCODE -ne 0) { throw "Blender exited $LASTEXITCODE" }
+            & $blender --background --factory-startup --python-exit-code 2 --python qa/windows/workflow_edges.py 2>&1 | Tee-Object 'qa-output\workflow-edges.log'
+            if ($LASTEXITCODE -ne 0) { throw "Blender workflow checks exited $LASTEXITCODE" }
+          } else {
+            $process = Start-Process -FilePath $blender -ArgumentList '--factory-startup --noaudio --python-exit-code 2 --python qa/windows/stress.py' -PassThru -RedirectStandardOutput 'qa-output\viewport.log' -RedirectStandardError 'qa-output\viewport-stderr.log'
+            if (-not $process.WaitForExit(1500000)) {
+              $process.Kill()
+              throw 'Blender viewport timed out'
+            }
+            if (Test-Path 'qa-output\viewport.log') { Get-Content 'qa-output\viewport.log' -Tail 30 }
+            if (Test-Path 'qa-output\viewport-stderr.log') { Get-Content 'qa-output\viewport-stderr.log' -Tail 30 }
+            if (-not (Test-Path 'qa-output\viewport.done')) {
+              throw "Blender viewport did not complete (exit: $($process.ExitCode))"
+            }
+          }
       - name: Upload QA evidence and scenes
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: nedo-blender-53-windows-qa
+          name: nedo-blender-53-windows-${{ matrix.mode }}
           path: qa-output/
           retention-days: 30

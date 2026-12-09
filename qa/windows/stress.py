@@ -462,17 +462,18 @@ def run():
     (OUT / ("background.done" if bpy.app.background else "viewport.done")).touch()
 
 
-if bpy.app.background:
-    for delay in run():
-        time.sleep(delay)
-else:
-    runner = run()
+if __name__ == "__main__":
+    if bpy.app.background:
+        for delay in run():
+            time.sleep(delay)
+    else:
+        runner = run()
 
-    def advance():
-        try:
-            return next(runner)
-        except StopIteration:
-            bpy.ops.wm.quit_blender()
-            return None
+        def advance():
+            try:
+                return next(runner)
+            except StopIteration:
+                bpy.ops.wm.quit_blender()
+                return None
 
-    bpy.app.timers.register(advance, first_interval=0.1, persistent=True)
+        bpy.app.timers.register(advance, first_interval=0.1, persistent=True)
