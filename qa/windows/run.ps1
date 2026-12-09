@@ -13,6 +13,7 @@ $script = 'qa/windows/stress.py'
 switch ($Phase) {
     'retests' { $env:NEDO_QA_CASES = '03-tears,04-plane,04-cube' }
     'stress' { $env:NEDO_QA_CASES = 'hard-pin,animated-attach,fast-collider,dense,layered' }
+    'layered-bake-parity' { $script = 'qa/windows/layered_bake_parity.py' }
     'layered-modal' {
         $env:NEDO_QA_CASES = 'layered'
         $env:NEDO_QA_BACKENDS = 'NUMPY'

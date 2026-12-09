@@ -2,7 +2,7 @@ name: NeDO Windows Blender QA
 
 on:
   push:
-    branches: ['qa/blender-53-windows-modal-*']
+    branches: ['qa/blender-53-windows-parity-*']
 
 permissions:
   contents: read
@@ -11,10 +11,6 @@ jobs:
   blender-qa:
     runs-on: windows-latest
     timeout-minutes: 35
-    strategy:
-      fail-fast: false
-      matrix:
-        bake_mode: [POINT_CACHE, SHAPE_KEYS]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -35,15 +31,13 @@ jobs:
           if ($hash -ne '3ac567a63d59d9934f7b9213bfb27ba05760e1fb366f8f55c381573ec3eabfa8') { throw "Unexpected Blender SHA256 $hash" }
           tar.exe -xf $archive -C $env:RUNNER_TEMP
           if ($LASTEXITCODE -ne 0) { throw 'Blender extraction failed' }
-      - name: Finish the layered NumPy modal bake
+      - name: Compare synchronous and modal layered bakes on the same host
         shell: pwsh
-        env:
-          NEDO_QA_BAKE_MODES: ${{ matrix.bake_mode }}
-        run: ./qa/windows/run.ps1 -Mode viewport -Phase layered-modal
-      - name: Upload the modal bake evidence
+        run: ./qa/windows/run.ps1 -Mode viewport -Phase layered-bake-parity
+      - name: Upload layered bake parity
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: nedo-blender-53-layered-modal-${{ matrix.bake_mode }}
-          path: qa-output/viewport-layered-modal/
+          name: nedo-blender-53-layered-bake-parity
+          path: qa-output/viewport-layered-bake-parity/
           retention-days: 30
