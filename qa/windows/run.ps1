@@ -18,6 +18,11 @@ switch ($Phase) {
 }
 $log = Join-Path $env:NEDO_QA_OUT "$Mode.log"
 $stderr = Join-Path $env:NEDO_QA_OUT "$Mode-stderr.log"
+$blenderDir = Split-Path $blender
+if (Test-Path (Join-Path $blenderDir "libgallium_wgl.dll")) {
+    $env:GALLIUM_DRIVER = "llvmpipe"
+    $env:NEDO_QA_VIEWPORT_RENDERER = "Mesa llvmpipe"
+}
 if ($Mode -eq 'background') {
     & $blender --background --factory-startup --python-exit-code 2 --python $script 2>&1 | Tee-Object $log
     if ($LASTEXITCODE -ne 0) { throw "Blender exited $LASTEXITCODE" }
@@ -33,8 +38,8 @@ function Start-Viewport {
     }
     if (-not (Test-Path $started)) {
         if (-not $launch.HasExited) { $launch.Kill(); $launch.WaitForExit() }
-        if (Test-Path $log) { Get-Content $log }
-        if (Test-Path $stderr) { Get-Content $stderr }
+        if (Test-Path $log) { Get-Content $log | Write-Host }
+        if (Test-Path $stderr) { Get-Content $stderr | Write-Host }
         return $null
     }
     return $launch

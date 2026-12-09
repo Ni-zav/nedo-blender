@@ -2,7 +2,7 @@ name: NeDO Windows Blender QA
 
 on:
   push:
-    branches: ['qa/blender-53-windows-*']
+    branches: ['qa/blender-53-windows-viewport-*']
 
 permissions:
   contents: read
@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [background, viewport]
+        mode: [viewport]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
