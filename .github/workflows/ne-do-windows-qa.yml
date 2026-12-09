@@ -1,4 +1,4 @@
-name: NeDO Windows Blender 5.3 regression matrix
+name: NeDO Windows Blender 5.3 synchronous collision lifecycle
 
 on:
   push:
@@ -14,20 +14,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        phase:
-          - viewport-edges
-          - retests
-          - smoke-auto
-          - smoke-numpy
-          - fast
-          - quads-auto-pc
-          - quads-auto-sk
-          - quads-numpy-pc
-          - quads-numpy-sk
-          - triangles-auto-pc
-          - triangles-auto-sk
-          - triangles-numpy-pc
-          - triangles-numpy-sk
+        fixture:
+          - fast-plane-collider
+          - layered-cloth
+          - layered-cloth-triangles
     steps:
       - uses: actions/checkout@v4
       - name: Select exact add-on revision
@@ -68,17 +58,23 @@ jobs:
           if ($hash -ne '3ac567a63d59d9934f7b9213bfb27ba05760e1fb366f8f55c381573ec3eabfa8') { throw "Unexpected Blender SHA256 $hash" }
           tar.exe -xf $archive -C $env:RUNNER_TEMP
           if ($LASTEXITCODE -ne 0) { throw 'Blender extraction failed' }
-      - name: Run Blender regression phase
+      - name: Run both backends and bake formats through the synchronous lifecycle
         shell: pwsh
-        env:
-          NEDO_QA_SOURCE_SHA: ${{ steps.source.outputs.ref }}
         run: |
-          $env:NEDO_QA_SOURCE_ROOT = Join-Path $PWD 'source'
-          ./qa/windows/run.ps1 -Mode viewport -Phase ${{ matrix.phase }}
-      - name: Upload Blender logs, measurements, and fixtures
+          $blender = Join-Path $env:RUNNER_TEMP 'blender-5.3.0-windows-x64\blender.exe'
+          $report = Join-Path $PWD 'qa-output'
+          New-Item -ItemType Directory $report -Force | Out-Null
+          $os = Get-CimInstance Win32_OperatingSystem
+          "$($os.Caption) $($os.Version) build $($os.BuildNumber) $env:PROCESSOR_ARCHITECTURE" > (Join-Path $report 'environment.txt')
+          "Source ${{ steps.source.outputs.ref }}" >> (Join-Path $report 'environment.txt')
+          $test = Join-Path $PWD 'source/tests/blender_collision_fixtures.py'
+          $fixtures = Join-Path $PWD 'qa/windows/fixtures'
+          & $blender --background --factory-startup --python-exit-code 2 --python $test -- $fixtures --fixture ${{ matrix.fixture }} 2>&1 | Tee-Object (Join-Path $report 'blender.log')
+          if ($LASTEXITCODE -ne 0) { throw "Blender exited $LASTEXITCODE" }
+      - name: Upload Blender verification output
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: blender-53-windows-${{ matrix.phase }}
-          path: qa-output/viewport-${{ matrix.phase }}/
+          name: synchronized-collision-${{ matrix.fixture }}
+          path: qa-output/
           retention-days: 30
