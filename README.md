@@ -18,14 +18,16 @@
 - **Original Engineering in This Repository (GPL-3.0-or-later)**:
   - Zero-external-dependency Blender 4.2+ / 5.2 integration (no PyTorch, CUDA, Warp, or Conda required).
   - Non-executable `.npz` weight loading (`allow_pickle=False`) with SHA-256 integrity checks and an offline fail-closed `.pt` converter (`scripts/convert_weights.py`).
-  - Native multi-threaded C99 kernels across macOS (Apple Accelerate BLAS / vForce SIMD / GCD), Windows (Win32 ThreadPool + Tiled GEMM), and Linux (Pthread Worker Pool + Tiled GEMM) with automatic NumPy fallback.
-  - Easy-first Blender N-Panel UI (`View3D > N > NeDO`), material & quality presets, `.pc2` Point Cache & Shape Key modal baking, Armature/Deformer `Pin Target` & soft attachment springs, coupled Cloth↔SoftBody/multi-layer solver, Joint Body DAT, Vertex Group stiffness/density/bending maps, visual tearing (`Geometry Nodes`), cloth stretch/crease plasticity, and live viewport playback.
+  - Native multi-threaded C99 kernels across macOS (Apple Accelerate BLAS / vForce SIMD / GCD), Windows (persistent Win32 ThreadPool + runtime AVX2/FMA GEMM), and Linux (Pthread Worker Pool + runtime AVX2/FMA GEMM) with automatic NumPy fallback.
+  - Non-blocking substep-level async Live Playback & Modal Baking (`ThreadPoolExecutor` worker), honest Windows BLAS/DLL diagnostics, easy-first Blender N-Panel UI (`View3D > N > NeDO`), material & quality presets, `.pc2` Point Cache & Shape Key baking, Armature/Deformer `Pin Target` & soft attachment springs, coupled Cloth↔SoftBody/multi-layer solver, Joint Body DAT, Vertex Group stiffness/density/bending maps, and visual tearing (`Geometry Nodes`).
 
 ---
 
-## Verified Benchmarks (Apple M4 MacBook Air)
+## Verified Benchmarks
 
-Reproducible core solver timings (`dt = 1/240`, `5` NeDO iterations, `scripts/benchmark.py`; full report in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)):
+### Apple M4 MacBook Air (macOS arm64)
+
+Core solver timings (`dt = 1/240`, `5` NeDO iterations, `scripts/benchmark.py`; full report in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)):
 
 | Scenario | Vertices | Triangles | Backend | Mean / Substep |
 |---|---:|---:|---|---:|
@@ -36,16 +38,33 @@ Reproducible core solver timings (`dt = 1/240`, `5` NeDO iterations, `scripts/be
 | 50K Cloth (no self-col) | 50,176 | 99,458 | Native C99 + Accelerate + GCD | **238.21 ms** |
 | 2-Layer Cloth + Self-Col + DAT | 1,152 | 2,116 | Native C99 + Accelerate + GCD | **20.64 ms** |
 
-In Blender 5.2.5 LTS headless integration tests (including Blender BVH queries and mesh sync):
+In Blender 5.2.5 LTS headless integration tests on Apple M4 (including Blender BVH queries and mesh sync):
 - Single-layer Cloth Demo (`LIVE` quality, 4 substeps × 5 iters): **46.1 FPS**
 - Two-layer Cloth + Self-Collision + DAT (2 substeps × 4 iters): **33.1 FPS**
 
+### Windows x64 (AMD Ryzen 7 1700, 8C/16T — v1.5.0)
+
+Core solver substep timings (`dt = 1/240`, `5` iterations, `benchmarks/results_windows_x64.json`):
+
+| Scenario | Vertices | Triangles | Backend | Mean / Substep |
+|---|---:|---:|---|---:|
+| 1K Cloth (no self-col) | 1,024 | 1,922 | Native C99 + Win32 ThreadPool + AVX2/FMA | **38.10 ms** (vs 150.08 ms NumPy BLAS) |
+| 5K Cloth (no self-col) | 5,041 | 9,800 | Native C99 + Win32 ThreadPool + AVX2/FMA | **150.97 ms** (vs 876.10 ms NumPy BLAS) |
+| 10K Cloth (no self-col) | 10,000 | 19,602 | Native C99 + Win32 ThreadPool + AVX2/FMA | **319.37 ms** |
+| 25K Cloth (no self-col) | 24,964 | 49,298 | Native C99 + Win32 ThreadPool + AVX2/FMA | **696.50 ms** |
+| 50K Cloth (no self-col) | 50,176 | 99,458 | Native C99 + Win32 ThreadPool + AVX2/FMA | **1893.39 ms** |
+| 2-Layer Cloth + Self-Col + DAT | 1,152 | 2,116 | Native C99 + Win32 ThreadPool + AVX2/FMA | **62.36 ms** |
+
+In **Blender 5.2.5 LTS** on Windows (official Blender Windows builds ship NumPy without BLAS):
+- **841-vert Cloth Demo** (`4 substeps × 5 iters`): **226.8 ms/frame (4.41 FPS)** with the v1.5.0 AVX2/FMA DLL vs **2,244.4 ms/frame (0.45 FPS)** without native DLL (**~9.9× faster**)
+- **3,844-vert Cloth + Sphere/Floor** (`4 substeps × 6 iters`): **535.8 ms/frame (1.87 FPS)** with the v1.5.0 AVX2/FMA DLL vs **10,615.8–11,417.1 ms/frame** without native DLL (**~20.5× faster**, and non-blocking async so the UI never freezes)
+
 ---
 
-## Installation (Blender 4.2+ / Tested on Blender 5.2.5 LTS)
+## Installation (Blender 4.2+ / Tested on Blender 4.2, 4.5, 5.2 LTS & 5.3)
 
-1. Download `nedo_sim-1.4.0.zip` (or the platform-specific `nedo_sim-1.4.0-<platform>.zip`) from [GitHub Releases](https://github.com/Ni-zav/nedo-blender/releases) (verify its SHA-256 against `SHA256SUMS.txt`).
-2. In Blender: **Edit → Preferences → Get Extensions** (or **Add-ons**) → `▾` → **Install from Disk...** → select the `.zip`.
+1. Download **`nedo_sim-1.5.0.zip`** (one universal ZIP containing prebuilt native libraries for **Windows x64, macOS arm64, and Linux x64** together; platform-specific zips are also attached for Blender Extensions store workflows) from [GitHub Releases](https://github.com/Ni-zav/nedo-blender/releases) and verify its SHA-256 against `SHA256SUMS.txt`. **Do not use GitHub's "Code → Download ZIP"**—source snapshots do not include the prebuilt Windows/Linux native libraries.
+2. In Blender: **Edit → Preferences → Get Extensions** (or **Add-ons**) → `▾` → **Install from Disk...** → select `nedo_sim-1.5.0.zip`.
 3. Enable **NeDO Neural Physics** and open **3D Viewport → Sidebar (`N`) → NeDO**.
 
 ---

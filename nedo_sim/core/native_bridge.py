@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import ctypes
+import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 
 import numpy as np
@@ -31,6 +33,66 @@ def native_lib_path() -> Path:
     return Path(__file__).resolve().parent / "native" / f"libnedo_core_{arch}.{ext}"
 
 
+def _find_windows_vcvars64() -> Path | None:
+    """Locate Visual Studio / BuildTools vcvars64.bat on Windows if installed."""
+    candidates: list[Path] = []
+    vswhere = shutil.which("vswhere") or r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+    if Path(vswhere).exists():
+        try:
+            res = subprocess.run(
+                [
+                    vswhere,
+                    "-latest",
+                    "-products", "*",
+                    "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                    "-property", "installationPath",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            inst = (res.stdout or "").strip()
+            if inst:
+                candidates.append(Path(inst) / "VC" / "Auxiliary" / "Build" / "vcvars64.bat")
+        except Exception:
+            pass
+
+    for year in ("2022", "2019"):
+        for edition in ("BuildTools", "Community", "Professional", "Enterprise"):
+            for pf in (r"C:\Program Files", r"C:\Program Files (x86)"):
+                candidates.append(
+                    Path(pf) / "Microsoft Visual Studio" / year / edition / "VC" / "Auxiliary" / "Build" / "vcvars64.bat"
+                )
+
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _capture_vcvars64_env(vcvars: Path) -> dict[str, str] | None:
+    """Capture environment variables initialized by vcvars64.bat."""
+    try:
+        res = subprocess.run(
+            f'call "{vcvars}" >nul 2>&1 && set',
+            shell=True,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout:
+            return None
+        env = os.environ.copy()
+        for line in res.stdout.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                if k:
+                    env[k] = v
+        return env
+    except Exception:
+        return None
+
+
 def compile_native_library() -> tuple[bool, str]:
     """Compile nedo_core.c into a platform shared library. Returns (success, message)."""
     src = Path(__file__).resolve().parent / "native" / "nedo_core.c"
@@ -39,40 +101,73 @@ def compile_native_library() -> tuple[bool, str]:
         return False, f"Source not found: {src}"
 
     sys_name = platform.system()
-    cmds: list[list[str]] = []
+    attempts: list[tuple[list[str], dict[str, str] | None]] = []
     cleanup_linker = False
     if sys_name == "Darwin":
-        cmds.append([
+        attempts.append(([
             "clang", "-O3", "-ffast-math", "-fblocks", "-shared", "-fPIC",
             str(src), "-o", str(dst),
             "-framework", "Accelerate", "-lm",
-        ])
+        ], None))
     elif sys_name == "Linux":
-        cmds.append([
+        attempts.append(([
             "cc", "-O3", "-ffast-math", "-shared", "-fPIC",
             str(src), "-o", str(dst), "-lm", "-lpthread",
-        ])
+        ], None))
     elif sys_name == "Windows":
-        import shutil
-        clang_cl = shutil.which("clang-cl") or r"C:\Program Files\LLVM\bin\clang-cl.exe"
-        if Path(clang_cl).exists():
-            cmds.append([
+        vc_env: dict[str, str] | None = None
+        if not os.environ.get("LIB") or not (shutil.which("cl") or shutil.which("clang-cl")):
+            vcvars = _find_windows_vcvars64()
+            if vcvars is not None:
+                vc_env = _capture_vcvars64_env(vcvars)
+
+        def _find_tool(name: str, fallback: str | None = None) -> str | None:
+            path_arg = vc_env.get("PATH") if vc_env else None
+            found = shutil.which(name, path=path_arg) or shutil.which(name)
+            if found:
+                return found
+            if fallback and Path(fallback).exists():
+                return fallback
+            return None
+
+        clang_cl = _find_tool("clang-cl", r"C:\Program Files\LLVM\bin\clang-cl.exe")
+        cl_exe = _find_tool("cl")
+        clang_exe = _find_tool("clang")
+
+        if clang_cl:
+            attempts.append(([
                 clang_cl, "/nologo", "/O2", "/LD", "/MT", "/D_CRT_SECURE_NO_WARNINGS",
                 str(src), f"/Fe:{dst}",
-            ])
-        cmds.append(["clang", "-O3", "-shared", str(src), "-o", str(dst)])
-        cmds.append([
-            "cl", "/nologo", "/O2", "/LD", "/MT", "/D_CRT_SECURE_NO_WARNINGS",
-            str(src), f"/Fe:{dst}",
-        ])
+            ], vc_env))
+        if cl_exe:
+            attempts.append(([
+                cl_exe, "/nologo", "/O2", "/LD", "/MT", "/D_CRT_SECURE_NO_WARNINGS",
+                str(src), f"/Fe:{dst}",
+            ], vc_env))
+        if clang_exe:
+            attempts.append(([clang_exe, "-O3", "-shared", str(src), "-o", str(dst)], vc_env))
         cleanup_linker = True
     else:
         return False, f"Unsupported platform: {sys_name}"
 
-    last_err = "C compiler (clang/cc) not found; using pure NumPy fallback."
-    for cmd in cmds:
+    if sys_name == "Windows":
+        last_err = (
+            "No C compiler (clang-cl / Visual Studio Build Tools / clang) found on Windows. "
+            "Install the universal nedo_sim-*.zip release from GitHub Releases or install VS Build Tools."
+        )
+    else:
+        last_err = "C compiler (clang/cc) not found; using pure NumPy fallback."
+
+    for cmd, run_env in attempts:
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True, check=False, cwd=str(dst.parent))
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                cwd=str(dst.parent),
+                env=run_env,
+            )
             if res.returncode != 0:
                 err_txt = (res.stderr or res.stdout or "").strip()
                 last_err = f"Compiler failed ({res.returncode}): {err_txt}"
@@ -84,10 +179,11 @@ def compile_native_library() -> tuple[bool, str]:
                             extra.unlink()
                         except OSError:
                             pass
-            global _CACHED_BACKEND, _TRIED_LOAD, _TRIED_PATH_KEY
+            global _CACHED_BACKEND, _TRIED_LOAD, _TRIED_PATH_KEY, _LAST_LOAD_ERROR
             _CACHED_BACKEND = None
             _TRIED_LOAD = False
             _TRIED_PATH_KEY = None
+            _LAST_LOAD_ERROR = ""
             return True, f"Built {dst.name}"
         except FileNotFoundError:
             continue
@@ -512,6 +608,8 @@ class NativeBackend:
 _CACHED_BACKEND: NativeBackend | None = None
 _TRIED_LOAD = False
 _TRIED_PATH_KEY: tuple[str, int, int] | None = None
+_LAST_LOAD_ERROR: str = ""
+_NUMPY_HAS_BLAS: bool | None = None
 
 
 def _lib_key(path: Path) -> tuple[str, int, int] | None:
@@ -523,8 +621,51 @@ def _lib_key(path: Path) -> tuple[str, int, int] | None:
     return (str(path), st.st_mtime_ns, st.st_size)
 
 
+def get_native_load_error() -> str:
+    """Return the last reason native backend loading failed or was skipped."""
+    return _LAST_LOAD_ERROR
+
+
+def numpy_has_blas() -> bool:
+    """Detect whether the current Python/Blender NumPy links against an accelerated BLAS."""
+    global _NUMPY_HAS_BLAS
+    if _NUMPY_HAS_BLAS is not None:
+        return _NUMPY_HAS_BLAS
+
+    has_blas = False
+    try:
+        cfg = np.show_config(mode="dicts")
+        if isinstance(cfg, dict):
+            blas_info = cfg.get("Build Dependencies", {}).get("blas", {})
+            if isinstance(blas_info, dict):
+                name = str(blas_info.get("name", "")).strip().lower()
+                found = blas_info.get("found")
+                if found is True and name not in ("", "auto", "none"):
+                    has_blas = True
+    except Exception:
+        pass
+
+    if not has_blas:
+        try:
+            import numpy.__config__ as nc
+            for attr in ("blas_opt_info", "openblas_info", "accelerate_info", "mkl_info", "blis_info"):
+                info = getattr(nc, attr, None)
+                if isinstance(info, dict) and len(info) > 0:
+                    has_blas = True
+                    break
+        except Exception:
+            pass
+
+    _NUMPY_HAS_BLAS = has_blas
+    return has_blas
+
+
+def numpy_backend_label() -> str:
+    return "NumPy (BLAS)" if numpy_has_blas() else "NumPy (No BLAS — Slow)"
+
+
 def get_native_backend(force_reload: bool = False) -> NativeBackend | None:
-    global _CACHED_BACKEND, _TRIED_LOAD, _TRIED_PATH_KEY
+    global _CACHED_BACKEND, _TRIED_LOAD, _TRIED_PATH_KEY, _LAST_LOAD_ERROR
     path = native_lib_path()
     key = _lib_key(path)
     if key != _TRIED_PATH_KEY:
@@ -537,9 +678,33 @@ def get_native_backend(force_reload: bool = False) -> NativeBackend | None:
         return None
     _TRIED_LOAD = True
     if not path.exists():
+        _LAST_LOAD_ERROR = f"Missing native binary ({path.name})"
         return None
     try:
         _CACHED_BACKEND = NativeBackend(path)
+        _LAST_LOAD_ERROR = ""
         return _CACHED_BACKEND
-    except Exception:
+    except Exception as exc:
+        _LAST_LOAD_ERROR = f"Failed to load {path.name}: {exc}"
+        print(f"[NeDO] {_LAST_LOAD_ERROR}")
         return None
+
+
+def get_active_backend_status(use_native: bool = True) -> tuple[str, bool, str]:
+    """Return (backend_label, is_native, warning_message)."""
+    if use_native:
+        native = get_native_backend()
+        if native is not None:
+            return native.name, True, ""
+    label = numpy_backend_label()
+    err = get_native_load_error()
+    if not numpy_has_blas():
+        warn = (
+            "Native accelerator unavailable and Blender NumPy has no BLAS "
+            "(expect ~20-40x slower matmuls). Install the universal release ZIP from GitHub Releases or compile native."
+        )
+    elif use_native and err:
+        warn = err
+    else:
+        warn = ""
+    return label, False, warn

@@ -15,10 +15,10 @@ Everything you need for 90% of simulations is right at the top of the **NeDO** s
 3. **Pin Group**:
    - Select any Blender **Vertex Group** to pin vertices with weight `>= 0.5`. Moving or keyframing the object moves pinned vertices live.
 4. **Simulate**:
-   - **Play Live**: Real-time interactive simulation right in the viewport. You can move colliders or pinned cloth while it runs!
+   - **Play Live**: Non-blocking, real-time interactive simulation right in the viewport (runs solver substeps in a background worker thread so the UI stays responsive). You can move colliders or pinned cloth while it runs!
    - **Step 1 Frame (`▶|`)**: Advance one frame at a time.
    - **Reset (`↺`)**: Stop live playback and restore all meshes to their rest positions.
-   - **Bake Timeline**: Simulates `Start..End` with interactive progress feedback (`ESC` to cancel) and writes either a compact **Point Cache (`.pc2`)** with a non-destructive `NeDO_Cache` modifier (`MESH_CACHE`) or classic animated **Shape Keys** (`NeDO_F0001`, ...).
+   - **Bake Timeline**: Simulates `Start..End` asynchronously with interactive progress feedback (`ESC` to cancel immediately) and writes either a compact **Point Cache (`.pc2`)** with a non-destructive `NeDO_Cache` modifier (`MESH_CACHE`) or classic animated **Shape Keys** (`NeDO_F0001`, ...).
    - **Demo Buttons**: One-click **Cloth**, **2-Layer**, and **Soft Body** test scenes.
 
 ---
@@ -60,4 +60,4 @@ Click **`▸ Advanced`** to unlock full solver control:
 - **Compile Native Accelerator**: One-click local compilation of `nedo_core.c` if running on a new OS/architecture.
 
 ### 6. Live Diagnostics
-Displays active compute backend, per-frame milliseconds, effective FPS, vertex/triangle/tet counts, and maximum edge stretch ratio.
+Displays the active compute engine (`Native C99 ...` or `NumPy (No BLAS — Slow)` warning if the native binary is missing), session readiness, per-frame milliseconds, effective FPS, vertex/triangle/tet counts, and maximum edge stretch ratio.

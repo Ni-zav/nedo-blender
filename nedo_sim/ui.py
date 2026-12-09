@@ -4,7 +4,12 @@ from __future__ import annotations
 import bpy
 
 from .bridge import get_session
-from .core.native_bridge import get_native_backend
+from .core.native_bridge import (
+    get_active_backend_status,
+    get_native_backend,
+    get_native_load_error,
+    numpy_has_blas,
+)
 
 
 class VIEW3D_PT_nedo_main(bpy.types.Panel):
@@ -90,13 +95,26 @@ class VIEW3D_PT_nedo_main(bpy.types.Panel):
         op3 = demo_row.operator("nedo.create_demo", text="Soft Body")
         op3.demo_type = "SQUISHY_BALL"
 
-        # Status pill
-        if session.last_frame_ms > 0.0:
+        active_label, is_native, _warn = get_active_backend_status(use_native=(s_props.backend == "AUTO"))
+
+        # Status pill & missing-BLAS safeguard
+        if session.is_async_busy:
+            layout.label(
+                text=f"Simulating ({session.async_status or 'working'})...",
+                icon="SORTTIME",
+            )
+        elif session.last_frame_ms > 0.0:
             fps_eff = 1000.0 / max(session.last_frame_ms, 1e-3)
             layout.label(
                 text=f"{session.last_frame_ms:.1f} ms/frame ({fps_eff:.0f} fps) · {session.last_backend}",
                 icon="TIME",
             )
+        if not is_native and not numpy_has_blas():
+            warn_box = layout.box()
+            warn_box.label(text="Native accelerator missing (NumPy has no BLAS)", icon="ERROR")
+            warn_box.label(text="Install GitHub Release ZIP (nedo_sim-*.zip) or Compile in Advanced")
+        if session.last_frame_ms > 1500.0:
+            layout.label(text="Tip: Use Bake Timeline (.pc2) for heavy scenes", icon="INFO")
 
         # =====================================================================
         # ADVANCED SECTION (Hidden / Collapsed by Default!)
@@ -246,8 +264,19 @@ class VIEW3D_PT_nedo_main(bpy.types.Panel):
         )
         if s_props.adv_diagnostics:
             col = d_box.column(align=True)
-            col.label(text=f"Backend: {session.last_backend}")
-            col.label(text=f"Active Objects: {len(session.entries)}")
+            col.label(text=f"Engine: {active_label}")
+            if session.entries:
+                col.label(text=f"Session: Active ({len(session.entries)} obj)")
+            else:
+                configured_count = sum(
+                    1 for o in scene.objects
+                    if o.type == "MESH" and o.nedo_obj.role in ("CLOTH", "SOFTBODY")
+                )
+                col.label(text=f"Session: Ready ({configured_count} assigned — click Play Live)")
+            if not is_native:
+                err = get_native_load_error()
+                if err:
+                    col.label(text=f"Load info: {err}")
             for name, entry in session.entries.items():
                 n_v = len(entry.model.rest)
                 n_e = len(entry.model.tets) if entry.model.is_volumetric else len(entry.model.faces)

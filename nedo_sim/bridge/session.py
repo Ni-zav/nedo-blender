@@ -1,6 +1,7 @@
 """Live viewport simulation session manager, multi-layer cloth unification, and Shape Key baker."""
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
@@ -21,6 +22,7 @@ from ..core import (
     TetModel,
     load_weights,
 )
+from ..core.native_bridge import get_active_backend_status
 from .blender_mesh import (
     ColliderManager,
     PinBinding,
@@ -65,6 +67,18 @@ class BakeSession:
     frames_baked: int = 0
 
 
+@dataclass
+class AsyncFramePlan:
+    active_names: list[str]
+    collider_names: list[str]
+    substeps: int
+    current_substep: int
+    inv_substeps: float
+    use_coupled: bool
+    scene_cfg: SimConfig | None
+    frame_t0: float
+
+
 class SimulationSession:
     """Coordinates NeDO solvers across all simulated objects in the active Blender scene."""
 
@@ -76,7 +90,39 @@ class SimulationSession:
         self._network_cache: tuple[str, LearnedOptimizer] | None = None
         self.last_frame_ms: float = 0.0
         self.total_steps: int = 0
-        self.last_backend: str = "Not initialized"
+        self.last_backend: str = get_active_backend_status()[0]
+        self._executor: ThreadPoolExecutor | None = None
+        self._inflight_future: Future | None = None
+        self._frame_plan: AsyncFramePlan | None = None
+        self._cancel_requested: bool = False
+        self.async_status: str = ""
+
+    def _get_executor(self) -> ThreadPoolExecutor:
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nedo_worker")
+        return self._executor
+
+    @property
+    def is_async_busy(self) -> bool:
+        return self._frame_plan is not None or self._inflight_future is not None
+
+    def cancel_async(self, wait: bool = False) -> None:
+        self._cancel_requested = True
+        self._frame_plan = None
+        self.async_status = ""
+        if wait and self._inflight_future is not None:
+            try:
+                self._inflight_future.result()
+            except Exception:
+                pass
+            finally:
+                self._inflight_future = None
+
+    def shutdown_executor(self) -> None:
+        self.cancel_async(wait=True)
+        if self._executor is not None:
+            self._executor.shutdown(wait=True, cancel_futures=True)
+            self._executor = None
 
     def _get_network(self, weights_path: str) -> LearnedOptimizer:
         key = weights_path.strip()
@@ -158,6 +204,7 @@ class SimulationSession:
 
     def initialize(self, scene: bpy.types.Scene, depsgraph: bpy.types.Depsgraph | None = None) -> int:
         """Build per-object solvers and optional unified CoupledSurfaceContacts across Cloth & Soft Body."""
+        self.cancel_async(wait=True)
         self.reset(scene, restore_meshes=False)
         s_props = scene.nedo_scene
         net = self._get_network(s_props.weights_path)
@@ -231,6 +278,7 @@ class SimulationSession:
         return len(self.entries)
 
     def reset(self, scene: bpy.types.Scene, restore_meshes: bool = True) -> None:
+        self.cancel_async(wait=True)
         if restore_meshes:
             for obj, local_rest in self._iter_member_objects(scene):
                 if len(obj.data.vertices) == len(local_rest):
@@ -280,8 +328,203 @@ class SimulationSession:
             body_mesh_faces=(body_mesh[2] if body_mesh is not None else None),
         )
 
+    def _finalize_frame(
+        self, scene: bpy.types.Scene, active_names: list[str], t0: float
+    ) -> float:
+        for name in active_names:
+            entry = self.entries.get(name)
+            obj = scene.objects.get(name)
+            if entry is None or obj is None or obj.type != "MESH":
+                continue
+            apply_positions_to_object(obj, entry.state.positions, entry.model)
+            if (
+                entry.role == "CLOTH"
+                and entry.solver.config.enable_tearing
+                and entry.state.active_faces is not None
+                and entry.tri_to_poly is not None
+            ):
+                torn_n = int(np.count_nonzero(~entry.state.active_faces))
+                if torn_n > 0 or torn_n != entry.last_torn_count:
+                    sync_torn_faces_to_object(
+                        obj, entry.state.active_faces, entry.tri_to_poly, face_perm=entry.model.face_perm
+                    )
+                    entry.last_torn_count = torn_n
+            self.last_backend = entry.solver.backend_name
+
+        self.total_steps += 1
+        self.last_frame_ms = (time.perf_counter() - t0) * 1000.0
+        return self.last_frame_ms
+
+    def begin_frame_async(self, context: bpy.types.Context) -> bool:
+        """Prepare a frame on the main thread and submit substep 0 to the background worker."""
+        if self._inflight_future is not None:
+            if not self._inflight_future.done():
+                return False
+            try:
+                self._inflight_future.result()
+            except Exception:
+                pass
+            self._inflight_future = None
+
+        scene = context.scene
+        depsgraph = context.evaluated_depsgraph_get()
+        if not self.entries:
+            count = self.initialize(scene, depsgraph=depsgraph)
+            if count == 0:
+                return False
+
+        colliders = self._active_colliders(scene)
+        s_props = scene.nedo_scene
+        substeps = max(1, int(s_props.substeps))
+        inv_substeps = 1.0 / substeps
+
+        t0 = time.perf_counter()
+        self.colliders.begin_frame(colliders, depsgraph)
+
+        active_items: list[tuple[ObjectSimEntry, bpy.types.Object]] = []
+        for entry in list(self.entries.values()):
+            obj = scene.objects.get(entry.obj_name)
+            if obj is None or obj.type != "MESH":
+                continue
+            entry.solver.config = self._build_config(scene, obj)
+            entry.pin_binding.begin_frame(scene, depsgraph)
+            active_items.append((entry, obj))
+
+        if not active_items:
+            return False
+
+        use_coupled = (
+            self._coupled_group is not None
+            and s_props.enable_self_collision
+            and len(active_items) == len(self._coupled_group.solvers)
+            and len(active_items) >= 2
+        )
+        scene_cfg = self._build_config(scene, active_items[0][1]) if use_coupled else None
+        self._frame_plan = AsyncFramePlan(
+            active_names=[entry.obj_name for entry, _ in active_items],
+            collider_names=[c.name for c in colliders],
+            substeps=substeps,
+            current_substep=0,
+            inv_substeps=inv_substeps,
+            use_coupled=use_coupled,
+            scene_cfg=scene_cfg,
+            frame_t0=t0,
+        )
+        self._cancel_requested = False
+        return self._submit_next_substep(context)
+
+    def _submit_next_substep(self, context: bpy.types.Context) -> bool:
+        plan = self._frame_plan
+        if plan is None or self._cancel_requested:
+            return False
+
+        scene = context.scene
+        depsgraph = context.evaluated_depsgraph_get()
+        colliders = [
+            o for o in (scene.objects.get(n) for n in plan.collider_names)
+            if o is not None and o.type == "MESH" and not o.hide_viewport
+        ]
+        items: list[tuple[ObjectSimEntry, bpy.types.Object]] = []
+        for name in plan.active_names:
+            entry = self.entries.get(name)
+            obj = scene.objects.get(name)
+            if entry is not None and obj is not None and obj.type == "MESH":
+                items.append((entry, obj))
+
+        if not items:
+            self._frame_plan = None
+            self.async_status = ""
+            return False
+
+        s = plan.current_substep
+        prev_alpha = s * plan.inv_substeps
+        alpha = (s + 1) * plan.inv_substeps
+
+        if (
+            plan.use_coupled
+            and self._coupled_group is not None
+            and plan.scene_cfg is not None
+            and len(items) == len(self._coupled_group.solvers)
+        ):
+            states = [entry.state for entry, _ in items]
+            controls = [
+                self._build_substep_control(entry, obj, colliders, depsgraph, alpha, plan.inv_substeps, None)
+                for entry, obj in items
+            ]
+            group = self._coupled_group
+            scene_cfg = plan.scene_cfg
+
+            def _run_coupled() -> None:
+                group.step(states, controls, scene_cfg)
+
+            self.async_status = f"Substep {s + 1}/{plan.substeps}"
+            self._inflight_future = self._get_executor().submit(_run_coupled)
+        else:
+            jobs = []
+            for entry, obj in items:
+                body_mesh = (
+                    self.colliders.combined_mesh_substep(prev_alpha, alpha)
+                    if (entry.solver.config.enable_joint_body_dat and entry.role == "CLOTH")
+                    else None
+                )
+                ctrl = self._build_substep_control(
+                    entry, obj, colliders, depsgraph, alpha, plan.inv_substeps, body_mesh
+                )
+                jobs.append((entry.solver, entry.state, ctrl))
+
+            def _run_uncoupled() -> None:
+                for slv, st, ct in jobs:
+                    slv.step(st, ct)
+
+            self.async_status = f"Substep {s + 1}/{plan.substeps}"
+            self._inflight_future = self._get_executor().submit(_run_uncoupled)
+
+        return True
+
+    def poll_frame_async(self, context: bpy.types.Context) -> tuple[str, float]:
+        """Poll background substep worker. Returns (status, frame_ms).
+
+        Status is one of: 'IDLE', 'RUNNING', 'SUBSTEP_DONE', 'FRAME_DONE', 'CANCELLED'.
+        """
+        if self._inflight_future is None:
+            if self._cancel_requested:
+                self._cancel_requested = False
+                self._frame_plan = None
+                self.async_status = ""
+                return "CANCELLED", 0.0
+            return "IDLE", 0.0
+
+        if not self._inflight_future.done():
+            return "RUNNING", 0.0
+
+        fut = self._inflight_future
+        self._inflight_future = None
+        fut.result()  # Re-raise worker exception on main thread if any
+
+        if self._cancel_requested or self._frame_plan is None:
+            self._cancel_requested = False
+            self._frame_plan = None
+            self.async_status = ""
+            return "CANCELLED", 0.0
+
+        plan = self._frame_plan
+        plan.current_substep += 1
+        if plan.current_substep < plan.substeps:
+            if self._submit_next_substep(context):
+                return "SUBSTEP_DONE", 0.0
+            self._frame_plan = None
+            self.async_status = ""
+            return "CANCELLED", 0.0
+
+        ms = self._finalize_frame(context.scene, plan.active_names, plan.frame_t0)
+        self._frame_plan = None
+        self.async_status = ""
+        return "FRAME_DONE", ms
+
     def step_frame(self, context: bpy.types.Context) -> float:
         """Advance all simulated objects by one Blender frame (N substeps)."""
+        if self.is_async_busy:
+            self.cancel_async(wait=True)
         scene = context.scene
         depsgraph = context.evaluated_depsgraph_get()
         if not self.entries:
@@ -341,25 +584,7 @@ class SimulationSession:
                     )
                     entry.solver.step(entry.state, ctrl)
 
-        for entry, obj in active_items:
-            apply_positions_to_object(obj, entry.state.positions, entry.model)
-            if (
-                entry.role == "CLOTH"
-                and entry.solver.config.enable_tearing
-                and entry.state.active_faces is not None
-                and entry.tri_to_poly is not None
-            ):
-                torn_n = int(np.count_nonzero(~entry.state.active_faces))
-                if torn_n > 0 or torn_n != entry.last_torn_count:
-                    sync_torn_faces_to_object(
-                        obj, entry.state.active_faces, entry.tri_to_poly, face_perm=entry.model.face_perm
-                    )
-                    entry.last_torn_count = torn_n
-            self.last_backend = entry.solver.backend_name
-
-        self.total_steps += 1
-        self.last_frame_ms = (time.perf_counter() - t0) * 1000.0
-        return self.last_frame_ms
+        return self._finalize_frame(scene, [entry.obj_name for entry, _ in active_items], t0)
 
     @staticmethod
     def _resolve_cache_dir(scene: bpy.types.Scene) -> Path:
@@ -423,12 +648,9 @@ class SimulationSession:
 
         return bake_ctx
 
-    def step_bake_frame(self, context: bpy.types.Context, bake_ctx: BakeSession, frame: int) -> None:
+    def record_baked_frame(self, context: bpy.types.Context, bake_ctx: BakeSession, frame: int) -> None:
+        """Write current simulated state for `frame` into the active bake target."""
         scene = context.scene
-        scene.frame_set(frame)
-        if frame > bake_ctx.frame_start:
-            self.step_frame(context)
-
         for name in bake_ctx.obj_names:
             obj = scene.objects.get(name)
             entry = self.entries.get(name)
@@ -452,6 +674,13 @@ class SimulationSession:
                     kb.value = 0.0
                     kb.keyframe_insert("value", frame=frame + 1)
         bake_ctx.frames_baked += 1
+
+    def step_bake_frame(self, context: bpy.types.Context, bake_ctx: BakeSession, frame: int) -> None:
+        scene = context.scene
+        scene.frame_set(frame)
+        if frame > bake_ctx.frame_start:
+            self.step_frame(context)
+        self.record_baked_frame(context, bake_ctx, frame)
 
     def finish_bake(
         self, context: bpy.types.Context, bake_ctx: BakeSession, restore: bool = True

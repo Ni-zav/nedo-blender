@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.5.0] — Non-Blocking Async Viewport & Windows AVX2/FMA Acceleration
+
+### Responsiveness & Async Execution
+- **Substep-Level Async Worker (`SimulationSession`)**: Live Viewport playback (`Play Live`) and modal Timeline baking (`Bake Timeline`) now offload pure-NumPy/C99 solver substeps onto a dedicated background thread (`ThreadPoolExecutor`) while keeping `bpy`/depsgraph extraction and mesh writes strictly on Blender's main thread. Eliminates Windows `(Not Responding)` UI freezes and allows instant Pause and `ESC` bake cancellation on heavy meshes.
+- **Lifecycle Safety (`_on_load_pre`, `unregister`)**: Added `.blend` reload and add-on unregister cancellation/cleanup guards so background solver work cleanly drains before scene teardown.
+- **Animated Collider BVH Optimization**: Cached static triangle index lists in `ColliderManager` and avoided per-vertex `Vector` list construction on animated colliders.
+
+### Windows & Cross-Platform Native Engine
+- **Runtime AVX2 + FMA Tiled GEMM (`nedo_core.c`)**: Added CPUID + OSXSAVE (`XGETBV`) runtime-checked AVX2+FMA `8×4` micro-tiled `sgemm_nn` kernel for x86-64 Windows and Linux (with automatic scalar/SSE2 fallback on older CPUs).
+- **Persistent Win32 ThreadPool & Dynamic Core Scaling**: Replaced per-dispatch `CreateThreadpoolWork`/`CloseThreadpoolWork` churn on Windows with persistent lazily-initialized Win32 threadpool work items, scaled worker cap from `8` to dynamic hardware thread count (up to `32`) across Windows, Linux, and macOS, and parallelized `nedo_vertex_grad` for large meshes.
+- **Auto-Discovery of Visual Studio Build Tools (`native_bridge.py`)**: `compile_native_library()` on Windows now locates `vswhere.exe` / `vcvars64.bat` and initializes MSVC/LLVM (`clang-cl` / `cl`) environments automatically without launching Blender from a Developer Command Prompt.
+
+### Honest Diagnostics & Release Integrity
+- **Accurate BLAS & Native Load Diagnostics**: Replaced hardcoded `"NumPy (BLAS)"` and `"Not initialized"` labels with live `numpy_has_blas()` detection, clear `"NumPy (No BLAS — Slow)"` warnings on Windows Blender when the native DLL is absent, `get_native_load_error()` reporting, and ready-state session diagnostics.
+- **Hardened CI & Release Verification**: Added `test-windows-x64` to `.github/workflows/ci.yml` and added zip native-binary assertions to `.github/workflows/release.yml` so platform and universal release archives cannot ship without `.dylib`, `.dll`, and `.so`.
+
 ## [1.4.0] — Cross-Platform Acceleration, Coupled Physics & Production Workflow
 
 ### Native Performance & Cross-Platform CI/Release

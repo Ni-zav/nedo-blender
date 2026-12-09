@@ -165,7 +165,8 @@ class NedoSolver:
     def backend_name(self) -> str:
         if self._native is not None and self.config.use_native:
             return self._native.name
-        return "NumPy (BLAS)"
+        from .native_bridge import numpy_backend_label
+        return numpy_backend_label()
 
     def _update_derived_material(self) -> None:
         cfg = self.config

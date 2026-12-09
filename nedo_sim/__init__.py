@@ -4,7 +4,7 @@ from __future__ import annotations
 bl_info = {
     "name": "NeDO Neural Physics",
     "author": "NeDO Blender Integration (based on Zhou et al. / NVIDIA & DUT)",
-    "version": (1, 4, 0),
+    "version": (1, 5, 0),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar (N) > NeDO",
     "description": "Fast, penetration-free neural cloth & volumetric soft-body simulator (113K-param NeDO)",
@@ -13,6 +13,7 @@ bl_info = {
 
 try:
     import bpy
+    from bpy.app.handlers import persistent
     from bpy.props import PointerProperty
     _HAS_BPY = True
 except ImportError:
@@ -21,21 +22,34 @@ except ImportError:
 if _HAS_BPY:
     from . import operators, properties, ui
     from .bridge import get_session
-    from .core.native_bridge import get_native_backend
+    from .core.native_bridge import get_active_backend_status, get_native_load_error
 
     class NedoAddonPreferences(bpy.types.AddonPreferences):
         bl_idname = __package__
 
         def draw(self, context):
             layout = self.layout
-            native = get_native_backend()
+            label, is_native, warn = get_active_backend_status()
             box = layout.box()
             box.label(text="NeDO Compute Accelerator", icon="PREFERENCES")
-            if native is not None:
-                box.label(text=f"Active Native Kernel: {native.name}", icon="CHECKMARK")
+            if is_native:
+                box.label(text=f"Active Native Kernel: {label}", icon="CHECKMARK")
             else:
-                box.label(text="Running Pure NumPy fallback (no native library built yet).", icon="INFO")
+                box.label(text=f"Fallback Backend: {label}", icon="ERROR" if warn else "INFO")
+                err = get_native_load_error()
+                if err:
+                    box.label(text=err, icon="INFO")
+                if warn:
+                    box.label(text="Install GitHub Release ZIP (nedo_sim-*.zip) or compile native C99 below.", icon="INFO")
             box.operator("nedo.build_native", text="Compile / Rebuild Native C99 Accelerator", icon="PLAY")
+
+    @persistent
+    def _on_load_pre(_dummy):
+        session = get_session()
+        session.is_live_playing = False
+        session.cancel_async(wait=True)
+        session.entries.clear()
+        session.colliders.reset()
 
     def _on_frame_change_post(scene: bpy.types.Scene, depsgraph=None):
         if not hasattr(scene, "nedo_scene") or not scene.nedo_scene.sync_timeline:
@@ -64,10 +78,15 @@ if _HAS_BPY:
         bpy.types.Scene.nedo_scene = PointerProperty(type=properties.NedoSceneProperties)
         if _on_frame_change_post not in bpy.app.handlers.frame_change_post:
             bpy.app.handlers.frame_change_post.append(_on_frame_change_post)
+        if _on_load_pre not in bpy.app.handlers.load_pre:
+            bpy.app.handlers.load_pre.append(_on_load_pre)
 
     def unregister():
         session = get_session()
         session.is_live_playing = False
+        session.shutdown_executor()
+        if _on_load_pre in bpy.app.handlers.load_pre:
+            bpy.app.handlers.load_pre.remove(_on_load_pre)
         if _on_frame_change_post in bpy.app.handlers.frame_change_post:
             bpy.app.handlers.frame_change_post.remove(_on_frame_change_post)
         del bpy.types.Scene.nedo_scene

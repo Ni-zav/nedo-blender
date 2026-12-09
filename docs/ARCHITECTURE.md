@@ -29,10 +29,12 @@ This guarantees 100% parity with the pretrained weights.
 - **Native C99 Kernel (`nedo_sim/core/native/nedo_core.c`)**:
   - `nedo_cloth_elasticity_grad_ex`: Tight C99 loop for 2D Neo-Hookean stretching + dihedral bending supporting per-face stiffness scales and non-zero rest angles.
   - `nedo_tet_elasticity_grad_ex`: Tight C99 loop for 3D Stable Neo-Hookean tetrahedral elasticity with per-tet stiffness scales.
-  - `nedo_network_forward_dn`: Arbitrary-depth graph neural forward pass using **Apple Accelerate `cblas_sgemm` + vForce SIMD + GCD** on macOS, **Win32 ThreadPool + `SRWLOCK` + Cache-Blocked `4×64×64` Tiled GEMM** on Windows, and **Persistent Pthread Pool + Tiled GEMM** on Linux.
-- **Pure NumPy Fallback**: Identical mathematical formulas verified to `< 1e-6` relative finite-difference error and `< 1e-9` NN parity against the C99 kernel.
+  - `nedo_network_forward_dn`: Arbitrary-depth graph neural forward pass using **Apple Accelerate `cblas_sgemm` + vForce SIMD + GCD** on macOS, **Persistent Win32 ThreadPool + `SRWLOCK` + Runtime CPUID AVX2/FMA `8×4` Tiled GEMM** on Windows, and **Persistent Pthread Pool + Runtime AVX2/FMA Tiled GEMM** on Linux, scaling dynamically up to 32 hardware workers.
+  - `nedo_vertex_grad`: Parallelized across vertices (`N >= 2048`) via the same cross-platform worker dispatch.
+- **Pure NumPy Fallback**: Identical mathematical formulas verified to `< 1e-6` relative finite-difference error and `< 1e-9` NN parity against the C99 kernel. Note that official Windows Blender builds bundle NumPy without BLAS, so `native_bridge.py` detects BLAS availability explicitly (`numpy_has_blas()`) and surfaces warnings when falling back.
 
-## 5. Blender 4.2 LTS – 5.2+ LTS Compatibility
+## 5. Blender 4.2 LTS – 5.3+ Compatibility & Non-Blocking Async Execution
 
-- Ships with both `blender_manifest.toml` (Blender 4.2+/5.2 Extension format) and `bl_info` (legacy Add-on format).
-- Uses only stable bulk APIs: `mesh.vertices.foreach_get/set`, `mesh.calc_loop_triangles()`, `mathutils.bvhtree.BVHTree.FromPolygons`, `MESH_CACHE` (`.pc2`), `GeometryNodeDeleteGeometry` + `nedo_torn` attribute, `bpy.app.timers`, and `bpy.app.handlers.frame_change_post`.
+- Ships with both `blender_manifest.toml` (Blender 4.2+–5.3 Extension format) and `bl_info` (legacy Add-on format).
+- **Substep-Level Async Worker**: Live Playback (`Play Live`) and Modal Baking (`Bake Timeline`) run main-thread `depsgraph`/BVH extraction, submit pure-NumPy/C99 solver substeps onto a single `ThreadPoolExecutor` worker (GIL released inside `ctypes` and NumPy), and poll every `0.016s` to apply mesh updates back on the main thread. A `load_pre` handler and `unregister()` hook drain in-flight work safely before scene teardown.
+- Uses only stable bulk APIs: `mesh.vertices.foreach_get/set`, `mesh.calc_loop_triangles()`, `mathutils.bvhtree.BVHTree.FromPolygons`, `MESH_CACHE` (`.pc2`), `GeometryNodeDeleteGeometry` + `nedo_torn` attribute, `bpy.app.timers`, `bpy.app.handlers.frame_change_post`, and `bpy.app.handlers.load_pre`.

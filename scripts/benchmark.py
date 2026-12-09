@@ -7,9 +7,14 @@ Outputs:
 """
 from __future__ import annotations
 
+import argparse
+import ctypes
 import json
 import platform
-import resource
+try:
+    import resource
+except ImportError:
+    resource = None
 import subprocess
 import sys
 import time
@@ -36,17 +41,50 @@ def _cpu_brand() -> str:
     try:
         if platform.system() == "Darwin":
             return subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip()
+        if platform.system() == "Windows":
+            import winreg
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+            ) as key:
+                val, _ = winreg.QueryValueEx(key, "ProcessorNameString")
+                if val:
+                    return str(val).strip()
     except Exception:
         pass
     return platform.processor() or platform.machine()
 
 
 def _peak_rss_mb() -> float:
-    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    # macOS reports bytes; Linux reports kilobytes
-    if platform.system() == "Darwin":
-        return rss / (1024.0 * 1024.0)
-    return rss / 1024.0
+    if resource is not None:
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        # macOS reports bytes; Linux reports kilobytes
+        if platform.system() == "Darwin":
+            return rss / (1024.0 * 1024.0)
+        return rss / 1024.0
+    if platform.system() == "Windows":
+        try:
+            class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", ctypes.c_uint32),
+                    ("PageFaultCount", ctypes.c_uint32),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+            pmc = _PROCESS_MEMORY_COUNTERS()
+            pmc.cb = ctypes.sizeof(pmc)
+            hproc = ctypes.windll.kernel32.GetCurrentProcess()
+            if ctypes.windll.psapi.GetProcessMemoryInfo(hproc, ctypes.byref(pmc), pmc.cb):
+                return pmc.PeakWorkingSetSize / (1024.0 * 1024.0)
+        except Exception:
+            pass
+    return 0.0
 
 
 def run_case(
@@ -137,6 +175,19 @@ def run_case(
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Reproducible benchmark harness for NeDO Blender core solver")
+    parser.add_argument(
+        "--output-json",
+        default=str(ROOT / "benchmarks" / "results.json"),
+        help="Path to write JSON benchmark results",
+    )
+    parser.add_argument(
+        "--no-write-md",
+        action="store_true",
+        help="Skip overwriting docs/BENCHMARKS.md",
+    )
+    args = parser.parse_args()
+
     weights, cfg = load_weights()
     net = LearnedOptimizer(weights, cfg)
 
@@ -179,8 +230,13 @@ def main() -> None:
         "results": results,
     }
 
-    (ROOT / "benchmarks").mkdir(exist_ok=True)
-    (ROOT / "benchmarks" / "results.json").write_text(json.dumps(payload, indent=2))
+    out_json = Path(args.output_json)
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    out_json.write_text(json.dumps(payload, indent=2))
+
+    if args.no_write_md:
+        print(f"\nWrote {out_json}")
+        return
 
     # Generate docs/BENCHMARKS.md
     lines = [
@@ -204,7 +260,7 @@ def main() -> None:
         )
     lines.append("")
     (ROOT / "docs" / "BENCHMARKS.md").write_text("\n".join(lines))
-    print("\nWrote benchmarks/results.json and docs/BENCHMARKS.md")
+    print(f"\nWrote {out_json} and docs/BENCHMARKS.md")
 
 
 if __name__ == "__main__":

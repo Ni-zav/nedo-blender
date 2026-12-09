@@ -9,6 +9,16 @@ from .bridge.point_cache import remove_mesh_cache_modifier
 from .core.native_bridge import compile_native_library, get_native_backend
 
 
+def _tag_view3d_redraw(ctx) -> None:
+    wm = getattr(ctx, "window_manager", None)
+    if wm is None:
+        return
+    for window in wm.windows:
+        for area in window.screen.areas:
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
+
+
 def _live_timer_callback():
     session = get_session()
     if not session.is_live_playing:
@@ -16,20 +26,36 @@ def _live_timer_callback():
     ctx = bpy.context
     if ctx is None or ctx.scene is None:
         session.is_live_playing = False
+        session.cancel_async(wait=False)
         return None
     try:
-        session.step_frame(ctx)
-        # Redraw 3D viewports smoothly
-        for window in ctx.window_manager.windows:
-            for area in window.screen.areas:
-                if area.type == "VIEW_3D":
-                    area.tag_redraw()
+        status, ms = session.poll_frame_async(ctx)
+        if status in ("RUNNING", "SUBSTEP_DONE"):
+            _tag_view3d_redraw(ctx)
+            return 0.016
+        if status == "FRAME_DONE":
+            _tag_view3d_redraw(ctx)
+            fps = max(float(ctx.scene.render.fps), 1.0)
+            remaining = max((1.0 / fps) - (ms / 1000.0), 0.008)
+            if remaining <= 0.012:
+                if not session.begin_frame_async(ctx):
+                    session.is_live_playing = False
+                    return None
+                return 0.016
+            return remaining
+        if status == "IDLE":
+            if not session.begin_frame_async(ctx):
+                session.is_live_playing = False
+                return None
+            return 0.016
+        # CANCELLED
+        session.is_live_playing = False
+        return None
     except Exception as exc:
         print(f"[NeDO] Live step error: {exc}")
         session.is_live_playing = False
+        session.cancel_async(wait=False)
         return None
-    fps = max(float(ctx.scene.render.fps), 1.0)
-    return max(1.0 / fps, 0.008)
 
 
 class NEDO_OT_set_role(bpy.types.Operator):
@@ -77,6 +103,7 @@ class NEDO_OT_play_live(bpy.types.Operator):
         session = get_session()
         if session.is_live_playing:
             session.is_live_playing = False
+            session.cancel_async(wait=False)
             self.report({"INFO"}, "NeDO live simulation paused")
             return {"FINISHED"}
 
@@ -88,7 +115,7 @@ class NEDO_OT_play_live(bpy.types.Operator):
 
         session.is_live_playing = True
         if not bpy.app.timers.is_registered(_live_timer_callback):
-            bpy.app.timers.register(_live_timer_callback, first_interval=0.01)
+            bpy.app.timers.register(_live_timer_callback, first_interval=0.005)
         self.report({"INFO"}, f"NeDO live simulation started ({session.last_backend})")
         return {"FINISHED"}
 
@@ -130,6 +157,7 @@ class NEDO_OT_bake_timeline(bpy.types.Operator):
     _bake_ctx = None
     _cur_frame: int = 0
     _total_frames: int = 1
+    _frame_started: bool = False
 
     def _cleanup_modal(self, context):
         wm = context.window_manager
@@ -143,6 +171,7 @@ class NEDO_OT_bake_timeline(bpy.types.Operator):
             return self.execute(context)
         session = get_session()
         session.is_live_playing = False
+        session.cancel_async(wait=True)
         s = context.scene.nedo_scene
         f_start = min(s.bake_start, s.bake_end)
         f_end = max(s.bake_start, s.bake_end)
@@ -152,9 +181,10 @@ class NEDO_OT_bake_timeline(bpy.types.Operator):
             return {"CANCELLED"}
         self._cur_frame = f_start
         self._total_frames = max(1, f_end - f_start + 1)
+        self._frame_started = False
         wm = context.window_manager
         wm.progress_begin(0, self._total_frames)
-        self._timer = wm.event_timer_add(0.001, window=context.window)
+        self._timer = wm.event_timer_add(0.016, window=context.window)
         wm.modal_handler_add(self)
         return {"RUNNING_MODAL"}
 
@@ -162,8 +192,10 @@ class NEDO_OT_bake_timeline(bpy.types.Operator):
         session = get_session()
         if event.type in {"ESC", "RIGHTMOUSE"} and event.value == "PRESS":
             self._cleanup_modal(context)
+            session.cancel_async(wait=True)
             frames, secs = session.finish_bake(context, self._bake_ctx, restore=True)
             self._bake_ctx = None
+            self._frame_started = False
             self.report({"WARNING"}, f"Bake cancelled after {frames} frame(s) ({secs:.2f}s)")
             return {"CANCELLED"}
 
@@ -174,21 +206,53 @@ class NEDO_OT_bake_timeline(bpy.types.Operator):
                 return {"CANCELLED"}
             if self._cur_frame <= ctx.frame_end:
                 try:
-                    session.step_bake_frame(context, ctx, self._cur_frame)
+                    if self._cur_frame == ctx.frame_start:
+                        context.scene.frame_set(self._cur_frame)
+                        session.record_baked_frame(context, ctx, self._cur_frame)
+                        context.window_manager.progress_update(1)
+                        self._cur_frame += 1
+                        self._frame_started = False
+                        return {"RUNNING_MODAL"}
+
+                    if not self._frame_started:
+                        context.scene.frame_set(self._cur_frame)
+                        if not session.begin_frame_async(context):
+                            self._cleanup_modal(context)
+                            session.finish_bake(context, ctx, restore=True)
+                            self._bake_ctx = None
+                            self.report({"ERROR"}, f"Bake stopped: no active simulation objects at frame {self._cur_frame}")
+                            return {"CANCELLED"}
+                        self._frame_started = True
+                        return {"RUNNING_MODAL"}
+
+                    status, _ = session.poll_frame_async(context)
+                    if status == "FRAME_DONE":
+                        session.record_baked_frame(context, ctx, self._cur_frame)
+                        done = self._cur_frame - ctx.frame_start + 1
+                        context.window_manager.progress_update(done)
+                        self._cur_frame += 1
+                        self._frame_started = False
+                    elif status == "CANCELLED":
+                        self._cleanup_modal(context)
+                        frames, secs = session.finish_bake(context, ctx, restore=True)
+                        self._bake_ctx = None
+                        self._frame_started = False
+                        self.report({"WARNING"}, f"Bake cancelled after {frames} frame(s) ({secs:.2f}s)")
+                        return {"CANCELLED"}
+                    return {"RUNNING_MODAL"}
                 except Exception as exc:
                     self._cleanup_modal(context)
+                    session.cancel_async(wait=True)
                     session.finish_bake(context, ctx, restore=True)
                     self._bake_ctx = None
+                    self._frame_started = False
                     self.report({"ERROR"}, f"Bake failed at frame {self._cur_frame}: {exc}")
                     return {"CANCELLED"}
-                done = self._cur_frame - ctx.frame_start + 1
-                context.window_manager.progress_update(done)
-                self._cur_frame += 1
-                return {"RUNNING_MODAL"}
 
             self._cleanup_modal(context)
             frames, secs = session.finish_bake(context, ctx, restore=True)
             self._bake_ctx = None
+            self._frame_started = False
             self.report(
                 {"INFO"},
                 f"Baked {frames} frames ({ctx.mode.replace('_', ' ').title()}) in {secs:.2f}s "

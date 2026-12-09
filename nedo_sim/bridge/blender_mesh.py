@@ -791,11 +791,13 @@ class ColliderManager:
     def __init__(self) -> None:
         self._prev_verts: dict[str, np.ndarray] = {}
         self._static_cache: dict[str, tuple[np.ndarray, np.ndarray, BVHTree, np.ndarray, np.ndarray]] = {}
-        self._frame_data: list[tuple[str, np.ndarray, np.ndarray, np.ndarray, bool, BVHTree | None]] = []
+        self._tris_list_cache: dict[str, tuple[np.ndarray, list[list[int]]]] = {}
+        self._frame_data: list[tuple[str, np.ndarray, np.ndarray, np.ndarray, list[list[int]], bool, BVHTree | None]] = []
 
     def reset(self) -> None:
         self._prev_verts.clear()
         self._static_cache.clear()
+        self._tris_list_cache.clear()
         self._frame_data.clear()
 
     def begin_frame(
@@ -819,6 +821,17 @@ class ColliderManager:
             finally:
                 eval_obj.to_mesh_clear()
 
+            cached_tris = self._tris_list_cache.get(col_obj.name)
+            if (
+                cached_tris is not None
+                and cached_tris[0].shape == tris.shape
+                and np.array_equal(cached_tris[0], tris)
+            ):
+                tris_list = cached_tris[1]
+            else:
+                tris_list = tris.tolist()
+                self._tris_list_cache[col_obj.name] = (tris.copy(), tris_list)
+
             prev_y = self._prev_verts.get(col_obj.name)
             if prev_y is None or prev_y.shape != verts_y.shape:
                 prev_y = verts_y.copy()
@@ -838,7 +851,7 @@ class ColliderManager:
                 ):
                     cached_bvh = cached[2]
                 else:
-                    cached_bvh = BVHTree.FromPolygons([Vector(p) for p in verts_y], tris.tolist())
+                    cached_bvh = BVHTree.FromPolygons(verts_y.tolist(), tris_list)
                     self._static_cache[col_obj.name] = (
                         verts_y.copy(), tris.copy(), cached_bvh,
                         verts_y.min(axis=0), verts_y.max(axis=0),
@@ -846,7 +859,7 @@ class ColliderManager:
             else:
                 self._static_cache.pop(col_obj.name, None)
 
-            self._frame_data.append((col_obj.name, prev_y, verts_y, tris, is_static, cached_bvh))
+            self._frame_data.append((col_obj.name, prev_y, verts_y, tris, tris_list, is_static, cached_bvh))
 
     def query(
         self,
@@ -872,7 +885,7 @@ class ColliderManager:
         far_offset = np.array([0.0, 1e6, 0.0], dtype=np.float32)
         up_vec = np.array([0.0, 1.0, 0.0], dtype=np.float32)
 
-        for c_idx, (_name, prev_y, curr_y, tris, is_static, cached_bvh) in enumerate(self._frame_data):
+        for c_idx, (_name, prev_y, curr_y, tris, tris_list, is_static, cached_bvh) in enumerate(self._frame_data):
             out_pts[:, c_idx, :] = sim_verts_y - far_offset
             out_nrm[:, c_idx, :] = up_vec
 
@@ -887,7 +900,7 @@ class ColliderManager:
                 # Linearly interpolate animated collider across substeps for smooth contact & friction
                 verts_y = prev_y + np.float32(substep_alpha) * (curr_y - prev_y)
                 disp_y = (curr_y - prev_y) * np.float32(inv_substeps)
-                bvh = BVHTree.FromPolygons([Vector(p) for p in verts_y], tris.tolist())
+                bvh = BVHTree.FromPolygons(verts_y.tolist(), tris_list)
 
             lo = verts_y.min(axis=0) - cull_radius
             hi = verts_y.max(axis=0) + cull_radius
@@ -931,7 +944,7 @@ class ColliderManager:
         curr_parts: list[np.ndarray] = []
         tri_parts: list[np.ndarray] = []
         v_off = 0
-        for _name, prev_y, curr_y, tris, is_static, _bvh in self._frame_data:
+        for _name, prev_y, curr_y, tris, _tris_list, is_static, _bvh in self._frame_data:
             if len(tris) == 0 or len(curr_y) == 0:
                 continue
             if is_static:

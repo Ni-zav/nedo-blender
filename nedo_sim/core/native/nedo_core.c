@@ -30,6 +30,7 @@
 #define NEDO_USE_GCD 0
 #endif
 #include <pthread.h>
+#include <unistd.h>
 #define NEDO_USE_PTHREAD 1
 #define NEDO_USE_WIN32_TP 0
 #elif defined(_WIN32)
@@ -49,6 +50,7 @@
 #define NEDO_USE_WIN32_TP 1
 #elif defined(__linux__) || defined(__unix__)
 #include <pthread.h>
+#include <unistd.h>
 #define NEDO_USE_ACCELERATE 0
 #define NEDO_USE_GCD 0
 #define NEDO_USE_PTHREAD 1
@@ -58,6 +60,18 @@
 #define NEDO_USE_GCD 0
 #define NEDO_USE_PTHREAD 0
 #define NEDO_USE_WIN32_TP 0
+#endif
+
+#if !NEDO_USE_ACCELERATE && (defined(__x86_64__) || defined(_M_X64))
+#include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(__GNUC__) || defined(__clang__)
+#include <cpuid.h>
+#endif
+#define NEDO_ARCH_X64 1
+#else
+#define NEDO_ARCH_X64 0
 #endif
 
 static inline int valid_idx(int32_t idx, int limit) {
@@ -91,36 +105,53 @@ static inline void normal_deriv(const float n[3], float inv_len, const float g[3
     out[2] = (g[2] - n[2] * ng) * inv_len;
 }
 
+typedef void (*nedo_range_fn)(int start, int end, void *ctx);
+static void nedo_parallel_for(int n_total, int min_par, nedo_range_fn fn, void *ctx);
+
 /* =========================================================================
  * 1. Vertex Gradient: Inertia + Gravity + Wind + Body Contact & Friction
  * ========================================================================= */
-NEDO_EXPORT void nedo_vertex_grad(
-    int N,
-    const float *x,
-    const float *inertial,
-    const float *current,
-    const float *mass,
-    float dt,
-    const float *gravity_vec,
-    const float *wind_force, /* nullable */
-    int num_colliders,
-    const float *body_points,  /* (N, K, 3) nullable */
-    const float *body_disp,    /* (N, K, 3) nullable */
-    const float *body_normals, /* (N, K, 3) nullable */
-    float body_radius,
-    float body_stiffness,
-    float friction,
-    float friction_eps,
-    float *out_grad
-) {
-    const float inv_dt2 = 1.0f / (dt * dt);
-    const float gx = gravity_vec[0], gy = gravity_vec[1], gz = gravity_vec[2];
-    const float eps = friction_eps * dt;
-    const float inv_eps = 1.0f / (eps > 1e-12f ? eps : 1e-12f);
-    const float k_over_r = body_stiffness / (body_radius > 1e-8f ? body_radius : 1e-8f);
-    const int do_body = (num_colliders > 0 && body_points != NULL && body_stiffness > 0.0f);
+typedef struct {
+    const float *x;
+    const float *inertial;
+    const float *current;
+    const float *mass;
+    const float *wind_force;
+    int num_colliders;
+    const float *body_points;
+    const float *body_disp;
+    const float *body_normals;
+    float inv_dt2;
+    float gx, gy, gz;
+    float eps, inv_eps;
+    float body_radius;
+    float k_over_r;
+    float friction;
+    int do_body;
+    float *out_grad;
+} VertexGradCtx;
 
-    for (int i = 0; i < N; ++i) {
+static void vertex_grad_worker(int start, int end, void *vctx) {
+    const VertexGradCtx *ctx = (const VertexGradCtx *)vctx;
+    const float *x = ctx->x;
+    const float *inertial = ctx->inertial;
+    const float *current = ctx->current;
+    const float *mass = ctx->mass;
+    const float *wind_force = ctx->wind_force;
+    const int num_colliders = ctx->num_colliders;
+    const float *body_points = ctx->body_points;
+    const float *body_disp = ctx->body_disp;
+    const float *body_normals = ctx->body_normals;
+    const float inv_dt2 = ctx->inv_dt2;
+    const float gx = ctx->gx, gy = ctx->gy, gz = ctx->gz;
+    const float eps = ctx->eps, inv_eps = ctx->inv_eps;
+    const float body_radius = ctx->body_radius;
+    const float k_over_r = ctx->k_over_r;
+    const float friction = ctx->friction;
+    const int do_body = ctx->do_body;
+    float *out_grad = ctx->out_grad;
+
+    for (int i = start; i < end; ++i) {
         float m = mass[i];
         float m_inv_dt2 = m * inv_dt2;
         const float *xi = x + i * 3;
@@ -181,6 +212,52 @@ NEDO_EXPORT void nedo_vertex_grad(
         out_grad[i * 3 + 1] = g1;
         out_grad[i * 3 + 2] = g2;
     }
+}
+
+NEDO_EXPORT void nedo_vertex_grad(
+    int N,
+    const float *x,
+    const float *inertial,
+    const float *current,
+    const float *mass,
+    float dt,
+    const float *gravity_vec,
+    const float *wind_force, /* nullable */
+    int num_colliders,
+    const float *body_points,  /* (N, K, 3) nullable */
+    const float *body_disp,    /* (N, K, 3) nullable */
+    const float *body_normals, /* (N, K, 3) nullable */
+    float body_radius,
+    float body_stiffness,
+    float friction,
+    float friction_eps,
+    float *out_grad
+) {
+    if (N <= 0 || !x || !inertial || !current || !mass || !gravity_vec || !out_grad) return;
+    const float eps = friction_eps * dt;
+    VertexGradCtx ctx;
+    ctx.x = x;
+    ctx.inertial = inertial;
+    ctx.current = current;
+    ctx.mass = mass;
+    ctx.wind_force = wind_force;
+    ctx.num_colliders = num_colliders;
+    ctx.body_points = body_points;
+    ctx.body_disp = body_disp;
+    ctx.body_normals = body_normals;
+    ctx.inv_dt2 = 1.0f / (dt * dt);
+    ctx.gx = gravity_vec[0];
+    ctx.gy = gravity_vec[1];
+    ctx.gz = gravity_vec[2];
+    ctx.eps = eps;
+    ctx.inv_eps = 1.0f / (eps > 1e-12f ? eps : 1e-12f);
+    ctx.body_radius = body_radius;
+    ctx.k_over_r = body_stiffness / (body_radius > 1e-8f ? body_radius : 1e-8f);
+    ctx.friction = friction;
+    ctx.do_body = (num_colliders > 0 && body_points != NULL && body_normals != NULL && body_stiffness > 0.0f);
+    ctx.out_grad = out_grad;
+
+    nedo_parallel_for(N, 2048, vertex_grad_worker, &ctx);
 }
 
 /* =========================================================================
@@ -1167,16 +1244,33 @@ NEDO_EXPORT int nedo_dat_project(
 /* =========================================================================
  * 5. Multi-Threaded Neural Network Forward Pass (113K-param LearnedOptimizer)
  * ========================================================================= */
-#define NEDO_MAX_WORKERS 8
+#define NEDO_MAX_WORKERS 32
 
-typedef void (*nedo_range_fn)(int start, int end, void *ctx);
+static int nedo_detect_worker_count(void) {
+    int n = 1;
+#if defined(_WIN32)
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    n = (int)si.dwNumberOfProcessors;
+#elif defined(__APPLE__) || defined(__linux__) || defined(__unix__)
+    long res = sysconf(_SC_NPROCESSORS_ONLN);
+    if (res > 0) n = (int)res;
+#endif
+    if (n < 1) n = 1;
+    if (n > NEDO_MAX_WORKERS) n = NEDO_MAX_WORKERS;
+    return n;
+}
 
 #if NEDO_USE_GCD
 
 static void nedo_parallel_for(int n_total, int min_par, nedo_range_fn fn, void *ctx) {
     if (n_total <= 0) return;
     if (n_total >= min_par) {
-        const int chunks = NEDO_MAX_WORKERS;
+        const int chunks = nedo_detect_worker_count();
+        if (chunks <= 1) {
+            fn(0, n_total, ctx);
+            return;
+        }
         int per = (n_total + chunks - 1) / chunks;
         dispatch_apply((size_t)chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t c) {
             int s = (int)c * per;
@@ -1198,6 +1292,13 @@ typedef struct {
     int end;
 } NedoWinTask;
 
+static SRWLOCK g_win_tp_init_lock = SRWLOCK_INIT;
+static PTP_WORK g_win_works[NEDO_MAX_WORKERS];
+static NedoWinTask g_win_tasks[NEDO_MAX_WORKERS];
+static int g_win_tp_workers = 0;
+static int g_win_tp_initialized = 0;
+static volatile LONG g_win_tp_busy = 0;
+
 static VOID CALLBACK nedo_win_tp_cb(PTP_CALLBACK_INSTANCE inst, PVOID param, PTP_WORK work) {
     (void)inst;
     (void)work;
@@ -1207,40 +1308,63 @@ static VOID CALLBACK nedo_win_tp_cb(PTP_CALLBACK_INSTANCE inst, PVOID param, PTP
     }
 }
 
+static void nedo_win_tp_ensure_init(void) {
+    if (g_win_tp_initialized) return;
+    AcquireSRWLockExclusive(&g_win_tp_init_lock);
+    if (!g_win_tp_initialized) {
+        int n = nedo_detect_worker_count();
+        int created = 0;
+        for (int i = 0; i < n - 1; ++i) {
+            g_win_works[i] = CreateThreadpoolWork(nedo_win_tp_cb, &g_win_tasks[i], NULL);
+            if (g_win_works[i]) {
+                created++;
+            } else {
+                break;
+            }
+        }
+        g_win_tp_workers = created + 1;
+        g_win_tp_initialized = 1;
+    }
+    ReleaseSRWLockExclusive(&g_win_tp_init_lock);
+}
+
 static void nedo_parallel_for(int n_total, int min_par, nedo_range_fn fn, void *ctx) {
     if (n_total <= 0) return;
     if (n_total < min_par) {
         fn(0, n_total, ctx);
         return;
     }
-    const int chunks = NEDO_MAX_WORKERS;
+    if (InterlockedCompareExchange(&g_win_tp_busy, 1, 0) != 0) {
+        fn(0, n_total, ctx);
+        return;
+    }
+    nedo_win_tp_ensure_init();
+    const int chunks = g_win_tp_workers;
+    if (chunks <= 1) {
+        InterlockedExchange(&g_win_tp_busy, 0);
+        fn(0, n_total, ctx);
+        return;
+    }
     int per = (n_total + chunks - 1) / chunks;
-    NedoWinTask tasks[NEDO_MAX_WORKERS];
-    PTP_WORK works[NEDO_MAX_WORKERS];
     int spawned = 0;
     for (int c = 1; c < chunks; ++c) {
         int s = c * per;
         int e = s + per;
         if (e > n_total) e = n_total;
         if (s >= e) break;
-        tasks[spawned].fn = fn;
-        tasks[spawned].ctx = ctx;
-        tasks[spawned].start = s;
-        tasks[spawned].end = e;
-        works[spawned] = CreateThreadpoolWork(nedo_win_tp_cb, &tasks[spawned], NULL);
-        if (works[spawned]) {
-            SubmitThreadpoolWork(works[spawned]);
-            spawned++;
-        } else {
-            fn(s, e, ctx);
-        }
+        g_win_tasks[spawned].fn = fn;
+        g_win_tasks[spawned].ctx = ctx;
+        g_win_tasks[spawned].start = s;
+        g_win_tasks[spawned].end = e;
+        SubmitThreadpoolWork(g_win_works[spawned]);
+        spawned++;
     }
     int e0 = per < n_total ? per : n_total;
     if (0 < e0) fn(0, e0, ctx);
     for (int c = 0; c < spawned; ++c) {
-        WaitForThreadpoolWorkCallbacks(works[c], FALSE);
-        CloseThreadpoolWork(works[c]);
+        WaitForThreadpoolWorkCallbacks(g_win_works[c], FALSE);
     }
+    InterlockedExchange(&g_win_tp_busy, 0);
 }
 
 #elif NEDO_USE_PTHREAD
@@ -1304,8 +1428,10 @@ static void nedo_pool_init_locked(void) {
     if (g_pool.initialized) return;
     g_pool.initialized = 1;
     g_pool.shutdown = 0;
+    int target = nedo_detect_worker_count() - 1;
+    if (target > NEDO_MAX_WORKERS - 1) target = NEDO_MAX_WORKERS - 1;
     int created = 0;
-    for (int i = 0; i < NEDO_MAX_WORKERS - 1; ++i) {
+    for (int i = 0; i < target; ++i) {
         if (pthread_create(&g_pool.threads[i], NULL, nedo_pool_worker, (void *)(intptr_t)(i + 1)) == 0) {
             created++;
         } else {
@@ -1444,6 +1570,137 @@ static void sgemm_rows_tiled(int start, int end, void *vctx) {
         }
     }
 }
+#if NEDO_ARCH_X64
+static uint64_t nedo_xgetbv0(void) {
+#if defined(__clang__) || defined(__GNUC__)
+    uint32_t eax = 0, edx = 0;
+    __asm__ volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0));
+    return ((uint64_t)edx << 32) | eax;
+#elif defined(_MSC_VER)
+    return _xgetbv(0);
+#else
+    return 0;
+#endif
+}
+
+static int nedo_cpu_has_avx2_fma(void) {
+    static volatile int g_has_avx2_fma = -1;
+    int cached = g_has_avx2_fma;
+    if (cached >= 0) return cached;
+    int ok = 0;
+#if defined(_MSC_VER)
+    int info1[4] = {0, 0, 0, 0};
+    __cpuid(info1, 0);
+    if (info1[0] >= 7) {
+        __cpuid(info1, 1);
+        int osxsave = (info1[2] >> 27) & 1;
+        int avx = (info1[2] >> 28) & 1;
+        int fma = (info1[2] >> 12) & 1;
+        if (osxsave && avx && fma && (nedo_xgetbv0() & 0x6ULL) == 0x6ULL) {
+            int info7[4] = {0, 0, 0, 0};
+            __cpuidex(info7, 7, 0);
+            if ((info7[1] >> 5) & 1) ok = 1;
+        }
+    }
+#elif defined(__GNUC__) || defined(__clang__)
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    unsigned int max_leaf = __get_cpuid_max(0, NULL);
+    if (max_leaf >= 7 && __get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+        int osxsave = (ecx >> 27) & 1;
+        int avx = (ecx >> 28) & 1;
+        int fma = (ecx >> 12) & 1;
+        if (osxsave && avx && fma && (nedo_xgetbv0() & 0x6ULL) == 0x6ULL) {
+            if (__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) {
+                if ((ebx >> 5) & 1) ok = 1;
+            }
+        }
+    }
+#endif
+    g_has_avx2_fma = ok;
+    return ok;
+}
+
+#if defined(__clang__) || defined(__GNUC__)
+#define NEDO_AVX2_TARGET __attribute__((target("avx2,fma")))
+#else
+#define NEDO_AVX2_TARGET
+#endif
+
+NEDO_AVX2_TARGET static void sgemm_rows_tiled_avx2(int start, int end, void *vctx) {
+    const SgemmCtx *ctx = (const SgemmCtx *)vctx;
+    const int N = ctx->N;
+    const int K = ctx->K;
+    const float *A = ctx->A;
+    const float *B = ctx->B;
+    float *C = ctx->C;
+
+    const int KC = 64;
+    const int NC = 64;
+
+    for (int i = start; i < end; ++i) {
+        memset(C + (size_t)i * N, 0, (size_t)N * sizeof(float));
+    }
+
+    for (int k0 = 0; k0 < K; k0 += KC) {
+        int k1 = k0 + KC; if (k1 > K) k1 = K;
+        for (int j0 = 0; j0 < N; j0 += NC) {
+            int j1 = j0 + NC; if (j1 > N) j1 = N;
+            int jlen = j1 - j0;
+            int i = start;
+            for (; i + 3 < end; i += 4) {
+                const float *a0 = A + (size_t)(i + 0) * K;
+                const float *a1 = A + (size_t)(i + 1) * K;
+                const float *a2 = A + (size_t)(i + 2) * K;
+                const float *a3 = A + (size_t)(i + 3) * K;
+                float *c0 = C + (size_t)(i + 0) * N + j0;
+                float *c1 = C + (size_t)(i + 1) * N + j0;
+                float *c2 = C + (size_t)(i + 2) * N + j0;
+                float *c3 = C + (size_t)(i + 3) * N + j0;
+                for (int k = k0; k < k1; ++k) {
+                    const float *bk = B + (size_t)k * N + j0;
+                    float x0 = a0[k], x1 = a1[k], x2 = a2[k], x3 = a3[k];
+                    __m256 vx0 = _mm256_set1_ps(x0);
+                    __m256 vx1 = _mm256_set1_ps(x1);
+                    __m256 vx2 = _mm256_set1_ps(x2);
+                    __m256 vx3 = _mm256_set1_ps(x3);
+                    int jj = 0;
+                    for (; jj + 7 < jlen; jj += 8) {
+                        __m256 vb = _mm256_loadu_ps(bk + jj);
+                        _mm256_storeu_ps(c0 + jj, _mm256_fmadd_ps(vx0, vb, _mm256_loadu_ps(c0 + jj)));
+                        _mm256_storeu_ps(c1 + jj, _mm256_fmadd_ps(vx1, vb, _mm256_loadu_ps(c1 + jj)));
+                        _mm256_storeu_ps(c2 + jj, _mm256_fmadd_ps(vx2, vb, _mm256_loadu_ps(c2 + jj)));
+                        _mm256_storeu_ps(c3 + jj, _mm256_fmadd_ps(vx3, vb, _mm256_loadu_ps(c3 + jj)));
+                    }
+                    for (; jj < jlen; ++jj) {
+                        float bv = bk[jj];
+                        c0[jj] += x0 * bv;
+                        c1[jj] += x1 * bv;
+                        c2[jj] += x2 * bv;
+                        c3[jj] += x3 * bv;
+                    }
+                }
+            }
+            for (; i < end; ++i) {
+                const float *ai = A + (size_t)i * K;
+                float *ci = C + (size_t)i * N + j0;
+                for (int k = k0; k < k1; ++k) {
+                    const float *bk = B + (size_t)k * N + j0;
+                    float aik = ai[k];
+                    __m256 vaik = _mm256_set1_ps(aik);
+                    int jj = 0;
+                    for (; jj + 7 < jlen; jj += 8) {
+                        __m256 vb = _mm256_loadu_ps(bk + jj);
+                        _mm256_storeu_ps(ci + jj, _mm256_fmadd_ps(vaik, vb, _mm256_loadu_ps(ci + jj)));
+                    }
+                    for (; jj < jlen; ++jj) {
+                        ci[jj] += aik * bk[jj];
+                    }
+                }
+            }
+        }
+    }
+}
+#endif
 #endif
 
 static void sgemm_nn(int M, int N, int K, const float *A, const float *B, float *C) {
@@ -1452,7 +1709,11 @@ static void sgemm_nn(int M, int N, int K, const float *A, const float *B, float 
 #else
     SgemmCtx ctx = { N, K, A, B, C };
     int min_par = ((size_t)M * (size_t)N * (size_t)K >= 65536u) ? 256 : (M + 1);
+#if NEDO_ARCH_X64
+    nedo_parallel_for(M, min_par, nedo_cpu_has_avx2_fma() ? sgemm_rows_tiled_avx2 : sgemm_rows_tiled, &ctx);
+#else
     nedo_parallel_for(M, min_par, sgemm_rows_tiled, &ctx);
+#endif
 #endif
 }
 
@@ -1926,8 +2187,14 @@ NEDO_EXPORT const char *nedo_backend_info(void) {
 #elif NEDO_USE_ACCELERATE
     return "Native C99 + Apple Accelerate BLAS";
 #elif NEDO_USE_WIN32_TP
+#if NEDO_ARCH_X64
+    if (nedo_cpu_has_avx2_fma()) return "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM";
+#endif
     return "Native C99 + Win32 ThreadPool + Tiled GEMM";
 #elif NEDO_USE_PTHREAD
+#if NEDO_ARCH_X64
+    if (nedo_cpu_has_avx2_fma()) return "Native C99 + Pthread Multi-Core + AVX2/FMA GEMM";
+#endif
     return "Native C99 + Pthread Multi-Core + Tiled GEMM";
 #else
     return "Native C99 + Tiled GEMM";
