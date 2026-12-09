@@ -246,12 +246,12 @@ def sample_at(frame):
     return snapshot()
 
 
-def difference(expected, actual, tolerance=0.0005):
+def difference(expected, actual, tolerance=0.0005, *, compare_faces=True):
     if set(expected) != set(actual):
         return {"expected_objects": sorted(expected), "actual_objects": sorted(actual)}
     for name, (faces, xyz) in expected.items():
         actual_faces, actual_xyz = actual[name]
-        if faces != actual_faces or xyz.shape != actual_xyz.shape:
+        if (compare_faces and faces != actual_faces) or xyz.shape != actual_xyz.shape:
             return {"object": name, "expected_faces": faces, "actual_faces": actual_faces,
                     "expected_vertices": len(xyz), "actual_vertices": len(actual_xyz)}
         if not np.isfinite(actual_xyz).all():
@@ -265,8 +265,8 @@ def difference(expected, actual, tolerance=0.0005):
 
 
 def live_samples(case, start, end, measure=None):
-    states, details, ms = {start: sample_at(start)}, {}, []
-    measurements = {start: measure(states[start])} if measure else {}
+    rest = sample_at(start)
+    states, details, ms, measurements = {}, {}, [], {}
     expected_frame = start
     old_begin = SESSION.begin_frame_async
     old_finalize = SESSION._finalize_frame
@@ -299,6 +299,10 @@ def live_samples(case, start, end, measure=None):
     first_start_stopped = False
     try:
         assert bpy.ops.nedo.play_live() == {"FINISHED"}
+        # Play Live can activate the solver's display triangulation before any step.
+        states[start] = snapshot()
+        if measure:
+            measurements[start] = measure(states[start])
         deadline = time.monotonic() + 420
         while end not in states and time.monotonic() < deadline:
             if not SESSION.is_live_playing:
@@ -319,7 +323,7 @@ def live_samples(case, start, end, measure=None):
         after_scrub = sample_at(backward)
         rewind_delta = difference(states[backward], after_scrub)
         assert bpy.ops.nedo.reset_sim() == {"FINISHED"}
-        reset_delta = difference(states[start], sample_at(start))
+        reset_delta = difference(rest, sample_at(start))
         if reset_delta:
             raise AssertionError(f"Reset failed on frame {start}: {reset_delta}")
         return states, details, ms, actual_backend, rewind_delta, first_start_stopped, measurements
@@ -354,9 +358,11 @@ def bake(*, synchronous=False):
         del SESSION.finish_bake
 
 
-def first_diff(reference, actual):
+def first_diff(reference, actual, *, compare_initial_faces=True):
+    start = min(reference)
     for frame in sorted(reference):
-        delta = difference(reference[frame], actual[frame])
+        delta = difference(reference[frame], actual[frame],
+                           compare_faces=compare_initial_faces or frame != start)
         if delta:
             return {"frame": frame, **delta}
     return None
@@ -470,10 +476,11 @@ def test(case, backend):
     wanted, native, warning = get_active_backend_status(backend == "AUTO")
     if backend == "AUTO" and not native:
         raise RuntimeError(f"Native C99 unavailable: {warning}")
+    source_rest = sample_at(start)
     stepped = {}
     if measure and os.environ.get("NEDO_QA_STEP_ONCE") == "1":
         assert not bpy.context.scene.nedo_scene.sync_timeline
-        stepped[start] = sample_at(start)
+        stepped[start] = source_rest
         metrics = {start: measure(stepped[start])}
         for frame in range(start + 1, end + 1):
             bpy.context.scene.frame_set(frame)
@@ -510,13 +517,14 @@ def test(case, backend):
           **spatial_report(case, measured_live)})
     if stepped:
         emit({"case": case, "backend": label, "path": "Step 1 Frame / Play Live parity",
-              "range": [start, end], "first_difference": first_diff(states, stepped)})
+              "range": [start, end],
+              "first_difference": first_diff(states, stepped, compare_initial_faces=False)})
     reopen(source)
     if not bpy.app.background:
         yield 0.02
     restarted = sample_at(start)
     emit({"case": case, "backend": label, "path": "Live source reopen",
-          "first_difference": difference(states[start], restarted)})
+          "first_difference": difference(source_rest, restarted)})
     for mode in os.environ.get("NEDO_QA_BAKE_MODES", "POINT_CACHE,SHAPE_KEYS").split(","):
         if measure and os.environ.get("NEDO_QA_SYNC_BAKE") == "1":
             sync_folder = folder / "synchronous"
@@ -592,7 +600,7 @@ def test(case, backend):
             "first_live_mismatch": first_diff(states, baked),
             "first_backward_mismatch": first_diff(baked, scrubbed),
             "first_reopen_mismatch": first_diff(baked, reopened),
-            "clear_mismatch": difference(states[start], cleared),
+            "clear_mismatch": difference(source_rest, cleared),
             "clear_lingering": lingering,
             "first_rebake_mismatch": first_diff(baked, rebaked),
             **spatial_report(case, measured_bake),
