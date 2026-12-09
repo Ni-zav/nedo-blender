@@ -1,0 +1,286 @@
+{
+  "auto": {
+    "1": {
+      "displayed": 0,
+      "noncoplanar_crossings": 0,
+      "rest_triangulation": 0
+    },
+    "2": {
+      "displayed": 0,
+      "noncoplanar_crossings": 0,
+      "rest_triangulation": 0
+    },
+    "3": {
+      "displayed": 0,
+      "noncoplanar_crossings": 0,
+      "rest_triangulation": 0
+    },
+    "4": {
+      "displayed": 0,
+      "noncoplanar_crossings": 0,
+      "rest_triangulation": 0
+    },
+    "5": {
+      "displayed": 0,
+      "noncoplanar_crossings": 0,
+      "rest_triangulation": 0
+    },
+    "6": {
+      "displayed": 0,
+      "noncoplanar_crossings": 0,
+      "rest_triangulation": 0
+    },
+    "7": {
+      "displayed": 0,
+      "noncoplanar_crossings": 0,
+      "rest_triangulation": 0
+    },
+    "8": {
+      "displayed": 0,
+      "noncoplanar_crossings": 0,
+      "rest_triangulation": 0
+    },
+    "9": {
+      "displayed": 4,
+      "noncoplanar_crossings": 4,
+      "rest_triangulation": 0
+    },
+    "10": {
+      "displayed": 4,
+      "noncoplanar_crossings": 4,
+      "rest_triangulation": 0
+    },
+    "11": {
+      "displayed": 9,
+      "noncoplanar_crossings": 9,
+      "rest_triangulation": 0
+    },
+    "12": {
+      "displayed": 6,
+      "noncoplanar_crossings": 6,
+      "rest_triangulation": 0
+    },
+    "13": {
+      "displayed": 10,
+      "noncoplanar_crossings": 10,
+      "rest_triangulation": 0
+    },
+    "14": {
+      "displayed": 12,
+      "noncoplanar_crossings": 12,
+      "rest_triangulation": 0
+    },
+    "15": {
+      "displayed": 12,
+      "noncoplanar_crossings": 12,
+      "rest_triangulation": 0
+    },
+    "16": {
+      "displayed": 7,
+      "noncoplanar_crossings": 7,
+      "rest_triangulation": 0
+    },
+    "17": {
+      "displayed": 5,
+      "noncoplanar_crossings": 5,
+      "rest_triangulation": 0
+    },
+    "18": {
+      "displayed": 0,
+      "noncoplanar_crossings": 0,
+      "rest_triangulation": 0
+    },
+    "19": {
+      "displayed": 0,
+      "noncoplanar_crossings": 0,
+      "rest_triangulation": 0
+    },
+    "20": {
+      "displayed": 0,
+      "noncoplanar_crossings": 0,
+      "rest_triangulation": 0
+    },
+    "21": {
+      "displayed": 0,
+      "noncoplanar_crossings": 0,
+      "rest_triangulation": 0
+    },
+    "22": {
+      "displayed": 0,
+      "noncoplanar_crossings": 0,
+      "rest_triangulation": 0
+    },
+    "23": {
+      "displayed": 0,
+      "noncoplanar_crossings": 0,
+      "rest_triangulation": 0
+    },
+    "24": {
+      "displayed": 0,
+      "noncoplanar_crossings": 0,
+      "rest_triangulation": 0
+    },
+    "25": {
+      "displayed": 0,
+      "noncoplanar_crossings": 0,
+      "rest_triangulation": 0
+    },
+    "26": {
+      "displayed": 0,
+      "noncoplanar_crossings": 0,
+      "rest_triangulation": 0
+    },
+    "27": {
+      "displayed": 0,
+      "noncoplanar_crossings": 0,
+      "rest_triangulation": 0
+    },
+    "28": {
+      "displayed": 0,
+      "noncoplanar_crossings": 0,
+      "rest_triangulation": 0
+    }
+  },
+  "numpy": {
+    "1": {
+      "displayed": 0,
+      "noncoplanar_crossings": 0,
+      "rest_triangulation": 0
+    },
+    "2": {
+      "displayed": 0,
+      "noncoplanar_crossings": 0,
+      "rest_triangulation": 0
+    },
+    "3": {
+      "displayed": 0,
+      "noncoplanar_crossings": 0,
+      "rest_triangulation": 0
+    },
+    "4": {
+      "displayed": 0,
+      "noncoplanar_crossings": 0,
+      "rest_triangulation": 0
+    },
+    "5": {
+      "displayed": 0,
+      "noncoplanar_crossings": 0,
+      "rest_triangulation": 0
+    },
+    "6": {
+      "displayed": 0,
+      "noncoplanar_crossings": 0,
+      "rest_triangulation": 0
+    },
+    "7": {
+      "displayed": 0,
+      "noncoplanar_crossings": 0,
+      "rest_triangulation": 0
+    },
+    "8": {
+      "displayed": 0,
+      "noncoplanar_crossings": 0,
+      "rest_triangulation": 0
+    },
+    "9": {
+      "displayed": 8,
+      "noncoplanar_crossings": 8,
+      "rest_triangulation": 0
+    },
+    "10": {
+      "displayed": 0,
+      "noncoplanar_crossings": 0,
+      "rest_triangulation": 0
+    },
+    "11": {
+      "displayed": 14,
+      "noncoplanar_crossings": 14,
+      "rest_triangulation": 2
+    },
+    "12": {
+      "displayed": 14,
+      "noncoplanar_crossings": 14,
+      "rest_triangulation": 8
+    },
+    "13": {
+      "displayed": 14,
+      "noncoplanar_crossings": 14,
+      "rest_triangulation": 8
+    },
+    "14": {
+      "displayed": 8,
+      "noncoplanar_crossings": 8,
+      "rest_triangulation": 8
+    },
+    "15": {
+      "displayed": 16,
+      "noncoplanar_crossings": 16,
+      "rest_triangulation": 12
+    },
+    "16": {
+      "displayed": 16,
+      "noncoplanar_crossings": 16,
+      "rest_triangulation": 12
+    },
+    "17": {
+      "displayed": 12,
+      "noncoplanar_crossings": 12,
+      "rest_triangulation": 12
+    },
+    "18": {
+      "displayed": 12,
+      "noncoplanar_crossings": 12,
+      "rest_triangulation": 12
+    },
+    "19": {
+      "displayed": 8,
+      "noncoplanar_crossings": 8,
+      "rest_triangulation": 8
+    },
+    "20": {
+      "displayed": 12,
+      "noncoplanar_crossings": 12,
+      "rest_triangulation": 8
+    },
+    "21": {
+      "displayed": 25,
+      "noncoplanar_crossings": 25,
+      "rest_triangulation": 8
+    },
+    "22": {
+      "displayed": 31,
+      "noncoplanar_crossings": 31,
+      "rest_triangulation": 12
+    },
+    "23": {
+      "displayed": 27,
+      "noncoplanar_crossings": 27,
+      "rest_triangulation": 12
+    },
+    "24": {
+      "displayed": 27,
+      "noncoplanar_crossings": 27,
+      "rest_triangulation": 8
+    },
+    "25": {
+      "displayed": 29,
+      "noncoplanar_crossings": 29,
+      "rest_triangulation": 8
+    },
+    "26": {
+      "displayed": 29,
+      "noncoplanar_crossings": 29,
+      "rest_triangulation": 8
+    },
+    "27": {
+      "displayed": 25,
+      "noncoplanar_crossings": 25,
+      "rest_triangulation": 8
+    },
+    "28": {
+      "displayed": 29,
+      "noncoplanar_crossings": 29,
+      "rest_triangulation": 12
+    }
+  }
+}
