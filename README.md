@@ -49,22 +49,25 @@ In **Blender 5.3.0** headless integration tests on Apple M4 (including Blender B
 - **3,844-vert Cloth + Sphere/Floor** (`4 substeps × 6 iters`, Self-Col ON + DAT): **136.6 ms/frame (7.3 FPS)** sync / **139.3 ms/frame (7.2 FPS)** async vs **1,970.2 ms/frame (0.5 FPS)** NumPy BLAS (**14.43× faster**; **8.65× faster** than v1.5.0 native)
 - **1,682-vert 2-Layer `MULTI_LAYER` (`4×6` SC + DAT)**: **81.7 ms/frame (12.2 FPS)** steady contact (`79.3 ms/frame` over 168-frame moving-sphere stress test, **0 cloth-cloth intersections**)
 
-### Windows x64 (AMD Ryzen 7 1700, 8C/16T — v1.5.0)
+### Windows x64 (AMD Ryzen 7 1700, 8C/16T — v1.6.0)
 
 Core solver substep timings (`dt = 1/240`, `5` iterations, `benchmarks/results_windows_x64.json`):
 
 | Scenario | Vertices | Triangles | Backend | Mean / Substep |
 |---|---:|---:|---|---:|
-| 1K Cloth (no self-col) | 1,024 | 1,922 | Native C99 + Win32 ThreadPool + AVX2/FMA | **38.10 ms** (vs 150.08 ms NumPy BLAS) |
-| 5K Cloth (no self-col) | 5,041 | 9,800 | Native C99 + Win32 ThreadPool + AVX2/FMA | **150.97 ms** (vs 876.10 ms NumPy BLAS) |
-| 10K Cloth (no self-col) | 10,000 | 19,602 | Native C99 + Win32 ThreadPool + AVX2/FMA | **319.37 ms** |
-| 25K Cloth (no self-col) | 24,964 | 49,298 | Native C99 + Win32 ThreadPool + AVX2/FMA | **696.50 ms** |
-| 50K Cloth (no self-col) | 50,176 | 99,458 | Native C99 + Win32 ThreadPool + AVX2/FMA | **1893.39 ms** |
-| 2-Layer Cloth + Self-Col + DAT | 1,152 | 2,116 | Native C99 + Win32 ThreadPool + AVX2/FMA | **62.36 ms** |
+| 1K Cloth (no self-col) | 1,024 | 1,922 | Native C99 + Win32 ThreadPool + AVX2/FMA | **22.98 ms** (vs 125.95 ms NumPy BLAS) |
+| 5K Cloth (no self-col) | 5,041 | 9,800 | Native C99 + Win32 ThreadPool + AVX2/FMA | **83.34 ms** (vs 703.96 ms NumPy BLAS) |
+| 10K Cloth (no self-col) | 10,000 | 19,602 | Native C99 + Win32 ThreadPool + AVX2/FMA | **144.99 ms** |
+| 25K Cloth (no self-col) | 24,964 | 49,298 | Native C99 + Win32 ThreadPool + AVX2/FMA | **428.40 ms** |
+| 50K Cloth (no self-col) | 50,176 | 99,458 | Native C99 + Win32 ThreadPool + AVX2/FMA | **967.01 ms** |
+| 2-Layer Cloth + Self-Col + DAT | 1,152 | 2,116 | Native C99 + Win32 ThreadPool + AVX2/FMA | **29.90 ms** |
 
-In **Blender 5.2.5 LTS** on Windows (official Blender Windows builds ship NumPy without BLAS):
-- **841-vert Cloth Demo** (`4 substeps × 5 iters`): **226.8 ms/frame (4.41 FPS)** with the v1.5.0 AVX2/FMA DLL vs **2,244.4 ms/frame (0.45 FPS)** without native DLL (**~9.9× faster**)
-- **3,844-vert Cloth + Sphere/Floor** (`4 substeps × 6 iters`): **535.8 ms/frame (1.87 FPS)** with the v1.5.0 AVX2/FMA DLL vs **10,615.8–11,417.1 ms/frame** without native DLL (**~20.5× faster**, and non-blocking async so the UI never freezes)
+In **Blender 5.2.5 LTS** headless integration tests on Windows (official Blender Windows builds ship NumPy without BLAS):
+- **841-vert Cloth Demo** (`LIVE` quality, `4 substeps × 5 iters`): **88.3 ms/frame (11.3 FPS)**
+- **841-vert Cloth Demo** (`4 substeps × 6 iters`): **106.5 ms/frame (9.4 FPS)** sync / **104.6 ms/frame (9.6 FPS)** async vs **2,255.3 ms/frame (0.44 FPS)** without native DLL (**21.2× faster**)
+- **3,844-vert Cloth + Sphere/Floor** (`4 substeps × 6 iters`, Self-Col OFF): **337.8 ms/frame (3.0 FPS)** sync / **328.5 ms/frame (3.0 FPS)** async vs **10,395.2 ms/frame (0.10 FPS)** without native DLL (**30.8× faster**)
+- **3,844-vert Cloth + Sphere/Floor** (`4 substeps × 6 iters`, Self-Col ON + DAT): **499.0 ms/frame (2.0 FPS)** sync / **515.5 ms/frame (1.9 FPS)** async vs **14,091.9 ms/frame (0.07 FPS)** without native DLL (**28.2× faster**; **4.39× faster** than v1.5.0 native)
+- **1,682-vert 2-Layer `MULTI_LAYER` (`4×6` SC + DAT)**: **354.9 ms/frame (2.8 FPS)** sync / **382.4 ms/frame (2.6 FPS)** async (**0 cloth-cloth intersections** verified over 28 frames)
 
 ---
 
