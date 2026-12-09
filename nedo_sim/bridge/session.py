@@ -24,9 +24,11 @@ from ..core import (
 )
 from ..core.native_bridge import get_active_backend_status
 from .blender_mesh import (
+    NO_TEAR_FRAME,
     ColliderManager,
     PinBinding,
     apply_positions_to_object,
+    attach_baked_tear_mask,
     blender_to_nedo,
     clear_torn_faces_on_object,
     extract_cloth_from_object,
@@ -35,7 +37,9 @@ from .blender_mesh import (
     extract_softbody_pin_node_indices,
     extract_tri_to_poly,
     positions_to_local_z_up,
+    remove_baked_tear_mask,
     sync_torn_faces_to_object,
+    torn_polygon_mask,
 )
 from .point_cache import PC2Writer, attach_mesh_cache_modifier, remove_mesh_cache_modifier
 
@@ -64,6 +68,7 @@ class BakeSession:
     obj_names: list[str]
     writers: dict[str, PC2Writer] = field(default_factory=dict)
     cache_paths: dict[str, Path] = field(default_factory=dict)
+    tear_frames: dict[str, np.ndarray] = field(default_factory=dict)
     frames_baked: int = 0
 
 
@@ -308,11 +313,18 @@ class SimulationSession:
         attach_ids = entry.pin_binding.pin_indices if (entry.pin_mode == "ATTACH" and targets is not None) else None
         attach_targets = targets if entry.pin_mode == "ATTACH" else None
 
+        cfg = entry.solver.config
+        cull_radius = max(cfg.body_contact_radius * 6.0, 0.05)
+        if colliders and entry.role == "SOFTBODY" and cfg.body_contact_stiffness > 0.0:
+            # Find contact planes before a fast cage node can step through them.
+            max_speed = float(np.linalg.norm(entry.state.velocity, axis=1).max())
+            travel = (max_speed + cfg.gravity * cfg.dt) * cfg.dt
+            cull_radius = max(cull_radius, travel + cfg.body_contact_radius)
         b_pts, b_disp, b_nrm = self.colliders.query(
             entry.state.positions,
             colliders,
             depsgraph=depsgraph,
-            cull_radius=max(entry.solver.config.body_contact_radius * 6.0, 0.05),
+            cull_radius=cull_radius,
             substep_alpha=alpha,
             inv_substeps=inv_substeps,
         )
@@ -627,12 +639,16 @@ class SimulationSession:
             obj_names=[o.name for o in member_objs],
         )
 
+        for obj in member_objs:
+            remove_mesh_cache_modifier(obj)
+            remove_baked_tear_mask(obj)
+            clear_torn_faces_on_object(obj)
+            self._clear_object_shape_keys(obj)
+
         if bake_mode == "POINT_CACHE":
             cache_dir = self._resolve_cache_dir(scene)
             cache_dir.mkdir(parents=True, exist_ok=True)
             for obj in member_objs:
-                remove_mesh_cache_modifier(obj)
-                self._clear_object_shape_keys(obj)
                 safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", obj.name).strip("_") or "nedo_mesh"
                 pc2_path = cache_dir / f"{safe}.pc2"
                 writer = PC2Writer(pc2_path, len(obj.data.vertices), start_frame=float(frame_start))
@@ -641,8 +657,6 @@ class SimulationSession:
                 bake_ctx.cache_paths[obj.name] = pc2_path
         else:
             for obj in member_objs:
-                remove_mesh_cache_modifier(obj)
-                self._clear_object_shape_keys(obj)
                 if not obj.data.shape_keys:
                     obj.shape_key_add(name="Basis", from_mix=False)
 
@@ -673,6 +687,25 @@ class SimulationSession:
                 if frame < bake_ctx.frame_end:
                     kb.value = 0.0
                     kb.keyframe_insert("value", frame=frame + 1)
+
+            active_faces = entry.state.active_faces
+            if (
+                not isinstance(entry.model, ClothModel)
+                or entry.tri_to_poly is None
+                or active_faces is None
+                or np.all(active_faces)
+            ):
+                continue
+            torn = torn_polygon_mask(
+                len(obj.data.polygons), active_faces, entry.tri_to_poly, entry.model.face_perm
+            )
+            if torn is None:
+                continue
+            tear_frames = bake_ctx.tear_frames.get(name)
+            if tear_frames is None:
+                tear_frames = np.full(len(torn), NO_TEAR_FRAME, dtype=np.int32)
+                bake_ctx.tear_frames[name] = tear_frames
+            tear_frames[torn & (tear_frames == NO_TEAR_FRAME)] = frame
         bake_ctx.frames_baked += 1
 
     def step_bake_frame(self, context: bpy.types.Context, bake_ctx: BakeSession, frame: int) -> None:
@@ -696,6 +729,11 @@ class SimulationSession:
                 obj = scene.objects.get(name)
                 if obj is not None and pc2_path.exists():
                     attach_mesh_cache_modifier(obj, pc2_path, frame_start=bake_ctx.frame_start)
+
+        for name, tear_frames in bake_ctx.tear_frames.items():
+            obj = scene.objects.get(name)
+            if obj is not None and obj.type == "MESH" and len(obj.data.polygons) == len(tear_frames):
+                attach_baked_tear_mask(obj, tear_frames)
 
         scene.frame_set(bake_ctx.orig_frame)
         return bake_ctx.frames_baked, (time.perf_counter() - bake_ctx.t0)

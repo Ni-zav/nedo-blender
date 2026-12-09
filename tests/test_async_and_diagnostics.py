@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import platform
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -198,6 +199,130 @@ def test_blender_async_session_if_available() -> None:
         nedo_sim.unregister()
 
 
+def test_blender_baked_tearing_if_available() -> None:
+    try:
+        import bpy
+    except ImportError:
+        print("[Blender] bpy not present; skipping baked tearing test")
+        return
+
+    import nedo_sim
+    nedo_sim.register()
+    try:
+        with tempfile.TemporaryDirectory() as cache_dir:
+            for mode in ("POINT_CACHE", "SHAPE_KEYS"):
+                bpy.ops.wm.read_factory_settings(use_empty=True)
+                ctx = bpy.context
+                scene = ctx.scene
+                settings = scene.nedo_scene
+                settings.bake_start = 10
+                settings.bake_end = 13
+                settings.bake_mode = mode
+                settings.cache_dir = cache_dir
+                settings.substeps = 1
+                settings.iterations = 1
+
+                verts = [
+                    (0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0),
+                    (4, 0, 0), (5, 0, 0), (4, 1, 0),
+                    (8, 0, 0), (9, 0, 0), (8, 1, 0),
+                ]
+                mesh = bpy.data.meshes.new("Cloth")
+                mesh.from_pydata(verts, [], [(0, 1, 2, 3), (4, 5, 6), (7, 8, 9)])
+                cloth = bpy.data.objects.new("Cloth", mesh)
+                scene.collection.objects.link(cloth)
+                pins = cloth.vertex_groups.new(name="Pins")
+                pins.add(list(range(len(verts))), 1.0, "REPLACE")
+                cloth.nedo_obj.role = "CLOTH"
+                cloth.nedo_obj.pin_group = pins.name
+                cloth.nedo_obj.enable_tearing = True
+                cloth.nedo_obj.tear_threshold = 1.5
+
+                target = bpy.data.objects.new("Pin target", mesh.copy())
+                scene.collection.objects.link(target)
+                cloth.nedo_obj.pin_target_object = target
+                target.shape_key_add(name="Basis")
+                for vertex, tear_frame in ((1, 11), (5, 12)):
+                    key = target.shape_key_add(name=f"Pull {vertex}")
+                    key.data[vertex].co.x += 1.0
+                    key.value = 0.0
+                    key.keyframe_insert("value", frame=tear_frame - 1)
+                    key.value = 1.0
+                    key.keyframe_insert("value", frame=tear_frame)
+
+                assert bpy.ops.nedo.bake_timeline() == {"FINISHED"}
+                for frame, expected in ((10, 3), (11, 2), (13, 1), (12, 1), (10, 3)):
+                    scene.frame_set(frame)
+                    evaluated = cloth.evaluated_get(ctx.evaluated_depsgraph_get())
+                    assert len(evaluated.data.polygons) == expected, (mode, frame, expected)
+                assert len(cloth.data.polygons) == 3
+
+                # A rebake without tearing replaces the old mask.
+                cloth.nedo_obj.enable_tearing = False
+                assert bpy.ops.nedo.bake_timeline() == {"FINISHED"}
+                scene.frame_set(13)
+                assert len(cloth.evaluated_get(ctx.evaluated_depsgraph_get()).data.polygons) == 3
+
+                cloth.nedo_obj.enable_tearing = True
+                assert bpy.ops.nedo.bake_timeline() == {"FINISHED"}
+                assert bpy.ops.nedo.clear_bake() == {"FINISHED"}
+                scene.frame_set(13)
+                assert len(cloth.evaluated_get(ctx.evaluated_depsgraph_get()).data.polygons) == 3
+                assert cloth.data.attributes.get("nedo_tear_frame") is None
+                print(f"[Blender] {mode} tearing, scrub, rebake, and clear OK")
+    finally:
+        nedo_sim.unregister()
+
+
+def test_blender_softbody_colliders_if_available() -> None:
+    try:
+        import bpy
+    except ImportError:
+        print("[Blender] bpy not present; skipping soft-body collider test")
+        return
+
+    import nedo_sim
+    from nedo_sim.bridge import get_session
+
+    nedo_sim.register()
+    try:
+        for backend, box, coupled in (("AUTO", False, False), ("AUTO", True, True), ("NUMPY", False, False)):
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            ctx = bpy.context
+            scene = ctx.scene
+            scene.nedo_scene.backend = backend
+            scene.nedo_scene.enable_self_collision = coupled
+            if box:
+                bpy.ops.mesh.primitive_cube_add(size=10, location=(0, 0, -5))
+            else:
+                bpy.ops.mesh.primitive_plane_add(size=10)
+            ctx.object.nedo_obj.role = "COLLIDER"
+
+            bpy.ops.mesh.primitive_cube_add(size=2, location=(0, 0, 1.75))
+            softbody = ctx.object
+            softbody.nedo_obj.role = "SOFTBODY"
+            softbody.nedo_obj.tet_resolution = 4
+            if coupled:
+                bpy.ops.mesh.primitive_grid_add(x_subdivisions=3, y_subdivisions=3, location=(5, 5, 3))
+                ctx.object.nedo_obj.role = "CLOTH"
+
+            session = get_session()
+            session.initialize(scene)
+            entry = session.entries[softbody.name]
+            min_height = float("inf")
+            for frame in range(1, 29):
+                scene.frame_set(frame)
+                session.step_frame(ctx)
+                height = float(entry.state.positions[:, 1].min())
+                assert np.isfinite(height) and height >= -1e-4, (backend, box, coupled, frame, height)
+                min_height = min(min_height, height)
+
+            assert min_height <= entry.solver.config.body_contact_radius, "Soft body never reached the collider"
+            print(f"[Blender] {entry.solver.backend_name}: soft body held by {'cube' if box else 'plane'}")
+    finally:
+        nedo_sim.unregister()
+
+
 def test_bvh_exact_contact_parity() -> None:
     native = get_native_backend()
     if native is None:
@@ -317,5 +442,7 @@ if __name__ == "__main__":
     test_native_large_vertex_grad_and_gemm()
     test_bvh_exact_contact_parity()
     test_blender_async_session_if_available()
+    test_blender_baked_tearing_if_available()
+    test_blender_softbody_colliders_if_available()
     test_multilayer_zero_interpenetration_if_available()
     print("\nALL ASYNC & DIAGNOSTICS TESTS PASSED!")

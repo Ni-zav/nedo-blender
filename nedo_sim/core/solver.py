@@ -305,7 +305,29 @@ class NedoSolver:
             inertial[self.pin_indices] = control.pin_targets
             target[self.pin_indices] = control.pin_targets
 
+        self._project_softbody_contacts(target, control)
         return inertial.astype(np.float32), target.astype(np.float32)
+
+    def _project_softbody_contacts(self, positions: np.ndarray, control: SimControl) -> None:
+        """Keep free tetrahedral nodes outside the sampled collider contact planes."""
+        points = control.body_points
+        normals = control.body_normals
+        if (
+            not self.is_volumetric
+            or self.config.body_contact_stiffness <= 0.0
+            or points is None
+            or normals is None
+        ):
+            return
+        if points.ndim == 2:
+            points = points[:, None, :]
+            normals = normals[:, None, :]
+        # Retain the penalty and friction gradients inside the contact thickness.
+        for surface, normal in zip(points.swapaxes(0, 1), normals.swapaxes(0, 1)):
+            gap = np.einsum("ij,ij->i", positions - surface, normal)
+            penetration = np.maximum(-gap, 0.0)
+            penetration[self.pin_indices] = 0.0
+            positions += penetration[:, None] * normal
 
     def _compute_wind_force(self, x: np.ndarray) -> np.ndarray | None:
         cfg = self.config
@@ -759,6 +781,7 @@ class NedoSolver:
                 proposed = candidate + update
                 if self.has_pins and control.pin_targets is not None:
                     proposed[self.pin_indices] = control.pin_targets
+                self._project_softbody_contacts(proposed, control)
 
                 if cfg.enable_dat and cfg.enable_self_collision:
                     if native is not None:
@@ -893,6 +916,7 @@ class CoupledSolverGroup:
                 prop_i = candidate[v0:v1] + upd
                 if solver.has_pins and ctrl.pin_targets is not None:
                     prop_i[solver.pin_indices] = ctrl.pin_targets
+                solver._project_softbody_contacts(prop_i, ctrl)
                 proposed[v0:v1] = prop_i
                 next_hists.append(nh)
 

@@ -12,6 +12,11 @@ from mathutils.bvhtree import BVHTree
 from ..core.geometry import ClothModel, TetModel, build_cloth_model, build_tet_model
 
 
+NO_TEAR_FRAME = np.iinfo(np.int32).max
+_BAKED_TEAR_ATTR = "nedo_tear_frame"
+_BAKED_TEAR_MODIFIER = "NeDO_BakedTearMask"
+
+
 def blender_to_nedo(pts_z_up: np.ndarray) -> np.ndarray:
     """Convert Blender Z-up (x, y, z) world coordinates to NeDO Y-up (x, z, -y)."""
     out = np.empty_like(pts_z_up, dtype=np.float32)
@@ -717,43 +722,40 @@ def evaluate_pin_targets(
     return blender_to_nedo(world_z)
 
 
-def sync_torn_faces_to_object(
-    obj: bpy.types.Object,
+def torn_polygon_mask(
+    num_polygons: int,
     active_faces: np.ndarray,
     tri_to_poly: np.ndarray,
     face_perm: np.ndarray | None = None,
-) -> None:
-    """Hide torn cloth triangles visually via a BOOLEAN face attribute + Geometry Nodes Delete Geometry."""
-    mesh = obj.data
-    n_poly = len(mesh.polygons)
-    if n_poly == 0 or len(active_faces) == 0 or len(tri_to_poly) != len(active_faces):
-        return
-
-    torn_tri = ~active_faces
+) -> np.ndarray | None:
+    """Map inactive solver triangles to Blender polygons in base mesh order."""
+    if num_polygons == 0 or len(tri_to_poly) != len(active_faces):
+        return None
     if face_perm is not None:
-        torn_orig = np.zeros(len(active_faces), dtype=bool)
-        torn_orig[face_perm] = torn_tri
-    else:
-        torn_orig = torn_tri
+        tri_to_poly = tri_to_poly[face_perm]
+    torn = np.zeros(num_polygons, dtype=bool)
+    torn[tri_to_poly[~active_faces]] = True
+    return torn
 
-    poly_torn = np.zeros(n_poly, dtype=bool)
-    if np.any(torn_orig):
-        np.logical_or.at(poly_torn, tri_to_poly, torn_orig)
 
-    attr = mesh.attributes.get("nedo_torn")
-    if attr is None or attr.domain != "FACE" or attr.data_type != "BOOLEAN":
+def _tear_attribute(mesh: bpy.types.Mesh, name: str, data_type: str):
+    attr = mesh.attributes.get(name)
+    if attr is None or attr.domain != "FACE" or attr.data_type != data_type:
         if attr is not None:
             mesh.attributes.remove(attr)
-        attr = mesh.attributes.new(name="nedo_torn", type="BOOLEAN", domain="FACE")
-    attr.data.foreach_set("value", poly_torn.tolist())
+        attr = mesh.attributes.new(name=name, type=data_type, domain="FACE")
+    return attr
 
-    mod = obj.modifiers.get("NeDO_TearMask")
+
+def _tear_mask_modifier(obj: bpy.types.Object, name: str, attr_name: str, *, baked: bool):
+    mod = obj.modifiers.get(name)
     if mod is None or mod.type != "NODES":
-        mod = obj.modifiers.new(name="NeDO_TearMask", type="NODES")
+        mod = obj.modifiers.new(name=name, type="NODES")
     if mod.node_group is None:
-        ng = bpy.data.node_groups.get("NeDO_TearMask_Tree")
+        group_name = f"{name}_Tree"
+        ng = bpy.data.node_groups.get(group_name)
         if ng is None:
-            ng = bpy.data.node_groups.new("NeDO_TearMask_Tree", "GeometryNodeTree")
+            ng = bpy.data.node_groups.new(group_name, "GeometryNodeTree")
             ng.interface.new_socket(name="Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
             ng.interface.new_socket(name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
             gin = ng.nodes.new("NodeGroupInput")
@@ -762,17 +764,68 @@ def sync_torn_faces_to_object(
             del_n.domain = "FACE"
             del_n.mode = "ALL"
             attr_n = ng.nodes.new("GeometryNodeInputNamedAttribute")
-            attr_n.data_type = "BOOLEAN"
-            attr_n.inputs["Name"].default_value = "nedo_torn"
+            attr_n.data_type = "INT" if baked else "BOOLEAN"
+            attr_n.inputs["Name"].default_value = attr_name
             ng.links.new(gin.outputs["Geometry"], del_n.inputs["Geometry"])
-            attr_out = next(
-                (o for o in attr_n.outputs if o.enabled and o.name == "Attribute"),
-                attr_n.outputs[0],
-            )
-            ng.links.new(attr_out, del_n.inputs["Selection"])
+            selection = next(o for o in attr_n.outputs if o.enabled and o.name == "Attribute")
+            if baked:
+                time_n = ng.nodes.new("GeometryNodeInputSceneTime")
+                compare = ng.nodes.new("FunctionNodeCompare")
+                compare.data_type = "FLOAT"
+                compare.operation = "GREATER_EQUAL"
+                ng.links.new(time_n.outputs["Frame"], compare.inputs["A"])
+                ng.links.new(selection, compare.inputs["B"])
+                present = ng.nodes.new("FunctionNodeBooleanMath")
+                present.operation = "AND"
+                ng.links.new(attr_n.outputs["Exists"], present.inputs[0])
+                ng.links.new(compare.outputs["Result"], present.inputs[1])
+                selection = present.outputs[0]
+            ng.links.new(selection, del_n.inputs["Selection"])
             ng.links.new(del_n.outputs["Geometry"], gout.inputs["Geometry"])
         mod.node_group = ng
+    return mod
+
+
+def sync_torn_faces_to_object(
+    obj: bpy.types.Object,
+    active_faces: np.ndarray,
+    tri_to_poly: np.ndarray,
+    face_perm: np.ndarray | None = None,
+) -> None:
+    """Hide torn cloth polygons in the live viewport."""
+    mesh = obj.data
+    torn = torn_polygon_mask(len(mesh.polygons), active_faces, tri_to_poly, face_perm)
+    if torn is None:
+        return
+    _tear_attribute(mesh, "nedo_torn", "BOOLEAN").data.foreach_set("value", torn)
+    _tear_mask_modifier(obj, "NeDO_TearMask", "nedo_torn", baked=False)
     mesh.update()
+
+
+def attach_baked_tear_mask(obj: bpy.types.Object, tear_frames: np.ndarray) -> None:
+    """Delete each torn polygon at and after its first torn frame."""
+    if obj.data.users > 1:
+        obj.data = obj.data.copy()
+    mesh = obj.data
+    _tear_attribute(mesh, _BAKED_TEAR_ATTR, "INT").data.foreach_set("value", tear_frames)
+    mod = _tear_mask_modifier(obj, _BAKED_TEAR_MODIFIER, _BAKED_TEAR_ATTR, baked=True)
+    # Evaluate the face mask on the base topology, after any vertex cache.
+    index = obj.modifiers.find(mod.name)
+    target = obj.modifiers.find("NeDO_Cache") + 1
+    if index != target:
+        obj.modifiers.move(index, target)
+    mesh.update()
+
+
+def remove_baked_tear_mask(obj: bpy.types.Object) -> bool:
+    mod = obj.modifiers.get(_BAKED_TEAR_MODIFIER)
+    if mod is None:
+        return False
+    obj.modifiers.remove(mod)
+    attr = obj.data.attributes.get(_BAKED_TEAR_ATTR)
+    if attr is not None:
+        obj.data.attributes.remove(attr)
+    return True
 
 
 def clear_torn_faces_on_object(obj: bpy.types.Object) -> None:
@@ -904,6 +957,7 @@ class ColliderManager:
 
             lo = verts_y.min(axis=0) - cull_radius
             hi = verts_y.max(axis=0) + cull_radius
+            normal_eps = 1e-6 * max(1.0, float(np.abs(lo).max()), float(np.abs(hi).max()))
             in_box = (
                 (sim_verts_y[:, 0] >= lo[0]) & (sim_verts_y[:, 0] <= hi[0]) &
                 (sim_verts_y[:, 1] >= lo[1]) & (sim_verts_y[:, 1] <= hi[1]) &
@@ -919,8 +973,9 @@ class ColliderManager:
                 if loc is None:
                     continue
                 rel = pt - loc
-                if rel.length > 1e-6:
-                    nrm = rel.normalized() if rel.dot(face_nrm) >= 0.0 else face_nrm.normalized()
+                # Near the surface, BVH nearest-point roundoff can be tangential.
+                if rel.length > normal_eps and rel.dot(face_nrm) >= 0.0:
+                    nrm = rel.normalized()
                 else:
                     nrm = face_nrm.normalized()
 
