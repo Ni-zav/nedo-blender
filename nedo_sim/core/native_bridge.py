@@ -305,6 +305,7 @@ class NativeBackend:
         self._ee_b_buf = np.empty(self._max_pairs, dtype=np.int32)
         self._counts_buf = np.zeros(4, dtype=np.int32)
         self.last_overflow_events = 0
+        self._net_ptr_cache: dict[int, tuple] = {}
 
     @staticmethod
     def _f32(arr: np.ndarray | None) -> ctypes.POINTER(ctypes.c_float):
@@ -525,31 +526,15 @@ class NativeBackend:
         )
         return out, bool(refresh)
 
-    def network_forward(
-        self,
-        net: LearnedOptimizer,
-        grad: np.ndarray,
-        history: History,
-        pinned: np.ndarray,
-        graph: MeshGraph,
-    ) -> tuple[np.ndarray, History]:
-        n = len(grad)
-        raw_grad = np.empty((n, 3), dtype=np.float32)
-        update = np.empty((n, 3), dtype=np.float32)
-        log_scale = np.empty((1, 3), dtype=np.float32)
-        pin_u8 = np.ascontiguousarray(pinned, dtype=np.uint8)
+    def _get_net_ptrs(self, net: LearnedOptimizer) -> tuple:
+        key = id(net)
+        cached = self._net_ptr_cache.get(key)
+        if cached is not None and cached[0] is net and cached[1] == net.depth:
+            return cached[2]
 
         if net.depth == 1:
             b0 = net.blocks[0]
-            rc = self.lib.nedo_network_forward_d1(
-                n, net.width,
-                self._f32(grad),
-                self._f32(history.last_gradient),
-                self._f32(history.last_update),
-                self._f32(history.log_scale),
-                pin_u8.ctypes.data_as(_C_U8_P),
-                self._i32(graph.neighbors),
-                self._i32(graph.row_ptr),
+            ptrs = (
                 self._f32(net.enc_w0), self._f32(net.enc_b0),
                 self._f32(net.enc_w2), self._f32(net.enc_b2),
                 self._f32(b0["norm1_w"]), self._f32(b0["norm1_b"]),
@@ -562,25 +547,13 @@ class NativeBackend:
                 self._f32(net.dir_w2), self._f32(net.dir_b2),
                 self._f32(net.scl_w0), self._f32(net.scl_b0),
                 self._f32(net.scl_w2), self._f32(net.scl_b2),
-                self._f32(raw_grad),
-                self._f32(update),
-                self._f32(log_scale),
             )
-        elif self._has_dn:
+        else:
             d = net.depth
             ptr_arr_t = _C_F32_P * d
-            def _ptrs(key: str):
-                return ptr_arr_t(*(self._f32(blk[key]) for blk in net.blocks))
-
-            rc = self.lib.nedo_network_forward_dn(
-                n, net.width, d,
-                self._f32(grad),
-                self._f32(history.last_gradient),
-                self._f32(history.last_update),
-                self._f32(history.log_scale),
-                pin_u8.ctypes.data_as(_C_U8_P),
-                self._i32(graph.neighbors),
-                self._i32(graph.row_ptr),
+            def _ptrs(attr: str):
+                return ptr_arr_t(*(self._f32(blk[attr]) for blk in net.blocks))
+            ptrs = (
                 self._f32(net.enc_w0), self._f32(net.enc_b0),
                 self._f32(net.enc_w2), self._f32(net.enc_b2),
                 _ptrs("norm1_w"), _ptrs("norm1_b"),
@@ -593,6 +566,55 @@ class NativeBackend:
                 self._f32(net.dir_w2), self._f32(net.dir_b2),
                 self._f32(net.scl_w0), self._f32(net.scl_b0),
                 self._f32(net.scl_w2), self._f32(net.scl_b2),
+            )
+        if len(self._net_ptr_cache) > 16:
+            self._net_ptr_cache.clear()
+        self._net_ptr_cache[key] = (net, net.depth, ptrs)
+        return ptrs
+
+    def network_forward(
+        self,
+        net: LearnedOptimizer,
+        grad: np.ndarray,
+        history: History,
+        pinned: np.ndarray,
+        graph: MeshGraph,
+        pinned_u8: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, History]:
+        n = len(grad)
+        raw_grad = np.empty((n, 3), dtype=np.float32)
+        update = np.empty((n, 3), dtype=np.float32)
+        log_scale = np.empty((1, 3), dtype=np.float32)
+        pin_u8 = pinned_u8 if pinned_u8 is not None else np.ascontiguousarray(pinned, dtype=np.uint8)
+
+        if net.depth == 1:
+            w_ptrs = self._get_net_ptrs(net)
+            rc = self.lib.nedo_network_forward_d1(
+                n, net.width,
+                self._f32(grad),
+                self._f32(history.last_gradient),
+                self._f32(history.last_update),
+                self._f32(history.log_scale),
+                pin_u8.ctypes.data_as(_C_U8_P),
+                self._i32(graph.neighbors),
+                self._i32(graph.row_ptr),
+                *w_ptrs,
+                self._f32(raw_grad),
+                self._f32(update),
+                self._f32(log_scale),
+            )
+        elif self._has_dn:
+            w_ptrs = self._get_net_ptrs(net)
+            rc = self.lib.nedo_network_forward_dn(
+                n, net.width, net.depth,
+                self._f32(grad),
+                self._f32(history.last_gradient),
+                self._f32(history.last_update),
+                self._f32(history.log_scale),
+                pin_u8.ctypes.data_as(_C_U8_P),
+                self._i32(graph.neighbors),
+                self._i32(graph.row_ptr),
+                *w_ptrs,
                 self._f32(raw_grad),
                 self._f32(update),
                 self._f32(log_scale),

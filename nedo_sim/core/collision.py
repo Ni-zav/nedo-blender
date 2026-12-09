@@ -99,24 +99,39 @@ def closest_point_edge_edge_batch(
     a0: np.ndarray, a1: np.ndarray, b0: np.ndarray, b1: np.ndarray, eps: float = 1e-5
 ) -> tuple[np.ndarray, np.ndarray]:
     """Vectorized closest parameters (s, t) in [0, 1] between segments (a0,a1) and (b0,b1)."""
-    d1 = a1 - a0
-    d2 = b1 - b0
-    r = a0 - b0
+    a0_d = np.asarray(a0, dtype=np.float64)
+    a1_d = np.asarray(a1, dtype=np.float64)
+    b0_d = np.asarray(b0, dtype=np.float64)
+    b1_d = np.asarray(b1, dtype=np.float64)
+    d1 = a1_d - a0_d
+    d2 = b1_d - b0_d
+    r = a0_d - b0_d
     a = np.sum(d1 * d1, axis=-1)
     e = np.sum(d2 * d2, axis=-1)
     f = np.sum(d2 * r, axis=-1)
     c = np.sum(d1 * r, axis=-1)
     b = np.sum(d1 * d2, axis=-1)
 
-    denom = a * e - b * b
-    s = np.where(denom > eps, np.clip((b * f - c * e) / np.maximum(denom, eps), 0.0, 1.0), 0.0)
-    t = (b * s + f) / np.maximum(e, 1e-12)
+    deg_a = a <= 1e-24
+    deg_e = e <= 1e-24
+    ae = a * e
+    denom = ae - b * b
+    non_par = (denom > float(eps) * ae) & (denom > 1e-30) & (~deg_a) & (~deg_e)
+    safe_denom = np.where(non_par, denom, 1.0)
+    s = np.where(non_par, np.clip((b * f - c * e) / safe_denom, 0.0, 1.0), 0.0)
 
-    t_low = t < 0.0
-    t_high = t > 1.0
+    safe_e = np.where(deg_e, 1.0, e)
+    safe_a = np.where(deg_a, 1.0, a)
+    t = np.where(deg_e, 0.0, (b * s + f) / safe_e)
+
+    t_low = (~deg_e) & (t < 0.0)
+    t_high = (~deg_e) & (t > 1.0)
     t = np.clip(t, 0.0, 1.0)
-    s = np.where(t_low, np.clip(-c / np.maximum(a, 1e-12), 0.0, 1.0), s)
-    s = np.where(t_high, np.clip((b - c) / np.maximum(a, 1e-12), 0.0, 1.0), s)
+    s = np.where(t_low, np.clip(-c / safe_a, 0.0, 1.0), s)
+    s = np.where(t_high, np.clip((b - c) / safe_a, 0.0, 1.0), s)
+    s = np.where(deg_a, 0.0, np.where(deg_e, np.clip(-c / safe_a, 0.0, 1.0), s))
+    t = np.where(deg_a & (~deg_e), np.clip(f / safe_e, 0.0, 1.0), t)
+    t = np.where(deg_a & deg_e, 0.0, t)
     return s.astype(np.float32), t.astype(np.float32)
 
 
@@ -379,6 +394,215 @@ def cloth_contact_gradient_numpy(
                 np.add.at(grad, e1_a[:, 1], w3 * force)
 
 
+_DAT_SMALL_LEN_EPS = 1.0e-9
+_DAT_SEPARATION_EPS = 1.0e-6
+_DAT_FP32_EPS = 1.1920929e-7
+_DAT_ULP_FACTOR = 4.0
+_DAT_MARGIN_SCALE = 1.0 / 0.94
+
+
+def _dat_separation_eps(scale: np.ndarray) -> np.ndarray:
+    return np.maximum(np.float32(_DAT_SEPARATION_EPS), np.float32(_DAT_ULP_FACTOR * _DAT_FP32_EPS) * scale).astype(np.float32)
+
+
+def _dat_expand_box_batch(lo: np.ndarray, hi: np.ndarray, motion: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    scale = np.maximum(np.float32(1.0), np.maximum(np.max(np.abs(lo), axis=-1), np.max(np.abs(hi), axis=-1)))
+    extent = np.max(hi - lo, axis=-1)
+    sep_eps = _dat_separation_eps(scale)
+    pad = (motion + np.float32(24.0) * sep_eps + np.float32(0.01) * extent) * np.float32(_DAT_MARGIN_SCALE) + np.float32(1.0e-5) * scale
+    return (lo - pad[:, None]).astype(np.float32), (hi + pad[:, None]).astype(np.float32)
+
+
+def _dat_aabbs_separated_batch(lo0: np.ndarray, hi0: np.ndarray, lo1: np.ndarray, hi1: np.ndarray) -> np.ndarray:
+    return np.any((hi0 < lo1) | (hi1 < lo0), axis=-1)
+
+
+def _dat_certify_separator_batch(
+    raw_n: np.ndarray, pos_verts: np.ndarray, neg_verts: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    m = len(raw_n)
+    length = np.linalg.norm(raw_n, axis=-1)
+    ok_len = length > _DAT_SMALL_LEN_EPS
+    n = np.where(ok_len[:, None], raw_n / np.maximum(length, 1e-30)[:, None], np.float32(0.0)).astype(np.float32)
+
+    origin = neg_verts[:, 0:1, :]
+    pos_proj = np.sum(n[:, None, :] * (pos_verts - origin), axis=-1)
+    pos_min = pos_proj.min(axis=-1)
+
+    neg_proj = np.sum(n[:, None, :] * (neg_verts - origin), axis=-1)
+    neg_idx = np.argmax(neg_proj, axis=-1)
+    rows = np.arange(m)
+    neg_max = neg_proj[rows, neg_idx]
+    neg_support = neg_verts[rows, neg_idx]
+
+    gap = (pos_min - neg_max).astype(np.float32)
+    valid = ok_len & (gap > 0.0)
+    return valid, n, neg_support, gap
+
+
+def _dat_certify_unoriented_batch(
+    axis: np.ndarray, pos_verts: np.ndarray, neg_verts: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    valid, n, sup, gap = _dat_certify_separator_batch(axis, pos_verts, neg_verts)
+    if np.all(valid):
+        return valid, n, sup, gap
+    inv = ~valid
+    v2, n2, s2, g2 = _dat_certify_separator_batch(-axis[inv], pos_verts[inv], neg_verts[inv])
+    valid[inv] = v2
+    n[inv] = n2
+    sup[inv] = s2
+    gap[inv] = g2
+    return valid, n, sup, gap
+
+
+def _dat_feature_cross_batch(u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    u2 = np.sum(u * u, axis=-1)
+    v2 = np.sum(v * v, axis=-1)
+    c = np.cross(u, v)
+    c2 = np.sum(c * c, axis=-1)
+    ok = (u2 > _DAT_SMALL_LEN_EPS ** 2) & (v2 > _DAT_SMALL_LEN_EPS ** 2) & (c2 > 1.0e-8 * u2 * v2)
+    return np.where(ok[:, None], c / np.sqrt(np.maximum(c2, 1e-30))[:, None], np.float32(0.0)).astype(np.float32)
+
+
+def _dat_closest_on_segment_batch(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    d = b - a
+    d2 = np.sum(d * d, axis=-1)
+    pa = p - a
+    pb = p - b
+    use_a = np.sum(pa * pa, axis=-1) <= np.sum(pb * pb, axis=-1)
+    safe_d2 = np.maximum(d2, 1e-30)
+    t_a = np.clip(np.sum(pa * d, axis=-1) / safe_d2, 0.0, 1.0)[:, None]
+    t_b = np.clip(np.sum(pb * (-d), axis=-1) / safe_d2, 0.0, 1.0)[:, None]
+    res = np.where(use_a[:, None], a + t_a * d, b - t_b * d)
+    return np.where((d2 > _DAT_SMALL_LEN_EPS ** 2)[:, None], res, a).astype(np.float32)
+
+
+def _dat_vt_separator_batch(
+    pv: np.ndarray, p0: np.ndarray, p1: np.ndarray, p2: np.ndarray, eps: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    pos_verts = pv[:, None, :]
+    neg_verts = np.stack([p0, p1, p2], axis=1)
+    closest, _ = triangle_closest_point_batch(p0, p1, p2, pv)
+    axis0 = pv - closest
+
+    best_valid, best_n, best_sup, best_gap = _dat_certify_unoriented_batch(axis0, pos_verts, neg_verts)
+    best_gap = np.where(best_valid, best_gap, np.float32(0.0))
+    need_fb = (~best_valid) | (best_gap < 2.0 * eps)
+
+    if np.any(need_fb):
+        pv_s, p0_s, p1_s, p2_s = pos_verts[need_fb], p0[need_fb], p1[need_fb], p2[need_fb]
+        neg_s = neg_verts[need_fb]
+        ba, ca, cb = p1_s - p0_s, p2_s - p0_s, p2_s - p1_s
+        face_n = _dat_feature_cross_batch(ba, ca)
+        cand_axes = (
+            face_n,
+            np.cross(face_n, ba),
+            np.cross(face_n, ca),
+            np.cross(face_n, cb),
+        )
+        bn_s = best_n[need_fb]
+        bs_s = best_sup[need_fb]
+        bg_s = best_gap[need_fb]
+        for ax in cand_axes:
+            v, n, sup, gap = _dat_certify_unoriented_batch(ax, pv_s, neg_s)
+            better = v & (gap > bg_s)
+            if np.any(better):
+                bn_s = np.where(better[:, None], n, bn_s)
+                bs_s = np.where(better[:, None], sup, bs_s)
+                bg_s = np.where(better, gap, bg_s)
+        best_n[need_fb] = bn_s
+        best_sup[need_fb] = bs_s
+        best_gap[need_fb] = bg_s
+
+    return best_n, best_sup, best_gap
+
+
+def _dat_ee_separator_batch(
+    pa0: np.ndarray, pa1: np.ndarray, pb0: np.ndarray, pb1: np.ndarray, eps: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    da, db = pa1 - pa0, pb1 - pb0
+    s, t = closest_point_edge_edge_batch(pa0, pa1, pb0, pb1, eps=1.0e-12)
+    axis0 = (pa0 + s[:, None] * da) - (pb0 + t[:, None] * db)
+    pos_verts = np.stack([pa0, pa1], axis=1)
+    neg_verts = np.stack([pb0, pb1], axis=1)
+
+    best_valid, best_n, best_sup, best_gap = _dat_certify_unoriented_batch(axis0, pos_verts, neg_verts)
+    best_gap = np.where(best_valid, best_gap, np.float32(0.0))
+    need_fb = (~best_valid) | (best_gap < 2.0 * eps)
+
+    if np.any(need_fb):
+        pos_s, neg_s = pos_verts[need_fb], neg_verts[need_fb]
+        pa0_s, pa1_s, pb0_s, pb1_s = pa0[need_fb], pa1[need_fb], pb0[need_fb], pb1[need_fb]
+        da_s, db_s, ax0_s = da[need_fb], db[need_fb], axis0[need_fb]
+        da2 = np.sum(da_s * da_s, axis=-1)
+        db2 = np.sum(db_s * db_s, axis=-1)
+        cross_ax = _dat_feature_cross_batch(db_s, da_s)
+        perp_a = np.where(
+            (da2 > _DAT_SMALL_LEN_EPS ** 2)[:, None],
+            ax0_s - (np.sum(ax0_s * da_s, axis=-1) / np.maximum(da2, 1e-30))[:, None] * da_s,
+            np.float32(0.0),
+        )
+        perp_b = np.where(
+            (db2 > _DAT_SMALL_LEN_EPS ** 2)[:, None],
+            ax0_s - (np.sum(ax0_s * db_s, axis=-1) / np.maximum(db2, 1e-30))[:, None] * db_s,
+            np.float32(0.0),
+        )
+        cand_axes = (
+            cross_ax,
+            pa0_s - _dat_closest_on_segment_batch(pa0_s, pb0_s, pb1_s),
+            pa1_s - _dat_closest_on_segment_batch(pa1_s, pb0_s, pb1_s),
+            _dat_closest_on_segment_batch(pb0_s, pa0_s, pa1_s) - pb0_s,
+            _dat_closest_on_segment_batch(pb1_s, pa0_s, pa1_s) - pb1_s,
+            perp_a,
+            perp_b,
+        )
+        bn_s = best_n[need_fb]
+        bs_s = best_sup[need_fb]
+        bg_s = best_gap[need_fb]
+        for ax in cand_axes:
+            v, n, sup, gap = _dat_certify_unoriented_batch(ax, pos_s, neg_s)
+            better = v & (gap > bg_s)
+            if np.any(better):
+                bn_s = np.where(better[:, None], n, bn_s)
+                bs_s = np.where(better[:, None], sup, bs_s)
+                bg_s = np.where(better, gap, bg_s)
+        best_n[need_fb] = bn_s
+        best_sup[need_fb] = bs_s
+        best_gap[need_fb] = bg_s
+
+    return best_n, best_sup, best_gap
+
+
+def _dat_division_plane_batch(
+    n: np.ndarray, neg_support: np.ndarray, gap: np.ndarray,
+    pos_app: np.ndarray, neg_app: np.ndarray, eps: np.ndarray
+) -> np.ndarray:
+    wide = gap >= 2.0 * eps
+    tot = pos_app + neg_app
+    raw_r = np.where(tot > 0.0, neg_app / np.maximum(tot, 1e-30), np.float32(0.5))
+    lo = np.maximum(np.float32(0.05), eps / np.maximum(gap, np.float32(1e-30)))
+    clamped_r = np.clip(raw_r, lo, np.float32(1.0) - lo)
+    ratio = np.where(wide, clamped_r, np.float32(0.5)).astype(np.float32)
+    return (neg_support + (ratio * gap)[:, None] * n).astype(np.float32)
+
+
+def _dat_clip_side(
+    fractions: np.ndarray, ids: np.ndarray, pos: np.ndarray, dvec: np.ndarray,
+    n: np.ndarray, plane: np.ndarray, sign: float, gamma: float, eps: np.ndarray
+) -> None:
+    nn = np.float32(sign) * n
+    s0 = np.sum(nn * (pos - plane), axis=-1) - eps
+    s1 = s0 + np.sum(nn * dvec, axis=-1)
+    freeze = (s0 < 0.0) & (s1 < s0)
+    if np.any(freeze):
+        fractions[ids[freeze]] = np.float32(0.0)
+    hit = (s0 >= 0.0) & (s1 < 0.0)
+    if np.any(hit):
+        denom = np.maximum(s0[hit] - s1[hit], np.float32(1e-30))
+        t_clip = np.clip(s0[hit] / denom * np.float32(gamma), 0.0, 1.0).astype(np.float32)
+        np.minimum.at(fractions, ids[hit], t_clip)
+
+
 def dat_project_numpy(
     snapshot: ContactSnapshot,
     proposed: np.ndarray,
@@ -389,121 +613,113 @@ def dat_project_numpy(
     gamma: float = 0.85,
 ) -> tuple[np.ndarray, bool]:
     """Divide and Truncate (DAT) penetration-free projection (vectorized NumPy)."""
-    disp = proposed - current
+    disp = (proposed - current).astype(np.float32, copy=False)
     fractions = np.ones(len(current), dtype=np.float32)
     pairs = snapshot.contacts
 
+    v_lo, v_hi = _dat_expand_box_batch(current, current, np.linalg.norm(disp, axis=-1))
+
     # VT separating-plane truncation
-    if len(pairs.vertex_ids) > 0:
+    if len(pairs.vertex_ids) > 0 and len(faces) > 0:
+        tri_p = current[faces]
+        tri_d = disp[faces]
+        f_motion = np.sqrt(np.max(np.sum(tri_d * tri_d, axis=-1), axis=1))
+        f_lo, f_hi = _dat_expand_box_batch(tri_p.min(axis=1), tri_p.max(axis=1), f_motion)
+
         v = pairs.vertex_ids
-        f = faces[pairs.face_ids]
-        pv = current[v]
-        p0, p1, p2 = current[f[:, 0]], current[f[:, 1]], current[f[:, 2]]
-        dv = disp[v]
-        d0, d1, d2 = disp[f[:, 0]], disp[f[:, 1]], disp[f[:, 2]]
+        fid = pairs.face_ids
+        keep = ~_dat_aabbs_separated_batch(v_lo[v], v_hi[v], f_lo[fid], f_hi[fid])
+        if np.any(keep):
+            v_k = v[keep]
+            f_k = faces[fid[keep]]
+            dv_k = disp[v_k]
+            d0_k, d1_k, d2_k = disp[f_k[:, 0]], disp[f_k[:, 1]], disp[f_k[:, 2]]
+            moving = (
+                (np.sum(dv_k * dv_k, axis=-1) > 0.0)
+                | (np.sum(d0_k * d0_k, axis=-1) > 0.0)
+                | (np.sum(d1_k * d1_k, axis=-1) > 0.0)
+                | (np.sum(d2_k * d2_k, axis=-1) > 0.0)
+            )
+            if np.any(moving):
+                v_i = v_k[moving]
+                f_i = f_k[moving]
+                pv_i = current[v_i]
+                p0_i, p1_i, p2_i = current[f_i[:, 0]], current[f_i[:, 1]], current[f_i[:, 2]]
+                dv_i = dv_k[moving]
+                d0_i, d1_i, d2_i = d0_k[moving], d1_k[moving], d2_k[moving]
 
-        closest, _ = triangle_closest_point_batch(p0, p1, p2, pv)
-        axis = pv - closest
-        alen = np.linalg.norm(axis, axis=-1)
-        valid = alen > 1e-8
-        if np.any(valid):
-            n = axis[valid] / alen[valid, None]
-            v_i = v[valid]
-            f_i = f[valid]
-            pv_i, p0_i, p1_i, p2_i = pv[valid], p0[valid], p1[valid], p2[valid]
-            dv_i, d0_i, d1_i, d2_i = dv[valid], d0[valid], d1[valid], d2[valid]
+                pts_stack = np.stack([pv_i, p0_i, p1_i, p2_i], axis=1)
+                scale = np.maximum(np.float32(1.0), np.max(np.abs(pts_stack), axis=(1, 2)))
+                eps = _dat_separation_eps(scale)
 
-            # Certify positive separation along n
-            proj_tri = np.stack([
-                np.sum(n * p0_i, axis=-1),
-                np.sum(n * p1_i, axis=-1),
-                np.sum(n * p2_i, axis=-1),
-            ], axis=-1)
-            neg_max = proj_tri.max(axis=-1)
-            pos_val = np.sum(n * pv_i, axis=-1)
-            gap = pos_val - neg_max
-            sep_ok = gap > 1e-7
-            if np.any(sep_ok):
-                n = n[sep_ok]
-                gap = gap[sep_ok]
-                neg_max = neg_max[sep_ok]
-                v_i, f_i = v_i[sep_ok], f_i[sep_ok]
-                pv_i, p0_i, p1_i, p2_i = pv_i[sep_ok], p0_i[sep_ok], p1_i[sep_ok], p2_i[sep_ok]
-                dv_i, d0_i, d1_i, d2_i = dv_i[sep_ok], d0_i[sep_ok], d1_i[sep_ok], d2_i[sep_ok]
+                n, support, gap = _dat_vt_separator_batch(pv_i, p0_i, p1_i, p2_i, eps)
+                sep_ok = gap > 0.0
+                if np.any(sep_ok):
+                    n, support, gap, eps = n[sep_ok], support[sep_ok], gap[sep_ok], eps[sep_ok]
+                    v_i, f_i = v_i[sep_ok], f_i[sep_ok]
+                    pv_i, p0_i, p1_i, p2_i = pv_i[sep_ok], p0_i[sep_ok], p1_i[sep_ok], p2_i[sep_ok]
+                    dv_i, d0_i, d1_i, d2_i = dv_i[sep_ok], d0_i[sep_ok], d1_i[sep_ok], d2_i[sep_ok]
 
-                v_app = np.maximum(-np.sum(n * dv_i, axis=-1), 0.0)
-                t_app = np.maximum(
-                    np.maximum(np.sum(n * d0_i, axis=-1), np.sum(n * d1_i, axis=-1)),
-                    np.maximum(np.sum(n * d2_i, axis=-1), 0.0),
-                )
-                tot = v_app + t_app
-                ratio = np.where(tot > 0.0, t_app / np.maximum(tot, 1e-12), 0.5)
-                ratio = np.clip(ratio, 0.05, 0.95)
-                plane_d = neg_max + ratio * gap
+                    v_app = np.maximum(-np.sum(n * dv_i, axis=-1), np.float32(0.0))
+                    t_app = np.maximum(
+                        np.maximum(np.sum(n * d0_i, axis=-1), np.sum(n * d1_i, axis=-1)),
+                        np.maximum(np.sum(n * d2_i, axis=-1), np.float32(0.0)),
+                    )
+                    plane = _dat_division_plane_batch(n, support, gap, v_app, t_app, eps)
 
-                # Clip vertex v (positive side) and triangle vertices (negative side)
-                def _clip_side(ids, pos, dvec, sign):
-                    s0 = sign * (np.sum(n * pos, axis=-1) - plane_d) - 1e-6
-                    s1 = s0 + sign * np.sum(n * dvec, axis=-1)
-                    hit = (s0 >= 0.0) & (s1 < 0.0)
-                    if np.any(hit):
-                        t_clip = np.clip(s0[hit] / np.maximum(s0[hit] - s1[hit], 1e-12) * gamma, 0.0, 1.0)
-                        np.minimum.at(fractions, ids[hit], t_clip.astype(np.float32))
-
-                _clip_side(v_i, pv_i, dv_i, 1.0)
-                _clip_side(f_i[:, 0], p0_i, d0_i, -1.0)
-                _clip_side(f_i[:, 1], p1_i, d1_i, -1.0)
-                _clip_side(f_i[:, 2], p2_i, d2_i, -1.0)
+                    _dat_clip_side(fractions, v_i, pv_i, dv_i, n, plane, 1.0, gamma, eps)
+                    _dat_clip_side(fractions, f_i[:, 0], p0_i, d0_i, n, plane, -1.0, gamma, eps)
+                    _dat_clip_side(fractions, f_i[:, 1], p1_i, d1_i, n, plane, -1.0, gamma, eps)
+                    _dat_clip_side(fractions, f_i[:, 2], p2_i, d2_i, n, plane, -1.0, gamma, eps)
 
     # EE separating-plane truncation
-    if len(pairs.edge_a) > 0:
-        ea = edges[pairs.edge_a]
-        eb = edges[pairs.edge_b]
-        pa0, pa1 = current[ea[:, 0]], current[ea[:, 1]]
-        pb0, pb1 = current[eb[:, 0]], current[eb[:, 1]]
-        da0, da1 = disp[ea[:, 0]], disp[ea[:, 1]]
-        db0, db1 = disp[eb[:, 0]], disp[eb[:, 1]]
+    if len(pairs.edge_a) > 0 and len(edges) > 0:
+        edge_p = current[edges]
+        edge_d = disp[edges]
+        e_motion = np.sqrt(np.max(np.sum(edge_d * edge_d, axis=-1), axis=1))
+        e_lo, e_hi = _dat_expand_box_batch(edge_p.min(axis=1), edge_p.max(axis=1), e_motion)
 
-        s, t = closest_point_edge_edge_batch(pa0, pa1, pb0, pb1)
-        axis = (pa0 + s[:, None] * (pa1 - pa0)) - (pb0 + t[:, None] * (pb1 - pb0))
-        alen = np.linalg.norm(axis, axis=-1)
-        valid = alen > 1e-8
-        if np.any(valid):
-            n = axis[valid] / alen[valid, None]
-            ea_i, eb_i = ea[valid], eb[valid]
-            pa0_i, pa1_i, pb0_i, pb1_i = pa0[valid], pa1[valid], pb0[valid], pb1[valid]
-            da0_i, da1_i, db0_i, db1_i = da0[valid], da1[valid], db0[valid], db1[valid]
+        ea_ids = pairs.edge_a
+        eb_ids = pairs.edge_b
+        keep = ~_dat_aabbs_separated_batch(e_lo[ea_ids], e_hi[ea_ids], e_lo[eb_ids], e_hi[eb_ids])
+        if np.any(keep):
+            ea_k = edges[ea_ids[keep]]
+            eb_k = edges[eb_ids[keep]]
+            da0_k, da1_k = disp[ea_k[:, 0]], disp[ea_k[:, 1]]
+            db0_k, db1_k = disp[eb_k[:, 0]], disp[eb_k[:, 1]]
+            moving = (
+                (np.sum(da0_k * da0_k, axis=-1) > 0.0)
+                | (np.sum(da1_k * da1_k, axis=-1) > 0.0)
+                | (np.sum(db0_k * db0_k, axis=-1) > 0.0)
+                | (np.sum(db1_k * db1_k, axis=-1) > 0.0)
+            )
+            if np.any(moving):
+                ea_i, eb_i = ea_k[moving], eb_k[moving]
+                pa0_i, pa1_i = current[ea_i[:, 0]], current[ea_i[:, 1]]
+                pb0_i, pb1_i = current[eb_i[:, 0]], current[eb_i[:, 1]]
+                da0_i, da1_i = da0_k[moving], da1_k[moving]
+                db0_i, db1_i = db0_k[moving], db1_k[moving]
 
-            pos_min = np.minimum(np.sum(n * pa0_i, axis=-1), np.sum(n * pa1_i, axis=-1))
-            neg_max = np.maximum(np.sum(n * pb0_i, axis=-1), np.sum(n * pb1_i, axis=-1))
-            gap = pos_min - neg_max
-            sep_ok = gap > 1e-7
-            if np.any(sep_ok):
-                n = n[sep_ok]
-                gap = gap[sep_ok]
-                neg_max = neg_max[sep_ok]
-                ea_i, eb_i = ea_i[sep_ok], eb_i[sep_ok]
-                pa0_i, pa1_i, pb0_i, pb1_i = pa0_i[sep_ok], pa1_i[sep_ok], pb0_i[sep_ok], pb1_i[sep_ok]
-                da0_i, da1_i, db0_i, db1_i = da0_i[sep_ok], da1_i[sep_ok], db0_i[sep_ok], db1_i[sep_ok]
+                pts_stack = np.stack([pa0_i, pa1_i, pb0_i, pb1_i], axis=1)
+                scale = np.maximum(np.float32(1.0), np.max(np.abs(pts_stack), axis=(1, 2)))
+                eps = _dat_separation_eps(scale)
 
-                a_app = np.maximum(np.maximum(-np.sum(n * da0_i, axis=-1), -np.sum(n * da1_i, axis=-1)), 0.0)
-                b_app = np.maximum(np.maximum(np.sum(n * db0_i, axis=-1), np.sum(n * db1_i, axis=-1)), 0.0)
-                tot = a_app + b_app
-                ratio = np.clip(np.where(tot > 0.0, b_app / np.maximum(tot, 1e-12), 0.5), 0.05, 0.95)
-                plane_d = neg_max + ratio * gap
+                n, support, gap = _dat_ee_separator_batch(pa0_i, pa1_i, pb0_i, pb1_i, eps)
+                sep_ok = gap > 0.0
+                if np.any(sep_ok):
+                    n, support, gap, eps = n[sep_ok], support[sep_ok], gap[sep_ok], eps[sep_ok]
+                    ea_i, eb_i = ea_i[sep_ok], eb_i[sep_ok]
+                    pa0_i, pa1_i, pb0_i, pb1_i = pa0_i[sep_ok], pa1_i[sep_ok], pb0_i[sep_ok], pb1_i[sep_ok]
+                    da0_i, da1_i, db0_i, db1_i = da0_i[sep_ok], da1_i[sep_ok], db0_i[sep_ok], db1_i[sep_ok]
 
-                for ids, pos, dvec, sign in (
-                    (ea_i[:, 0], pa0_i, da0_i, 1.0),
-                    (ea_i[:, 1], pa1_i, da1_i, 1.0),
-                    (eb_i[:, 0], pb0_i, db0_i, -1.0),
-                    (eb_i[:, 1], pb1_i, db1_i, -1.0),
-                ):
-                    s0 = sign * (np.sum(n * pos, axis=-1) - plane_d) - 1e-6
-                    s1 = s0 + sign * np.sum(n * dvec, axis=-1)
-                    hit = (s0 >= 0.0) & (s1 < 0.0)
-                    if np.any(hit):
-                        t_clip = np.clip(s0[hit] / np.maximum(s0[hit] - s1[hit], 1e-12) * gamma, 0.0, 1.0)
-                        np.minimum.at(fractions, ids[hit], t_clip.astype(np.float32))
+                    a_app = np.maximum(np.maximum(-np.sum(n * da0_i, axis=-1), -np.sum(n * da1_i, axis=-1)), np.float32(0.0))
+                    b_app = np.maximum(np.maximum(np.sum(n * db0_i, axis=-1), np.sum(n * db1_i, axis=-1)), np.float32(0.0))
+                    plane = _dat_division_plane_batch(n, support, gap, a_app, b_app, eps)
+
+                    _dat_clip_side(fractions, ea_i[:, 0], pa0_i, da0_i, n, plane, 1.0, gamma, eps)
+                    _dat_clip_side(fractions, ea_i[:, 1], pa1_i, da1_i, n, plane, 1.0, gamma, eps)
+                    _dat_clip_side(fractions, eb_i[:, 0], pb0_i, db0_i, n, plane, -1.0, gamma, eps)
+                    _dat_clip_side(fractions, eb_i[:, 1], pb1_i, db1_i, n, plane, -1.0, gamma, eps)
 
     # Apply conservative sphere budget relative to snapshot.reference
     radius = gamma * query_radius * 0.5

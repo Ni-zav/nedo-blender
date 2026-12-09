@@ -1,5 +1,9 @@
 # NeDO Neural Physics for Blender
 
+![2-Layer Cotton + Silk Draping Over Animated Rotating Sphere (168 frames, 0 intersections, 12.6 FPS on Apple M4)](docs/media/nedo_motion_stress.gif)
+
+*Multi-layer Cotton + Silk (`1,682` verts, Self-Collision + DAT + Subsurf L2) over an animated rotating/translating collider sphere on Apple M4 CPU (`79.3 ms/frame`, `12.6 FPS`, `0` cloth-cloth overlaps across 168 frames) — [Watch full-resolution MP4](docs/media/nedo_motion_stress.mp4).*
+
 > **Independent, Unofficial Integration**: This repository is an independent, community-built Blender add-on/extension integrating **Neural Deformable Optimizer (NeDO)**. It is **not** officially affiliated with, endorsed by, or maintained by NVIDIA, Dalian University of Technology, or the original NeDO authors.
 >
 > - **Original NeDO Research & Authors**: Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles Macklin, and Anka He Chen (Dalian University of Technology & NVIDIA)
@@ -25,23 +29,25 @@
 
 ## Verified Benchmarks
 
-### Apple M4 MacBook Air (macOS arm64 — v1.5.0)
+### Apple M4 MacBook Air (macOS arm64 — v1.6.0)
 
 Core solver timings (`dt = 1/240`, `5` NeDO iterations, AC power, `scripts/benchmark.py`; full report in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)):
 
 | Scenario | Vertices | Triangles | Backend | Mean / Substep |
 |---|---:|---:|---|---:|
-| 1K Cloth (no self-col) | 1,024 | 1,922 | Native C99 + Accelerate + GCD | **4.53 ms** (vs 16.68 ms NumPy BLAS) |
-| 5K Cloth (no self-col) | 5,041 | 9,800 | Native C99 + Accelerate + GCD | **14.08 ms** (vs 82.43 ms NumPy BLAS) |
-| 10K Cloth (no self-col) | 10,000 | 19,602 | Native C99 + Accelerate + GCD | **27.49 ms** |
-| 25K Cloth (no self-col) | 24,964 | 49,298 | Native C99 + Accelerate + GCD | **71.29 ms** |
-| 50K Cloth (no self-col) | 50,176 | 99,458 | Native C99 + Accelerate + GCD | **146.64 ms** |
-| 2-Layer Cloth + Self-Col + DAT | 1,152 | 2,116 | Native C99 + Accelerate + GCD | **12.45 ms** |
+| 1K Cloth (no self-col) | 1,024 | 1,922 | Native C99 + Accelerate + GCD | **3.49 ms** (vs 16.44 ms NumPy BLAS) |
+| 5K Cloth (no self-col) | 5,041 | 9,800 | Native C99 + Accelerate + GCD | **11.46 ms** (vs 83.48 ms NumPy BLAS) |
+| 10K Cloth (no self-col) | 10,000 | 19,602 | Native C99 + Accelerate + GCD | **20.72 ms** |
+| 25K Cloth (no self-col) | 24,964 | 49,298 | Native C99 + Accelerate + GCD | **51.76 ms** |
+| 50K Cloth (no self-col) | 50,176 | 99,458 | Native C99 + Accelerate + GCD | **98.76 ms** |
+| 2-Layer Cloth + Self-Col + DAT | 1,152 | 2,116 | Native C99 + Accelerate + GCD | **5.03 ms** |
 
 In **Blender 5.3.0** headless integration tests on Apple M4 (including Blender BVH queries and mesh sync):
-- **841-vert Cloth Demo** (`LIVE` quality, `4 substeps × 5 iters`): **20.1 ms/frame (49.7 FPS)**
-- **841-vert Cloth Demo** (`4 substeps × 6 iters`): **22.4 ms/frame (44.6 FPS)** sync / **24.2 ms/frame (41.3 FPS)** async vs **71.0 ms/frame (14.1 FPS)** NumPy BLAS (**3.17× faster**)
-- **3,844-vert Cloth + Sphere/Floor** (`4 substeps × 6 iters`): **59.0 ms/frame (16.9 FPS)** sync / **60.5 ms/frame (16.5 FPS)** async vs **310.3 ms/frame (3.2 FPS)** NumPy BLAS (**5.26× faster**, bit-exact async parity `0.00e+00`)
+- **841-vert Cloth Demo** (`LIVE` quality, `4 substeps × 5 iters`): **15.8 ms/frame (63.2 FPS)**
+- **841-vert Cloth Demo** (`4 substeps × 6 iters`): **17.9 ms/frame (55.8 FPS)** sync / **20.1 ms/frame (49.8 FPS)** async vs **73.2 ms/frame (13.7 FPS)** NumPy BLAS (**4.08× faster**)
+- **3,844-vert Cloth + Sphere/Floor** (`4 substeps × 6 iters`, Self-Col OFF): **55.3 ms/frame (18.1 FPS)** sync / **57.2 ms/frame (17.5 FPS)** async vs **316.4 ms/frame (3.2 FPS)** NumPy BLAS (**5.73× faster**)
+- **3,844-vert Cloth + Sphere/Floor** (`4 substeps × 6 iters`, Self-Col ON + DAT): **136.6 ms/frame (7.3 FPS)** sync / **139.3 ms/frame (7.2 FPS)** async vs **1,970.2 ms/frame (0.5 FPS)** NumPy BLAS (**14.43× faster**; **8.65× faster** than v1.5.0 native)
+- **1,682-vert 2-Layer `MULTI_LAYER` (`4×6` SC + DAT)**: **81.7 ms/frame (12.2 FPS)** steady contact (`79.3 ms/frame` over 168-frame moving-sphere stress test, **0 cloth-cloth intersections**)
 
 ### Windows x64 (AMD Ryzen 7 1700, 8C/16T — v1.5.0)
 
@@ -64,8 +70,8 @@ In **Blender 5.2.5 LTS** on Windows (official Blender Windows builds ship NumPy 
 
 ## Installation (Blender 4.2+ / Tested on Blender 4.2, 4.5, 5.2 LTS & 5.3)
 
-1. Download **`nedo_sim-1.5.0.zip`** (one universal ZIP containing prebuilt native libraries for **Windows x64, macOS arm64, and Linux x64** together; platform-specific zips are also attached for Blender Extensions store workflows) from [GitHub Releases](https://github.com/Ni-zav/nedo-blender/releases) and verify its SHA-256 against `SHA256SUMS.txt`. **Do not use GitHub's "Code → Download ZIP"**—source snapshots do not include the prebuilt Windows/Linux native libraries.
-2. In Blender: **Edit → Preferences → Get Extensions** (or **Add-ons**) → `▾` → **Install from Disk...** → select `nedo_sim-1.5.0.zip`.
+1. Download **`nedo_sim-1.6.0.zip`** (one universal ZIP containing prebuilt native libraries for **Windows x64, macOS arm64, and Linux x64** together; platform-specific zips are also attached for Blender Extensions store workflows) from [GitHub Releases](https://github.com/Ni-zav/nedo-blender/releases) and verify its SHA-256 against `SHA256SUMS.txt`. **Do not use GitHub's "Code → Download ZIP"**—source snapshots do not include the prebuilt Windows/Linux native libraries.
+2. In Blender: **Edit → Preferences → Get Extensions** (or **Add-ons**) → `▾` → **Install from Disk...** → select `nedo_sim-1.6.0.zip`.
 3. Enable **NeDO Neural Physics** and open **3D Viewport → Sidebar (`N`) → NeDO**.
 
 ---

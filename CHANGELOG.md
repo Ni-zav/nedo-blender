@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.6.0] — Morton LBVH Collision Acceleration & Penetration-Free Multi-Layer DAT
+
+### Collision & Solver Performance (Up to 8.7× Faster SC + DAT on Apple M4)
+- **30-Bit Morton-Sorted LBVH Broad-Phase (`nedo_core.c`)**: Replaced the `O(E²)` edge spatial hash in `nedo_detect_self_contacts` with a parallel 30-bit Morton LBVH (3-pass 10-bit LSD radix sort, MSB split, `LEAF=8`, `max_id` symmetric pruning, persistent scratch & chunk buckets). Eliminates ~7% missed edge-edge pairs (`diff = 0` vs exact brute-force AABB oracle) while cutting `3,844v` broad-phase from `~94 ms` to `~1.5 ms`.
+- **Parallelized Physics & Cache-Tiled Neural Network (`nedo_core.c`, `native_bridge.py`, `solver.py`)**: Added deterministic multi-chunk GCD/ThreadPool/Pthread parallelization for cloth elasticity, tetrahedral elasticity, VT/EE contact gradients, and DAT projection; fused LayerNorm/residual/mean-pool and `4W` MLP cache-tiling (`4096`), eliminating `77 MB` global scratch allocations at 50K verts (`98.76 ms/substep`); upgraded x64 fallback GEMM to `4×16` AVX2 register blocking; cached NN ctypes pointers and pin masks.
+
+### Penetration-Free Anti-Collision & Demo Quality
+- **Fixed Short-Edge Closest Point Scale Bug (`nedo_core.c`, `collision.py`)**: Replaced dimensional `denom > eps` (`L⁴`) in `edge_edge_closest_st` / `closest_point_edge_edge_batch` with `float64` dot products and dimensionless `denom > eps * (a * e)`, fixing edge-edge contact & DAT for realistic `3.5 cm` cloth edges.
+- **Full Upstream DAT Separator & Sub-Epsilon Freeze**: Ported upstream NeDO/Newton `separation_eps`, relative-origin unoriented certification, 4-axis VT + 7-axis EE SAT fallback axes, safe `division_plane` clamping, swept AABB early-out, and `s0 < 0` deeper-motion truncation freeze (`0` inter-layer overlaps across 168-frame stress tests). Raised initial DAT target loop cap from `4` to `8`.
+- **Smooth Built-In Cloth Demos & Cache Stack Ordering (`operators.py`, `point_cache.py`)**: Added non-destructive Catmull-Clark `Subdivision Surface` (`NeDO_Smooth`, L2) and `48×24` sphere resolution to `CLOTH_SPHERE` / `MULTI_LAYER` demos (leaving custom user meshes untouched), and updated `attach_mesh_cache_modifier` to keep `NeDO_Cache` (`MESH_CACHE`) at index `0` ahead of `Subsurf`/`Solidify`.
+
 ## [1.5.0] — Non-Blocking Async Viewport & Windows AVX2/FMA Acceleration
 
 ### Responsiveness & Async Execution

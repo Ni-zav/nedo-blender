@@ -144,6 +144,9 @@ class NedoSolver:
         # Pre-allocate scratch buffers
         n = len(model.rest)
         self._grad_buf = np.zeros((n, 3), dtype=np.float32)
+        self._pinned_u8 = np.ascontiguousarray(model.pinned, dtype=np.uint8)
+        self._g_vec_key: tuple[tuple[float, ...], float] | None = None
+        self._g_vec = np.zeros(3, dtype=np.float32)
 
         # Optional native C99/Accelerate backend
         self._native = None
@@ -324,6 +327,16 @@ class NedoSolver:
         np.add.at(f_vert, self.model.faces[:, 2], f_tri)
         return f_vert
 
+    def _gravity_vec(self, cfg: SimConfig) -> np.ndarray:
+        key = (tuple(cfg.gravity_dir), float(cfg.gravity))
+        if self._g_vec_key != key:
+            self._g_vec = np.ascontiguousarray(
+                np.asarray(cfg.gravity_dir, dtype=np.float32) * np.float32(cfg.gravity),
+                dtype=np.float32,
+            )
+            self._g_vec_key = key
+        return self._g_vec
+
     def compute_gradient(
         self,
         candidate: np.ndarray,
@@ -335,7 +348,7 @@ class NedoSolver:
     ) -> np.ndarray:
         cfg = self.config
         grad = self._grad_buf
-        g_vec = np.asarray(cfg.gravity_dir, dtype=np.float32) * np.float32(cfg.gravity)
+        g_vec = self._gravity_vec(cfg)
         wind_f = self._compute_wind_force(candidate)
 
         native = self._native if cfg.use_native else None
@@ -619,7 +632,7 @@ class NedoSolver:
             jdat.detect(np.concatenate([state.positions, body_curr], axis=0), native=native)
 
         candidate = state.positions.copy()
-        for _ in range(4):
+        for _ in range(8):
             candidate, body_curr, _ = jdat.project(candidate, body_curr, target, body_target, native=native)
             if not jdat.last_refreshed:
                 break
@@ -645,7 +658,8 @@ class NedoSolver:
 
             if native is not None and native.supports_network(self.network):
                 update, next_hist = native.network_forward(
-                    self.network, grad, state.history, self.model.pinned, self.graph
+                    self.network, grad, state.history, self.model.pinned, self.graph,
+                    pinned_u8=self._pinned_u8,
                 )
             else:
                 update, next_hist = self.network.forward(
@@ -690,7 +704,7 @@ class NedoSolver:
                 if not cfg.reuse_contacts or state.collision_snapshot is None:
                     state.collision_snapshot = self._detect_contacts(state.positions)
                 candidate = state.positions.copy()
-                for _ in range(4):
+                for _ in range(8):
                     if native is not None:
                         candidate, refresh = native.dat_project(
                             state.collision_snapshot,
@@ -734,7 +748,8 @@ class NedoSolver:
 
                 if native is not None and native.supports_network(self.network):
                     update, next_hist = native.network_forward(
-                        self.network, grad, state.history, self.model.pinned, self.graph
+                        self.network, grad, state.history, self.model.pinned, self.graph,
+                        pinned_u8=self._pinned_u8,
                     )
                 else:
                     update, next_hist = self.network.forward(
@@ -830,7 +845,7 @@ class CoupledSolverGroup:
             if not scene_cfg.reuse_contacts or self.snapshot is None:
                 self.snapshot = self.contacts.detect(curr_comb, scene_cfg.query_radius, native=native)
             candidate = curr_comb.copy()
-            for _ in range(4):
+            for _ in range(8):
                 candidate, refresh = self.contacts.dat_project(
                     self.snapshot, targets, candidate, scene_cfg.query_radius, scene_cfg.dat_gamma, native=native
                 )
@@ -868,7 +883,8 @@ class CoupledSolverGroup:
 
                 if native is not None and native.supports_network(solver.network):
                     upd, nh = native.network_forward(
-                        solver.network, grad, st.history, solver.model.pinned, solver.graph
+                        solver.network, grad, st.history, solver.model.pinned, solver.graph,
+                        pinned_u8=solver._pinned_u8,
                     )
                 else:
                     upd, nh = solver.network.forward(

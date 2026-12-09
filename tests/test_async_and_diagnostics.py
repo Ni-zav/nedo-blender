@@ -198,8 +198,124 @@ def test_blender_async_session_if_available() -> None:
         nedo_sim.unregister()
 
 
+def test_bvh_exact_contact_parity() -> None:
+    native = get_native_backend()
+    if native is None:
+        print("[BVH] Skipping exact BVH contact parity (native not built)")
+        return
+
+    rng = np.random.default_rng(123)
+    n_side = 15
+    xs = np.linspace(0.0, 0.6, n_side, dtype=np.float32)
+    gx, gz = np.meshgrid(xs, xs)
+    v_layer = np.stack([gx.ravel(), np.zeros(n_side * n_side, dtype=np.float32), gz.ravel()], axis=-1)
+    f_list = []
+    for r_idx in range(n_side - 1):
+        for c_idx in range(n_side - 1):
+            a = r_idx * n_side + c_idx
+            b = a + 1
+            c = a + n_side
+            d = c + 1
+            f_list.append([a, c, b])
+            f_list.append([b, c, d])
+    f_layer = np.array(f_list, dtype=np.int32)
+
+    v2 = v_layer.copy()
+    v2[:, 1] += 0.012
+    verts = np.concatenate([v_layer, v2], axis=0) + rng.normal(0.0, 0.008, (len(v_layer) * 2, 3)).astype(np.float32)
+    faces = np.concatenate([f_layer, f_layer + len(v_layer)], axis=0)
+    m = build_cloth_model(verts, faces, filter_rings=2)
+
+    radius = 0.025
+    pairs = native.detect_self_contacts(verts, m.faces, m.edges, m.vt_filter, m.ee_filter, radius)
+    vt_bvh = set(zip(pairs.vertex_ids.tolist(), pairs.face_ids.tolist()))
+    ee_bvh = set(zip(pairs.edge_a.tolist(), pairs.edge_b.tolist()))
+
+    # Brute-force exact AABB distance-filtered oracle
+    t_pts = verts[m.faces]
+    t_mn, t_mx = t_pts.min(axis=1), t_pts.max(axis=1)
+    vt_filt_set = set(m.vt_filter.tolist())
+    vt_ref: set[tuple[int, int]] = set()
+    n_faces = len(m.faces)
+    for fid in range(n_faces):
+        gap = np.maximum(np.maximum(t_mn[fid] - verts, verts - t_mx[fid]), 0.0)
+        hits = np.nonzero(np.sum(gap * gap, axis=-1) <= radius * radius)[0]
+        for vid in hits.tolist():
+            if vid * n_faces + fid not in vt_filt_set:
+                vt_ref.add((vid, fid))
+
+    e_pts = verts[m.edges]
+    e_mn, e_mx = e_pts.min(axis=1), e_pts.max(axis=1)
+    ee_filt_set = set(m.ee_filter.tolist())
+    ee_ref: set[tuple[int, int]] = set()
+    n_edges = len(m.edges)
+    for ea in range(n_edges - 1):
+        gap = np.maximum(np.maximum(e_mn[ea] - e_mx[ea + 1 :], e_mn[ea + 1 :] - e_mx[ea]), 0.0)
+        hits = np.nonzero(np.sum(gap * gap, axis=-1) <= radius * radius)[0]
+        for off in hits.tolist():
+            eb = ea + 1 + off
+            if ea * n_edges + eb not in ee_filt_set:
+                ee_ref.add((ea, eb))
+
+    assert vt_bvh == vt_ref, f"BVH VT mismatch: missing={len(vt_ref - vt_bvh)}, extra={len(vt_bvh - vt_ref)}"
+    assert ee_bvh == ee_ref, f"BVH EE mismatch: missing={len(ee_ref - ee_bvh)}, extra={len(ee_bvh - ee_ref)}"
+    print(f"[BVH] Exact AABB oracle parity OK (VT={len(vt_bvh)}, EE={len(ee_bvh)}, diff=0)")
+
+
+def test_multilayer_zero_interpenetration_if_available() -> None:
+    try:
+        import bpy
+        from mathutils import Vector
+        from mathutils.bvhtree import BVHTree
+    except ImportError:
+        print("[Blender] bpy not present; skipping multi-layer zero-interpenetration test")
+        return
+
+    import nedo_sim
+    nedo_sim.register()
+    try:
+        from nedo_sim.bridge import get_session
+
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        bpy.ops.nedo.create_demo(demo_type="MULTI_LAYER")
+        ctx = bpy.context
+        scene = ctx.scene
+        sc = scene.nedo_scene
+        sc.substeps = 4
+        sc.iterations = 6
+        sc.enable_self_collision = True
+        sc.enable_dat = True
+        sc.backend = "AUTO"
+
+        sess = get_session()
+        sess.initialize(scene)
+        entries = list(sess.entries.values())
+        assert len(entries) == 2
+        e0, e1 = entries[0], entries[1]
+        f0 = [tuple(int(x) for x in face) for face in e0.solver.model.faces]
+        f1 = [tuple(int(x) for x in face) for face in e1.solver.model.faces]
+
+        max_overlaps = 0
+        for f in range(1, 29):
+            scene.frame_set(f)
+            sess.step_frame(ctx)
+            b0 = BVHTree.FromPolygons([Vector(v) for v in e0.state.positions], f0)
+            b1 = BVHTree.FromPolygons([Vector(v) for v in e1.state.positions], f1)
+            ov = b0.overlap(b1)
+            max_overlaps = max(max_overlaps, len(ov))
+            assert len(ov) == 0, f"Multi-layer interpenetration at frame {f}: {len(ov)} triangle overlaps"
+            assert np.all(np.isfinite(e0.state.positions)) and np.all(np.isfinite(e1.state.positions))
+
+        sess.reset(scene, restore_meshes=False)
+        print(f"[Blender] MULTI_LAYER 28-frame zero-interpenetration OK (max_tri_overlaps={max_overlaps})")
+    finally:
+        nedo_sim.unregister()
+
+
 if __name__ == "__main__":
     test_diagnostics_and_blas_detection()
     test_native_large_vertex_grad_and_gemm()
+    test_bvh_exact_contact_parity()
     test_blender_async_session_if_available()
+    test_multilayer_zero_interpenetration_if_available()
     print("\nALL ASYNC & DIAGNOSTICS TESTS PASSED!")

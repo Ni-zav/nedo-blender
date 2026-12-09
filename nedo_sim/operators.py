@@ -321,7 +321,7 @@ class NEDO_OT_create_demo(bpy.types.Operator):
 
         if self.demo_type in ("CLOTH_SPHERE", "MULTI_LAYER"):
             # Collider sphere
-            bpy.ops.mesh.primitive_uv_sphere_add(segments=32, ring_count=16, radius=0.35, location=(0.0, 0.0, 0.35))
+            bpy.ops.mesh.primitive_uv_sphere_add(segments=48, ring_count=24, radius=0.35, location=(0.0, 0.0, 0.35))
             sphere = context.active_object
             sphere.name = "NeDO_Collider_Sphere"
             bpy.ops.object.shade_smooth()
@@ -343,6 +343,9 @@ class NEDO_OT_create_demo(bpy.types.Operator):
                 cloth = context.active_object
                 cloth.name = f"NeDO_Cloth_{i + 1}"
                 bpy.ops.object.shade_smooth()
+                sub_mod = cloth.modifiers.new(name="NeDO_Smooth", type="SUBSURF")
+                sub_mod.levels = 2
+                sub_mod.render_levels = 2
                 cloth.nedo_obj.role = "CLOTH"
                 cloth.nedo_obj.cloth_preset = "SILK" if i == 1 else "COTTON"
 

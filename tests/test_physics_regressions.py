@@ -22,7 +22,9 @@ from nedo_sim.core import (
     load_weights,
 )
 from nedo_sim.core.collision import (
+    ContactPairs,
     ContactSnapshot,
+    closest_point_edge_edge_batch,
     cloth_contact_gradient_numpy,
     dat_project_numpy,
     detect_self_contacts_numpy,
@@ -360,8 +362,57 @@ def test_pc2_point_cache_roundtrip() -> None:
     print("[v1.4] PC2 Point Cache write/read roundtrip OK")
 
 
+def test_ee_short_edge_crossing_and_dat_parity() -> None:
+    native = get_native_backend()
+    assert native is not None, "Native C99 library must be built"
+
+    # Two orthogonal 3.5 cm edges: a * e ~= 1.5e-6 < 1e-5 (caught old denom > eps bug)
+    a0 = np.array([[-0.0175, 0.0005, 0.0]], dtype=np.float32)
+    a1 = np.array([[0.0175, 0.0005, 0.0]], dtype=np.float32)
+    b0 = np.array([[0.0, 0.0, -0.0175]], dtype=np.float32)
+    b1 = np.array([[0.0, 0.0, 0.0175]], dtype=np.float32)
+    s, t = closest_point_edge_edge_batch(a0, a1, b0, b1, eps=1e-5)
+    assert abs(float(s[0]) - 0.5) < 1e-4 and abs(float(t[0]) - 0.5) < 1e-4, (
+        f"Short-edge closest point regressed to ({s[0]}, {t[0]})"
+    )
+
+    # 1) EE DAT crossing test (0.5 mm initial separation, 5 mm proposed crossing)
+    verts = np.array([
+        a0[0], a1[0], b0[0], b1[0],
+        [0.0, 0.02, 0.0], [0.0, -0.02, 0.0],
+    ], dtype=np.float32)
+    faces = np.array([[0, 1, 4], [2, 3, 5]], dtype=np.int32)
+    edges = np.array([[0, 1], [2, 3]], dtype=np.int32)
+    empty_i32 = np.empty(0, dtype=np.int32)
+    pairs = ContactPairs(empty_i32, empty_i32, np.array([0], dtype=np.int32), np.array([1], dtype=np.int32))
+    snap = ContactSnapshot(verts.copy(), pairs)
+
+    proposed = verts.copy()
+    proposed[0:2, 1] -= 0.005
+    p_np, r_np = dat_project_numpy(snap, proposed, verts, faces, edges, query_radius=0.02, gamma=0.85)
+    p_c, r_c = native.dat_project(snap, proposed, verts, faces, edges, query_radius=0.02, gamma=0.85)
+    diff = float(np.max(np.abs(p_np - p_c)))
+    assert diff < 1e-4, f"Short-edge EE DAT C vs NumPy mismatch: {diff}"
+    assert r_np == r_c
+    assert float(p_c[0:2, 1].min()) > float(p_c[2:4, 1].max()), "Short-edge EE DAT allowed crossing!"
+
+    # 2) Sub-epsilon (5e-7 m < 2*eps) gap -> s0 < 0 freeze must block deeper motion
+    verts_eps = verts.copy()
+    verts_eps[0:2, 1] = 5.0e-7
+    snap_eps = ContactSnapshot(verts_eps.copy(), pairs)
+    prop_eps = verts_eps.copy()
+    prop_eps[0:2, 1] -= 0.002
+    pe_np, _ = dat_project_numpy(snap_eps, prop_eps, verts_eps, faces, edges, query_radius=0.02, gamma=0.85)
+    pe_c, _ = native.dat_project(snap_eps, prop_eps, verts_eps, faces, edges, query_radius=0.02, gamma=0.85)
+    diff_eps = float(np.max(np.abs(pe_np - pe_c)))
+    assert diff_eps < 1e-6, f"Sub-eps freeze C vs NumPy mismatch: {diff_eps}"
+    assert float(pe_c[0:2, 1].min()) >= float(pe_c[2:4, 1].max()), "s0 < 0 freeze failed to stop sub-eps crossing!"
+    print(f"[P1] Short-edge EE closest/DAT parity OK (s={s[0]:.3f}, t={t[0]:.3f}, diff={diff:.2e})")
+
+
 if __name__ == "__main__":
     test_collision_and_dat_c_vs_numpy_parity()
+    test_ee_short_edge_crossing_and_dat_parity()
     test_multilayer_cloth_non_crossing()
     test_stitching_pulls_panels_together()
     test_softbody_and_plasticity()

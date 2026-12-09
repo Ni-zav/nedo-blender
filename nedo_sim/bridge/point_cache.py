@@ -103,6 +103,9 @@ def attach_mesh_cache_modifier(obj, filepath: str | Path, frame_start: int = 1):
     mod.frame_start = float(frame_start)
     mod.frame_scale = 1.0
     mod.eval_factor = 1.0
+    idx = obj.modifiers.find(mod.name)
+    if idx > 0:
+        obj.modifiers.move(idx, 0)
     return mod
 
 
