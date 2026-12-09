@@ -919,6 +919,65 @@ class JointBodyDAT:
     def matches_topology(self, nv: int, nb: int, n_bfaces: int) -> bool:
         return self.nv == nv and self.nb == nb and (len(self.faces_comb) - self.nf) == n_bfaces
 
+    def advance_translating_body(
+        self, deform: np.ndarray, body_prev: np.ndarray, body_target: np.ndarray, pinned: np.ndarray
+    ) -> bool:
+        """Carry free vertices swept by translating triangles to the collider's target pose."""
+        if np.array_equal(body_prev, body_target):
+            return False
+        faces = self.faces_comb[self.nf:] - self.nv
+        motion = (body_target - body_prev)[faces]
+        displacement = motion[:, 0]
+        scale = np.max(np.abs(body_target))
+        tolerance = 4.0 * np.finfo(np.float32).eps * max(1.0, scale)
+        if np.any(np.abs(motion - displacement[:, None]) > tolerance):
+            return False
+
+        travel = np.linalg.norm(displacement, axis=1)
+        moving = travel > tolerance
+        if not np.any(moving):
+            return False
+
+        # In the translating triangle's frame a stationary cloth vertex
+        # traces a segment with the opposite displacement.
+        free = np.flatnonzero(~pinned)
+        positions = np.concatenate([deform[free], body_prev], axis=0)
+        empty_edges = np.empty((0, 2), dtype=np.int32)
+        moving_faces = faces[moving]
+        vertices, hits, _, _ = query_bipartite_numpy(
+            positions, len(free), empty_edges, moving_faces + len(free), empty_edges,
+            float(travel.max()) + tolerance,
+        )
+        a, b, c = body_prev[moving_faces[hits]].transpose(1, 0, 2)
+        direction = displacement[moving][hits]
+        ab, ac = b - a, c - a
+        normal = np.cross(ab, ac)
+        area = np.linalg.norm(normal, axis=1)
+        normal /= np.maximum(area, 1e-30)[:, None]
+        relative = deform[free[vertices]] - a
+        signed_start = np.einsum("ij,ij->i", relative, normal)
+        advance = np.einsum("ij,ij->i", direction, normal)
+        # Include a vertex initially on the plane if the plane advances into it.
+        crosses = (area > 1e-20) & (np.abs(advance) > tolerance)
+        time = signed_start / np.where(crosses, advance, 1.0)
+        crosses &= (time >= 0.0) & (time <= 1.0)
+        local_hit = relative - time[:, None] * direction
+        for edge, offset in ((ab, local_hit), (c - b, local_hit - ab), (-ac, local_hit - ac)):
+            side = np.einsum("ij,ij->i", np.cross(edge, offset), normal)
+            crosses &= side >= -tolerance * np.linalg.norm(edge, axis=1)
+
+        # Preserve the original side, independent of triangle winding.
+        order = np.argsort(time[crosses], kind="stable")
+        swept = np.flatnonzero(crosses)[order]
+        _, first = np.unique(vertices[swept], return_index=True)
+        contact = swept[first]
+        margin = max(4.0 * _DAT_SEPARATION_EPS, 2.0 * tolerance)
+        penetration = np.abs(advance[contact] - signed_start[contact]) + margin
+        deform[free[vertices[contact]]] += (
+            np.copysign(penetration, advance[contact])[:, None] * normal[contact]
+        )
+        return True
+
     def detect(self, combined_pos: np.ndarray, native=None) -> ContactSnapshot:
         ref = np.ascontiguousarray(combined_pos, dtype=np.float32).copy()
         if native is not None:

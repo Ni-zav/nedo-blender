@@ -267,37 +267,41 @@ def test_cloth_stretch_and_crease_plasticity() -> None:
 def test_joint_body_dat_prevents_tunneling() -> None:
     w, c = load_weights()
     net = LearnedOptimizer(w, c)
-    c_verts, c_faces = make_grid(6, 6, size=0.4)
+    c_verts, c_faces = make_grid(4, 4, size=0.4)
     c_verts[:, 1] = 0.0
-    pinned = np.zeros(len(c_verts), dtype=bool)
-    pinned[[0, 5, 30, 35]] = True
-    model = build_cloth_model(c_verts, c_faces, pinned=pinned, filter_rings=1)
+    count = len(c_verts)
+    rest = np.concatenate([c_verts, c_verts + np.array([3, 0, 0], dtype=np.float32)])
+    pinned = np.zeros(len(rest), dtype=bool)
+    pinned[count] = True
+    model = build_cloth_model(rest, np.concatenate([c_faces, c_faces + count]), pinned=pinned, filter_rings=1)
 
-    # Fast-moving collider sheet sweeping downward across the cloth
-    b_prev, b_faces = make_grid(4, 4, size=0.25)
-    b_prev[:, 1] = 0.012
-    b_next = b_prev.copy()
-    b_next[:, 1] = -0.020  # 32mm jump right through y=0 cloth!
-
-    cfg = SimConfig(
-        dt=1/240, gravity=0.0, iterations=8, enable_self_collision=True, enable_dat=True,
-        enable_joint_body_dat=True, query_radius=0.02, dat_gamma=0.85,
-        body_contact_radius=0.005, joint_pair_contact_stiffness=1500.0,
-    )
-    solver = NedoSolver(model, net, cfg)
-    state = solver.create_state()
-    solver.step(
-        state,
-        SimControl(
-            pin_targets=c_verts[pinned].copy(),
-            body_mesh_prev_verts=b_prev,
-            body_mesh_verts=b_next,
-            body_mesh_faces=b_faces,
-        ),
-    )
-    assert np.all(np.isfinite(state.positions))
-    assert state.joint_body_dat is not None
-    print(f"[v1.4] JointBodyDAT cross_pairs={len(state.joint_body_dat.cross_pairs.vertex_ids)} OK")
+    # The finite plane sweeps 40 cm in a substep, far beyond the DAT budget.
+    b_prev, b_faces = make_grid(2, 2, size=1.0)
+    for use_native in (False, True):
+        for direction in (-1.0, 1.0):
+            b_prev[:, 1] = -direction * 0.2
+            b_next = b_prev.copy()
+            b_next[:, 1] = direction * 0.2
+            cfg = SimConfig(
+                dt=1/96, gravity=0.0, iterations=6, enable_self_collision=True, enable_dat=True,
+                enable_joint_body_dat=True, query_radius=0.012, use_native=use_native,
+            )
+            solver = NedoSolver(model, net, cfg)
+            state = solver.create_state()
+            solver.step(
+                state,
+                SimControl(
+                    pin_targets=rest[pinned].copy(),
+                    body_mesh_prev_verts=b_prev,
+                    body_mesh_verts=b_next,
+                    body_mesh_faces=b_faces,
+                ),
+            )
+            gap = (state.positions[:count, 1] - b_next[0, 1]) * direction
+            assert np.all(gap > 0.0), (solver.backend_name, direction, gap)
+            np.testing.assert_allclose(state.positions[count:], rest[count:], atol=1e-3)
+            np.testing.assert_array_equal(state.positions[pinned], rest[pinned])
+    print("[DAT] Translating plane preserves both sides and respects its finite extent")
 
 
 def test_coupled_heterogeneous_cloth_and_softbody() -> None:

@@ -299,6 +299,11 @@ class SimulationSession:
             self._coupled_group = None
 
         self.colliders.reset()
+        if s_props.enable_dat and s_props.enable_joint_body_dat and self.entries:
+            # Seed collider motion at the rest frame, before the first animated step.
+            self.colliders.begin_frame(
+                self._active_colliders(scene), depsgraph or bpy.context.evaluated_depsgraph_get()
+            )
         self.total_steps = 0
         return len(self.entries)
 
