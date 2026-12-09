@@ -215,27 +215,23 @@ def detect_self_contacts_numpy(
     seen_ee: set[int] = set()
     num_edges = len(edges)
 
+    oversized = np.prod(e_hi - e_lo + 1, axis=1) > 27
+    edge_min = e_pts.min(axis=1)
+    edge_max = e_pts.max(axis=1)
+    edge_ids = np.arange(num_edges)
+
     for e_id in range(num_edges):
+        if oversized[e_id]:
+            # Oversized edges never enter the hash. Query every regular edge
+            # and subsequent oversized edges so the result is independent of order.
+            gap = np.maximum(np.maximum(edge_min[e_id] - edge_max, edge_min - edge_max[e_id]), 0.0)
+            in_range = np.sum(gap * gap, axis=-1) <= query_radius * query_radius
+            hits = edge_ids[in_range & (~oversized | (edge_ids > e_id))]
+            ee_a_list.extend(np.minimum(e_id, hits).tolist())
+            ee_b_list.extend(np.maximum(e_id, hits).tolist())
+            continue
         lx, ly, lz = e_lo[e_id].tolist()
         hx, hy, hz = e_hi[e_id].tolist()
-        if (hx - lx + 1) * (hy - ly + 1) * (hz - lz + 1) > 27:
-            # Oversized edge fallback: vectorized AABB test against remaining edges
-            mn0 = np.minimum(e_pts[e_id, 0], e_pts[e_id, 1]) - query_radius
-            mx0 = np.maximum(e_pts[e_id, 0], e_pts[e_id, 1]) + query_radius
-            if e_id + 1 < num_edges:
-                rem_pts = e_pts[e_id + 1:]
-                mn1 = np.minimum(rem_pts[:, 0], rem_pts[:, 1])
-                mx1 = np.maximum(rem_pts[:, 0], rem_pts[:, 1])
-                gap = np.maximum(np.maximum(mn0 - mx1, mn1 - mx0), 0.0)
-                hits = np.nonzero(np.sum(gap * gap, axis=-1) <= query_radius * query_radius)[0]
-                for h_off in hits.tolist():
-                    other = e_id + 1 + h_off
-                    pair_key = e_id * num_edges + other
-                    if pair_key not in seen_ee:
-                        seen_ee.add(pair_key)
-                        ee_a_list.append(e_id)
-                        ee_b_list.append(other)
-            continue
         for cx in range(lx, hx + 1):
             for cy in range(ly, hy + 1):
                 for cz in range(lz, hz + 1):

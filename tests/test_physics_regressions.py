@@ -391,6 +391,29 @@ def test_pc2_point_cache_roundtrip() -> None:
     print("[v1.4] PC2 Point Cache write/read roundtrip OK")
 
 
+def test_numpy_dat_finds_oversized_edge_in_both_orders() -> None:
+    verts = np.array([
+        [-0.014, 0.001, 0], [0.014, 0.001, 0], [0, 0.02, 0],
+        [0, 0, -0.4], [0, 0, 0.4], [0.02, -0.02, 0],
+    ], dtype=np.float32)
+    faces = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int32)
+    edges = np.array([[0, 1], [3, 4]], dtype=np.int32)
+    empty_filter = np.empty(0, dtype=np.int64)
+    radius = 0.02
+    proposed = verts.copy()
+    proposed[:2, 1] -= 0.005
+
+    for order in (edges.copy(), edges[::-1].copy()):
+        pairs = detect_self_contacts_numpy(verts, faces, order, empty_filter, empty_filter, radius)
+        assert pairs.edge_a.tolist() == [0]
+        assert pairs.edge_b.tolist() == [1]
+        # Isolate EE truncation from the VT candidates for this crossing.
+        no_vt = np.empty(0, dtype=np.int32)
+        snap = ContactSnapshot(verts, ContactPairs(no_vt, no_vt, pairs.edge_a, pairs.edge_b))
+        projected, _ = dat_project_numpy(snap, proposed, verts, faces, order, radius)
+        assert float(projected[:2, 1].min()) > float(projected[3:5, 1].max())
+
+
 def test_ee_short_edge_crossing_and_dat_parity() -> None:
     native = get_native_backend()
     assert native is not None, "Native C99 library must be built"
@@ -441,6 +464,7 @@ def test_ee_short_edge_crossing_and_dat_parity() -> None:
 
 if __name__ == "__main__":
     test_collision_and_dat_c_vs_numpy_parity()
+    test_numpy_dat_finds_oversized_edge_in_both_orders()
     test_ee_short_edge_crossing_and_dat_parity()
     test_multilayer_cloth_non_crossing()
     test_stitching_pulls_panels_together()
