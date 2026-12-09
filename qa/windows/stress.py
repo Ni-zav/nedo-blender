@@ -32,6 +32,7 @@ META = {
     "addon": ".".join(map(str, nedo_sim.bl_info["version"])),
     "numpy": np.__version__,
     "background": bpy.app.background,
+    "viewport_renderer": os.environ.get("NEDO_QA_VIEWPORT_RENDERER"),
 }
 CASES = {
     "03-tears": 13,
@@ -166,11 +167,18 @@ def setup(case, backend):
             pin(cloth, list(range(7)))
         selected(cloth)
     elif case == "layered":
-        bpy.ops.nedo.create_demo(demo_type="MULTI_LAYER")
-        for obj in scene.objects:
-            smooth = obj.modifiers.get("NeDO_Smooth")
-            if smooth:
-                obj.modifiers.remove(smooth)
+        s.enable_self_collision = True
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=32, ring_count=16, radius=0.35,
+                                            location=(0, 0, 0.35))
+        bpy.context.object.name = "Sphere Collider"
+        bpy.context.object.nedo_obj.role = "COLLIDER"
+        bpy.ops.mesh.primitive_plane_add(size=3)
+        bpy.context.object.name = "Floor Collider"
+        bpy.context.object.nedo_obj.role = "COLLIDER"
+        lower = grid("Lower Cotton", 13, 1.1, 0.85)
+        upper = grid("Upper Silk", 13, 1.1, 0.89)
+        upper.nedo_obj.cloth_preset = "SILK"
+        selected(lower)
     elif case == "fast-collider":
         s.gravity = 0
         s.enable_joint_body_dat = True
@@ -449,6 +457,7 @@ def test(case, backend):
 
 def run():
     print("QA environment " + json.dumps(META), flush=True)
+    (OUT / ("background.started" if bpy.app.background else "viewport.started")).touch()
     nedo_sim.register()
     for case in os.environ.get("NEDO_QA_CASES", ",".join(CASES)).split(","):
         for backend in os.environ.get("NEDO_QA_BACKENDS", "AUTO,NUMPY").split(","):
