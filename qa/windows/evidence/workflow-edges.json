@@ -1,0 +1,198 @@
+{
+  "environment": {
+    "os": "Microsoft Windows Server 2025 Datacenter 10.0.26100 build 26100",
+    "cpu": "AMD EPYC 9V45 96-Core Processor",
+    "blender": "5.3.0",
+    "build_hash": "02f0899d78e3",
+    "addon": "1.6.0",
+    "numpy": "2.3.4",
+    "background": true,
+    "viewport_renderer": null
+  },
+  "results": [
+    {
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "case": "fresh-play",
+      "first_frame": 1,
+      "live_running": false,
+      "steps": 0,
+      "min_z": 1.0
+    },
+    {
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "case": "saved-live-mesh",
+      "first_frame": 1,
+      "original_min_z": 1.0,
+      "live_min_z": 0.46785685420036316,
+      "reopened_reset_min_z": 0.46785685420036316
+    },
+    {
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "case": "bake-after-live",
+      "mode": "POINT_CACHE",
+      "first_difference": {
+        "frame": 1,
+        "object": "Cloth",
+        "max_vertex_delta_m": 0.5321431159973145,
+        "expected_min_z": 1.0,
+        "actual_min_z": 0.46785685420036316
+      },
+      "baseline_frame_1_min_z": 1.0,
+      "baked_frame_1_min_z": 0.46785685420036316
+    },
+    {
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "case": "bake-after-live",
+      "mode": "SHAPE_KEYS",
+      "first_difference": {
+        "frame": 1,
+        "object": "Cloth",
+        "max_vertex_delta_m": 0.5321431159973145,
+        "expected_min_z": 1.0,
+        "actual_min_z": 0.46785685420036316
+      },
+      "baseline_frame_1_min_z": 1.0,
+      "baked_frame_1_min_z": 0.46785685420036316
+    },
+    {
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "case": "timeline-sync-open",
+      "first_frame": 2,
+      "registered_after_open": false,
+      "steps_after_open": 0,
+      "actual_min_z": 1.0,
+      "expected_min_z": 0.989439070224762
+    },
+    {
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "case": "timeline-sync-backward",
+      "first_frame": 9,
+      "steps_after_scrub": 10,
+      "first_difference": {
+        "frame": 9,
+        "object": "Cloth",
+        "max_vertex_delta_m": 0.28333669900894165,
+        "expected_min_z": 0.46785685420036316,
+        "actual_min_z": 0.18476082384586334
+      },
+      "forward_min_z": 0.46785685420036316,
+      "scrubbed_min_z": 0.18476082384586334
+    },
+    {
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "case": "bake-with-timeline-sync",
+      "mode": "POINT_CACHE",
+      "first_difference": {
+        "frame": 1,
+        "object": "Cloth",
+        "max_vertex_delta_m": 0.03782308101654053,
+        "expected_min_z": 1.0,
+        "actual_min_z": 0.9621769189834595
+      }
+    },
+    {
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "case": "bake-with-timeline-sync",
+      "mode": "SHAPE_KEYS",
+      "first_difference": {
+        "frame": 2,
+        "object": "Cloth",
+        "max_vertex_delta_m": 0.02727055549621582,
+        "expected_min_z": 0.989439070224762,
+        "actual_min_z": 0.9621769189834595
+      }
+    },
+    {
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "case": "fresh-play",
+      "first_frame": 1,
+      "live_running": false,
+      "steps": 0,
+      "min_z": 1.0
+    },
+    {
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "case": "saved-live-mesh",
+      "first_frame": 1,
+      "original_min_z": 1.0,
+      "live_min_z": 0.4683903753757477,
+      "reopened_reset_min_z": 0.4683903753757477
+    },
+    {
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "case": "bake-after-live",
+      "mode": "POINT_CACHE",
+      "first_difference": {
+        "frame": 1,
+        "object": "Cloth",
+        "max_vertex_delta_m": 0.5316096544265747,
+        "expected_min_z": 1.0,
+        "actual_min_z": 0.4683903753757477
+      },
+      "baseline_frame_1_min_z": 1.0,
+      "baked_frame_1_min_z": 0.4683903753757477
+    },
+    {
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "case": "bake-after-live",
+      "mode": "SHAPE_KEYS",
+      "first_difference": {
+        "frame": 1,
+        "object": "Cloth",
+        "max_vertex_delta_m": 0.5316096544265747,
+        "expected_min_z": 1.0,
+        "actual_min_z": 0.4683903753757477
+      },
+      "baseline_frame_1_min_z": 1.0,
+      "baked_frame_1_min_z": 0.4683903753757477
+    },
+    {
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "case": "timeline-sync-open",
+      "first_frame": 2,
+      "registered_after_open": false,
+      "steps_after_open": 0,
+      "actual_min_z": 1.0,
+      "expected_min_z": 0.9894393086433411
+    },
+    {
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "case": "timeline-sync-backward",
+      "first_frame": 9,
+      "steps_after_scrub": 10,
+      "first_difference": {
+        "frame": 9,
+        "object": "Cloth",
+        "max_vertex_delta_m": 0.2829861640930176,
+        "expected_min_z": 0.4683903753757477,
+        "actual_min_z": 0.1854042112827301
+      },
+      "forward_min_z": 0.4683903753757477,
+      "scrubbed_min_z": 0.1854042112827301
+    },
+    {
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "case": "bake-with-timeline-sync",
+      "mode": "POINT_CACHE",
+      "first_difference": {
+        "frame": 1,
+        "object": "Cloth",
+        "max_vertex_delta_m": 0.03780895471572876,
+        "expected_min_z": 1.0,
+        "actual_min_z": 0.9621910452842712
+      }
+    },
+    {
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "case": "bake-with-timeline-sync",
+      "mode": "SHAPE_KEYS",
+      "first_difference": {
+        "frame": 2,
+        "object": "Cloth",
+        "max_vertex_delta_m": 0.027257323265075684,
+        "expected_min_z": 0.9894393086433411,
+        "actual_min_z": 0.9621910452842712
+      }
+    }
+  ]
+}

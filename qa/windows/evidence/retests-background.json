@@ -1,0 +1,368 @@
+{
+  "environment": {
+    "os": "Microsoft Windows Server 2025 Datacenter 10.0.26100 build 26100",
+    "cpu": "AMD EPYC 9V45 96-Core Processor",
+    "blender": "5.3.0",
+    "build_hash": "02f0899d78e3",
+    "addon": "1.6.0",
+    "numpy": "2.3.4",
+    "background": true,
+    "viewport_renderer": null
+  },
+  "results": [
+    {
+      "case": "03-tears",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "Play Live",
+      "first_difference": null,
+      "range": [
+        10,
+        13
+      ],
+      "objects": {
+        "Cloth": 7
+      },
+      "median_live_ms": 2.72,
+      "max_live_ms": 4.04,
+      "detail_min": null,
+      "detail_max": null,
+      "first_play_stopped_before_step": true,
+      "backward_scrub_preserved_live_state": false
+    },
+    {
+      "case": "03-tears",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "Live source reopen",
+      "first_difference": null
+    },
+    {
+      "case": "03-tears",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "POINT_CACHE",
+      "range": [
+        10,
+        13
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null,
+      "baked_polygon_counts": {
+        "10": 2,
+        "11": 1,
+        "12": 1,
+        "13": 1
+      }
+    },
+    {
+      "case": "03-tears",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "SHAPE_KEYS",
+      "range": [
+        10,
+        13
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null,
+      "baked_polygon_counts": {
+        "10": 2,
+        "11": 1,
+        "12": 1,
+        "13": 1
+      }
+    },
+    {
+      "case": "03-tears",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "Play Live",
+      "first_difference": null,
+      "range": [
+        10,
+        13
+      ],
+      "objects": {
+        "Cloth": 7
+      },
+      "median_live_ms": 2.31,
+      "max_live_ms": 2.75,
+      "detail_min": null,
+      "detail_max": null,
+      "first_play_stopped_before_step": true,
+      "backward_scrub_preserved_live_state": false
+    },
+    {
+      "case": "03-tears",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "Live source reopen",
+      "first_difference": null
+    },
+    {
+      "case": "03-tears",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "POINT_CACHE",
+      "range": [
+        10,
+        13
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null,
+      "baked_polygon_counts": {
+        "10": 2,
+        "11": 1,
+        "12": 1,
+        "13": 1
+      }
+    },
+    {
+      "case": "03-tears",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "SHAPE_KEYS",
+      "range": [
+        10,
+        13
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null,
+      "baked_polygon_counts": {
+        "10": 2,
+        "11": 1,
+        "12": 1,
+        "13": 1
+      }
+    },
+    {
+      "case": "04-plane",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "Play Live",
+      "first_difference": null,
+      "range": [
+        1,
+        32
+      ],
+      "objects": {
+        "Soft Body": 8
+      },
+      "median_live_ms": 20.98,
+      "max_live_ms": 28.21,
+      "detail_min": -9.753275662660599e-06,
+      "detail_max": 1.9105924367904663,
+      "first_play_stopped_before_step": true,
+      "backward_scrub_preserved_live_state": true
+    },
+    {
+      "case": "04-plane",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "Live source reopen",
+      "first_difference": null
+    },
+    {
+      "case": "04-plane",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "POINT_CACHE",
+      "range": [
+        1,
+        32
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null
+    },
+    {
+      "case": "04-plane",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "SHAPE_KEYS",
+      "range": [
+        1,
+        32
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null
+    },
+    {
+      "case": "04-plane",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "Play Live",
+      "first_difference": null,
+      "range": [
+        1,
+        32
+      ],
+      "objects": {
+        "Soft Body": 8
+      },
+      "median_live_ms": 142.47,
+      "max_live_ms": 154.98,
+      "detail_min": 0.0,
+      "detail_max": 1.9105918407440186,
+      "first_play_stopped_before_step": true,
+      "backward_scrub_preserved_live_state": true
+    },
+    {
+      "case": "04-plane",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "Live source reopen",
+      "first_difference": null
+    },
+    {
+      "case": "04-plane",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "POINT_CACHE",
+      "range": [
+        1,
+        32
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null
+    },
+    {
+      "case": "04-plane",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "SHAPE_KEYS",
+      "range": [
+        1,
+        32
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null
+    },
+    {
+      "case": "04-cube",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "Play Live",
+      "first_difference": null,
+      "range": [
+        1,
+        32
+      ],
+      "objects": {
+        "Soft Body": 8
+      },
+      "median_live_ms": 20.82,
+      "max_live_ms": 25.77,
+      "detail_min": -2.1532701794058084e-05,
+      "detail_max": 1.9105924367904663,
+      "first_play_stopped_before_step": true,
+      "backward_scrub_preserved_live_state": true
+    },
+    {
+      "case": "04-cube",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "Live source reopen",
+      "first_difference": null
+    },
+    {
+      "case": "04-cube",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "POINT_CACHE",
+      "range": [
+        1,
+        32
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null
+    },
+    {
+      "case": "04-cube",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "SHAPE_KEYS",
+      "range": [
+        1,
+        32
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null
+    },
+    {
+      "case": "04-cube",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "Play Live",
+      "first_difference": null,
+      "range": [
+        1,
+        32
+      ],
+      "objects": {
+        "Soft Body": 8
+      },
+      "median_live_ms": 140.2,
+      "max_live_ms": 172.82,
+      "detail_min": 0.0,
+      "detail_max": 1.9105918407440186,
+      "first_play_stopped_before_step": true,
+      "backward_scrub_preserved_live_state": true
+    },
+    {
+      "case": "04-cube",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "Live source reopen",
+      "first_difference": null
+    },
+    {
+      "case": "04-cube",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "POINT_CACHE",
+      "range": [
+        1,
+        32
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null
+    },
+    {
+      "case": "04-cube",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "SHAPE_KEYS",
+      "range": [
+        1,
+        32
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null
+    }
+  ]
+}
