@@ -459,6 +459,8 @@ def test(case, backend):
         setup(case, backend)
         scene = bpy.context.scene
     measure = spatial_measurement(case)
+    modifier_names = {obj.name: {mod.name for mod in obj.modifiers}
+                      for obj in scene.objects if obj.type == "MESH"}
     start, end = scene.frame_start, scene.frame_end
     folder = OUT / f"{case}-{backend.lower()}"
     folder.mkdir(exist_ok=True)
@@ -474,6 +476,11 @@ def test(case, backend):
     if label != wanted:
         raise RuntimeError(f"Backend mismatch: expected {wanted}, got {label}")
     failed_live = live_checks(case, states, details, start, end)
+    movement = {
+        name: float(np.abs(sample[1] - states[start][name][1]).max(initial=0))
+        for name, sample in states[end].items()
+        if name in states[start] and sample[1].shape == states[start][name][1].shape
+    }
     emit({"case": case, "backend": label, "path": "Play Live", "first_difference": failed_live,
           "range": [start, end], "objects": {name: len(sample[1]) for name, sample in states[start].items()},
           "median_live_ms": round(statistics.median(timings), 2), "max_live_ms": round(max(timings), 2),
@@ -481,6 +488,7 @@ def test(case, backend):
           "detail_max": max(details.values()) if details else None,
           "first_play_stopped_before_step": first_start_stopped,
           "backward_scrub_preserved_live_state": live_rewind is not None,
+          "max_start_to_end_motion_m": movement,
           **spatial_report(case, measured_live)})
     reopen(source)
     if not bpy.app.background:
@@ -523,7 +531,12 @@ def test(case, backend):
             baked[frame] = sample_at(frame)
             if measure:
                 measured_bake[frame] = measure(baked[frame])
-        scrubbed = {f: sample_at(f) for f in range(end, start - 1, -1)}
+        scrubbed = {}
+        measured_scrub = {}
+        for frame in range(end, start - 1, -1):
+            scrubbed[frame] = sample_at(frame)
+            if measure:
+                measured_scrub[frame] = measure(scrubbed[frame])
         save(baked_file)
         reopen(baked_file)
         if not bpy.app.background:
@@ -541,7 +554,7 @@ def test(case, backend):
             if obj.type != "MESH":
                 continue
             lingering.extend(mod.name for mod in obj.modifiers if
-                             mod.name in ("NeDO_Cache", "NeDO_BakedTearMask", "NeDO_TearMask"))
+                             mod.name not in modifier_names.get(obj.name, set()))
             if obj.data.shape_keys:
                 lingering.extend(key.name for key in obj.data.shape_keys.key_blocks
                                  if key.name.startswith("NeDO_F"))
@@ -564,6 +577,7 @@ def test(case, backend):
             **spatial_report(case, measured_bake),
         }
         if measure:
+            record["scrubbed_spatial_result"] = spatial_report(case, measured_scrub)
             record["reopened_spatial_result"] = spatial_report(case, measured_reopen)
             record["rebaked_spatial_result"] = spatial_report(case, measured_rebake)
         if case == "03-tears":
