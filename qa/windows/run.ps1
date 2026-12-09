@@ -13,6 +13,7 @@ $script = 'qa/windows/stress.py'
 switch ($Phase) {
     'retests' { $env:NEDO_QA_CASES = '03-tears,04-plane,04-cube' }
     'stress' { $env:NEDO_QA_CASES = 'hard-pin,animated-attach,fast-collider,dense,layered' }
+    'layered-geometry' { $script = 'qa/windows/layered_geometry.py' }
     'edges' { $script = 'qa/windows/workflow_edges.py' }
     default { throw "Unknown phase $Phase" }
 }

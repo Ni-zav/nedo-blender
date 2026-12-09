@@ -2,7 +2,7 @@ name: NeDO Windows Blender QA
 
 on:
   push:
-    branches: ['qa/blender-53-windows-viewport-*']
+    branches: ['qa/blender-53-windows-layered-*']
 
 permissions:
   contents: read
@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [viewport]
+        mode: [background]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -35,34 +35,13 @@ jobs:
           if ($hash -ne '3ac567a63d59d9934f7b9213bfb27ba05760e1fb366f8f55c381573ec3eabfa8') { throw "Unexpected Blender SHA256 $hash" }
           tar.exe -xf $archive -C $env:RUNNER_TEMP
           if ($LASTEXITCODE -ne 0) { throw 'Blender extraction failed' }
-      - name: Retest issues 3 and 4
+      - name: Check evaluated and solver triangulations
         shell: pwsh
-        run: ./qa/windows/run.ps1 -Mode ${{ matrix.mode }} -Phase retests
-      - name: Upload retest evidence
+        run: ./qa/windows/run.ps1 -Mode background -Phase layered-geometry
+      - name: Upload layered geometry
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: nedo-blender-53-${{ matrix.mode }}-retests
-          path: qa-output/${{ matrix.mode }}-retests/
-          retention-days: 30
-      - name: Verify live startup and timeline workflow
-        if: matrix.mode == 'background'
-        shell: pwsh
-        run: ./qa/windows/run.ps1 -Mode background -Phase edges
-      - name: Upload timeline evidence
-        if: always() && matrix.mode == 'background'
-        uses: actions/upload-artifact@v4
-        with:
-          name: nedo-blender-53-background-edges
-          path: qa-output/background-edges/
-          retention-days: 30
-      - name: Stress pinned, attached, fast-collider, dense, and layered cloth
-        shell: pwsh
-        run: ./qa/windows/run.ps1 -Mode ${{ matrix.mode }} -Phase stress
-      - name: Upload stress evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: nedo-blender-53-${{ matrix.mode }}-stress
-          path: qa-output/${{ matrix.mode }}-stress/
+          name: nedo-blender-53-layered-geometry
+          path: qa-output/background-layered-geometry/
           retention-days: 30
