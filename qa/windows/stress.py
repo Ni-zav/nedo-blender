@@ -485,10 +485,17 @@ if __name__ == "__main__":
         runner = run()
 
         def advance():
-            try:
-                return next(runner)
-            except StopIteration:
-                bpy.ops.wm.quit_blender()
-                return None
+            wm = bpy.data.window_managers[0]
+            window = wm.windows[0] if wm.windows else None
+            if window is None:
+                return 0.02
+            view = next((area for area in window.screen.areas if area.type == "VIEW_3D"), None)
+            region = next((region for region in view.regions if region.type == "WINDOW"), None) if view else None
+            with bpy.context.temp_override(window=window, area=view, region=region):
+                try:
+                    return next(runner)
+                except StopIteration:
+                    bpy.ops.wm.quit_blender()
+                    return None
 
         bpy.app.timers.register(advance, first_interval=0.1, persistent=True)
