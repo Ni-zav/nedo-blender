@@ -25,22 +25,23 @@
 
 ## Verified Benchmarks
 
-### Apple M4 MacBook Air (macOS arm64)
+### Apple M4 MacBook Air (macOS arm64 — v1.5.0)
 
-Core solver timings (`dt = 1/240`, `5` NeDO iterations, `scripts/benchmark.py`; full report in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)):
+Core solver timings (`dt = 1/240`, `5` NeDO iterations, AC power, `scripts/benchmark.py`; full report in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)):
 
 | Scenario | Vertices | Triangles | Backend | Mean / Substep |
 |---|---:|---:|---|---:|
-| 1K Cloth (no self-col) | 1,024 | 1,922 | Native C99 + Accelerate + GCD | **6.14 ms** (vs 32.91 ms NumPy) |
-| 5K Cloth (no self-col) | 5,041 | 9,800 | Native C99 + Accelerate + GCD | **21.21 ms** (vs 157.63 ms NumPy) |
-| 10K Cloth (no self-col) | 10,000 | 19,602 | Native C99 + Accelerate + GCD | **48.49 ms** |
-| 25K Cloth (no self-col) | 24,964 | 49,298 | Native C99 + Accelerate + GCD | **124.88 ms** |
-| 50K Cloth (no self-col) | 50,176 | 99,458 | Native C99 + Accelerate + GCD | **238.21 ms** |
-| 2-Layer Cloth + Self-Col + DAT | 1,152 | 2,116 | Native C99 + Accelerate + GCD | **20.64 ms** |
+| 1K Cloth (no self-col) | 1,024 | 1,922 | Native C99 + Accelerate + GCD | **4.53 ms** (vs 16.68 ms NumPy BLAS) |
+| 5K Cloth (no self-col) | 5,041 | 9,800 | Native C99 + Accelerate + GCD | **14.08 ms** (vs 82.43 ms NumPy BLAS) |
+| 10K Cloth (no self-col) | 10,000 | 19,602 | Native C99 + Accelerate + GCD | **27.49 ms** |
+| 25K Cloth (no self-col) | 24,964 | 49,298 | Native C99 + Accelerate + GCD | **71.29 ms** |
+| 50K Cloth (no self-col) | 50,176 | 99,458 | Native C99 + Accelerate + GCD | **146.64 ms** |
+| 2-Layer Cloth + Self-Col + DAT | 1,152 | 2,116 | Native C99 + Accelerate + GCD | **12.45 ms** |
 
-In Blender 5.2.5 LTS headless integration tests on Apple M4 (including Blender BVH queries and mesh sync):
-- Single-layer Cloth Demo (`LIVE` quality, 4 substeps × 5 iters): **46.1 FPS**
-- Two-layer Cloth + Self-Collision + DAT (2 substeps × 4 iters): **33.1 FPS**
+In **Blender 5.3.0** headless integration tests on Apple M4 (including Blender BVH queries and mesh sync):
+- **841-vert Cloth Demo** (`LIVE` quality, `4 substeps × 5 iters`): **20.1 ms/frame (49.7 FPS)**
+- **841-vert Cloth Demo** (`4 substeps × 6 iters`): **22.4 ms/frame (44.6 FPS)** sync / **24.2 ms/frame (41.3 FPS)** async vs **71.0 ms/frame (14.1 FPS)** NumPy BLAS (**3.17× faster**)
+- **3,844-vert Cloth + Sphere/Floor** (`4 substeps × 6 iters`): **59.0 ms/frame (16.9 FPS)** sync / **60.5 ms/frame (16.5 FPS)** async vs **310.3 ms/frame (3.2 FPS)** NumPy BLAS (**5.26× faster**, bit-exact async parity `0.00e+00`)
 
 ### Windows x64 (AMD Ryzen 7 1700, 8C/16T — v1.5.0)
 

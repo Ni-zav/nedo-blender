@@ -1,26 +1,27 @@
 # NeDO Blender — Reproducible Benchmarks
 
-## 1. Apple M4 MacBook Air (macOS arm64)
+## 1. Apple M4 MacBook Air (macOS arm64 — v1.5.0)
 
-- **Hardware**: Apple M4 (arm64)
+- **Hardware**: Apple M4 (10-core: 4P + 6E, arm64, AC power, Low Power Mode off)
 - **OS**: macOS-27.2.1-arm64-arm-64bit-Mach-O
 - **Python / NumPy**: Python 3.13.18 / NumPy 2.5.5
-- **Command**: `uv run --with numpy python3 scripts/benchmark.py`
+- **Command**: `uv run --with numpy python3 scripts/benchmark.py --output-json benchmarks/results.json --no-write-md`
+- **Results JSON**: `benchmarks/results.json`
 - **Note**: Core solver substep benchmarks (`dt = 1/240`, `iterations = 5`), separated from Blender viewport/Eevee rendering overhead.
 
 | Case | Backend | Verts | Tris | Self-Col / DAT | Init (ms) | Mean (ms) | Median (ms) | P95 (ms) | Substeps/s | Max Stretch | Finite |
 |---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|:---:|
-| `1K_native` | Native C99 + Accelerate BLAS + GCD Multi-Core | 1,024 | 1,922 | OFF | 13.3 | **6.14** | 6.14 | 6.73 | 162.7 | 1.036 | Yes |
-| `1K_numpy` | NumPy (BLAS) | 1,024 | 1,922 | OFF | 10.5 | **32.91** | 32.88 | 33.44 | 30.4 | 1.015 | Yes |
-| `5K_native` | Native C99 + Accelerate BLAS + GCD Multi-Core | 5,041 | 9,800 | OFF | 52.1 | **21.21** | 21.18 | 21.55 | 47.1 | 1.032 | Yes |
-| `5K_numpy` | NumPy (BLAS) | 5,041 | 9,800 | OFF | 51.1 | **157.63** | 157.84 | 159.22 | 6.3 | 1.008 | Yes |
-| `10K_native` | Native C99 + Accelerate BLAS + GCD Multi-Core | 10,000 | 19,602 | OFF | 102.2 | **48.49** | 48.70 | 50.82 | 20.6 | 1.027 | Yes |
-| `25K_native` | Native C99 + Accelerate BLAS + GCD Multi-Core | 24,964 | 49,298 | OFF | 269.8 | **124.88** | 125.74 | 126.48 | 8.0 | 1.026 | Yes |
-| `50K_native` | Native C99 + Accelerate BLAS + GCD Multi-Core | 50,176 | 99,458 | OFF | 594.9 | **238.21** | 238.92 | 239.20 | 4.2 | 1.030 | Yes |
-| `1K_selfcol_dat` | Native C99 + Accelerate BLAS + GCD Multi-Core | 1,024 | 1,922 | ON + DAT | 20.7 | **10.78** | 9.08 | 17.65 | 92.8 | 1.017 | Yes |
-| `1K_selfcol_nodat` | Native C99 + Accelerate BLAS + GCD Multi-Core | 1,024 | 1,922 | ON (no DAT) | 19.4 | **15.52** | 14.14 | 19.18 | 64.4 | 1.015 | Yes |
-| `2layer_1K_dat` | Native C99 + Accelerate BLAS + GCD Multi-Core | 1,152 | 2,116 | ON + DAT | 21.1 | **20.64** | 17.82 | 33.43 | 48.5 | 1.014 | Yes |
-| `5K_sustained_60` | Native C99 + Accelerate BLAS + GCD Multi-Core | 5,041 | 9,800 | OFF | 51.8 | **21.14** | 21.03 | 22.15 | 47.3 | 3.870 | Yes |
+| `1K_native` | Native C99 + Accelerate BLAS + GCD Multi-Core | 1,024 | 1,922 | OFF | 6.1 | **4.53** | 4.47 | 5.01 | 220.6 | 1.036 | Yes |
+| `1K_numpy` | NumPy (BLAS) | 1,024 | 1,922 | OFF | 5.0 | **16.68** | 16.66 | 16.93 | 60.0 | 1.015 | Yes |
+| `5K_native` | Native C99 + Accelerate BLAS + GCD Multi-Core | 5,041 | 9,800 | OFF | 25.9 | **14.08** | 14.05 | 14.45 | 71.0 | 1.033 | Yes |
+| `5K_numpy` | NumPy (BLAS) | 5,041 | 9,800 | OFF | 26.0 | **82.43** | 82.36 | 82.76 | 12.1 | 1.008 | Yes |
+| `10K_native` | Native C99 + Accelerate BLAS + GCD Multi-Core | 10,000 | 19,602 | OFF | 51.5 | **27.49** | 27.46 | 27.92 | 36.4 | 1.028 | Yes |
+| `25K_native` | Native C99 + Accelerate BLAS + GCD Multi-Core | 24,964 | 49,298 | OFF | 138.7 | **71.29** | 71.54 | 71.97 | 14.0 | 1.026 | Yes |
+| `50K_native` | Native C99 + Accelerate BLAS + GCD Multi-Core | 50,176 | 99,458 | OFF | 299.1 | **146.64** | 145.77 | 148.64 | 6.8 | 1.030 | Yes |
+| `1K_selfcol_dat` | Native C99 + Accelerate BLAS + GCD Multi-Core | 1,024 | 1,922 | ON + DAT | 10.0 | **6.91** | 6.15 | 10.35 | 144.7 | 1.039 | Yes |
+| `1K_selfcol_nodat` | Native C99 + Accelerate BLAS + GCD Multi-Core | 1,024 | 1,922 | ON (no DAT) | 10.1 | **9.17** | 8.36 | 11.05 | 109.1 | 1.015 | Yes |
+| `2layer_1K_dat` | Native C99 + Accelerate BLAS + GCD Multi-Core | 1,152 | 2,116 | ON + DAT | 10.7 | **12.45** | 10.90 | 19.77 | 80.3 | 1.014 | Yes |
+| `5K_sustained_60` | Native C99 + Accelerate BLAS + GCD Multi-Core | 5,041 | 9,800 | OFF | 26.3 | **14.04** | 14.00 | 14.62 | 71.2 | 3.869 | Yes |
 
 ---
 
@@ -61,3 +62,20 @@ Measured in headless **Blender 5.2.5 LTS** on the same AMD Ryzen 7 1700 (includi
 | **3,844-vert Cloth + Sphere/Floor** (`4 substeps × 6 iters`, Self-Col ON + DAT) | 12,948.9 ms/frame *(~0.08 FPS)* | **2,188.4 ms/frame** *(0.46 FPS)* | **~5.9×** |
 
 In addition, v1.5.0 runs Live Playback and Modal Baking asynchronously on a background worker thread per substep so Blender's UI stays responsive even on dense scenes.
+
+---
+
+## 4. Blender 5.3.0 macOS ARM64 (Apple M4) Real-World Viewport Comparison
+
+Unlike Windows builds, official macOS Blender builds ship NumPy linked against Apple Accelerate BLAS (`has_blas: True`). Even against BLAS-accelerated NumPy, the v1.5.0 native C99 Accelerate + GCD dylib delivers substantial real-world frame speedups with negligible async overhead (`~1.5–1.8 ms/frame`):
+
+Measured in headless **Blender 5.3.0** on the same Apple M4 MacBook Air (AC power, Low Power Mode off; including BVH body colliders and mesh sync):
+
+| Scenario | Blender NumPy (Accelerate BLAS) | v1.5.0 Native Sync | v1.5.0 Native Async | Native Speedup |
+|---|---:|---:|---:|---:|
+| **841-vert Cloth Demo** (`4 substeps × 5 iters`, LIVE, Self-Col OFF) | — | **20.1 ms/frame** *(49.7 FPS)* | — | — |
+| **841-vert Cloth Demo** (`4 substeps × 6 iters`, Self-Col OFF) | 71.0 ms/frame *(14.1 FPS)* | **22.4 ms/frame** *(44.6 FPS)* | **24.2 ms/frame** *(41.3 FPS)* | **3.17×** |
+| **3,844-vert Cloth + Sphere/Floor** (`4 substeps × 6 iters`, Self-Col OFF) | 310.3 ms/frame *(3.2 FPS)* | **59.0 ms/frame** *(16.9 FPS)* | **60.5 ms/frame** *(16.5 FPS)* | **5.26×** |
+| **3,844-vert Cloth + Sphere/Floor** (`4 substeps × 6 iters`, Self-Col ON + DAT) | 1,390.6 ms/frame *(0.7 FPS)* | **1,181.5 ms/frame** *(0.8 FPS)* | **1,194.7 ms/frame** *(0.8 FPS)* | **1.18×** |
+
+Async vs. Sync vertex positions verified bit-exact (`max diff = 0.00e+00`) in `tests/test_async_and_diagnostics.py` under Blender 5.3.0.
