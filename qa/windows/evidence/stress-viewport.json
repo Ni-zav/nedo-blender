@@ -1,0 +1,552 @@
+{
+  "environment": {
+    "os": "Microsoft Windows Server 2025 Datacenter 10.0.26100 build 26100",
+    "cpu": "AMD EPYC 7763 64-Core Processor",
+    "blender": "5.3.0",
+    "build_hash": "02f0899d78e3",
+    "addon": "1.6.0",
+    "numpy": "2.3.4",
+    "background": false,
+    "viewport_renderer": "Mesa llvmpipe"
+  },
+  "results": [
+    {
+      "case": "hard-pin",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "Play Live",
+      "first_difference": null,
+      "range": [
+        1,
+        18
+      ],
+      "objects": {
+        "Cloth": 49
+      },
+      "median_live_ms": 340.32,
+      "max_live_ms": 365.09,
+      "detail_min": null,
+      "detail_max": null,
+      "first_play_stopped_before_step": true,
+      "backward_scrub_preserved_live_state": true
+    },
+    {
+      "case": "hard-pin",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "Live source reopen",
+      "first_difference": null
+    },
+    {
+      "case": "hard-pin",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "POINT_CACHE",
+      "range": [
+        1,
+        18
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null
+    },
+    {
+      "case": "hard-pin",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "SHAPE_KEYS",
+      "range": [
+        1,
+        18
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null
+    },
+    {
+      "case": "hard-pin",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "Play Live",
+      "first_difference": null,
+      "range": [
+        1,
+        18
+      ],
+      "objects": {
+        "Cloth": 49
+      },
+      "median_live_ms": 501.15,
+      "max_live_ms": 623.41,
+      "detail_min": null,
+      "detail_max": null,
+      "first_play_stopped_before_step": true,
+      "backward_scrub_preserved_live_state": true
+    },
+    {
+      "case": "hard-pin",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "Live source reopen",
+      "first_difference": null
+    },
+    {
+      "case": "hard-pin",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "POINT_CACHE",
+      "range": [
+        1,
+        18
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null
+    },
+    {
+      "case": "hard-pin",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "SHAPE_KEYS",
+      "range": [
+        1,
+        18
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null
+    },
+    {
+      "case": "animated-attach",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "Play Live",
+      "first_difference": null,
+      "range": [
+        1,
+        18
+      ],
+      "objects": {
+        "Cloth": 49
+      },
+      "median_live_ms": 235.79,
+      "max_live_ms": 251.2,
+      "detail_min": null,
+      "detail_max": null,
+      "first_play_stopped_before_step": true,
+      "backward_scrub_preserved_live_state": true
+    },
+    {
+      "case": "animated-attach",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "Live source reopen",
+      "first_difference": null
+    },
+    {
+      "case": "animated-attach",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "POINT_CACHE",
+      "range": [
+        1,
+        18
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null
+    },
+    {
+      "case": "animated-attach",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "SHAPE_KEYS",
+      "range": [
+        1,
+        18
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null
+    },
+    {
+      "case": "animated-attach",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "Play Live",
+      "first_difference": null,
+      "range": [
+        1,
+        18
+      ],
+      "objects": {
+        "Cloth": 49
+      },
+      "median_live_ms": 363.6,
+      "max_live_ms": 490.84,
+      "detail_min": null,
+      "detail_max": null,
+      "first_play_stopped_before_step": true,
+      "backward_scrub_preserved_live_state": true
+    },
+    {
+      "case": "animated-attach",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "Live source reopen",
+      "first_difference": null
+    },
+    {
+      "case": "animated-attach",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "POINT_CACHE",
+      "range": [
+        1,
+        18
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null
+    },
+    {
+      "case": "animated-attach",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "SHAPE_KEYS",
+      "range": [
+        1,
+        18
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null
+    },
+    {
+      "case": "fast-collider",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "Play Live",
+      "first_difference": {
+        "frame": 4,
+        "cloth_min_z": 0.00042528973426669836,
+        "cloth_max_z": 0.00949316006153822,
+        "collider_z": 0.2,
+        "sweep_per_frame_m": 0.4,
+        "sweep_m_s": 9.6
+      },
+      "range": [
+        1,
+        9
+      ],
+      "objects": {
+        "Cloth": 16
+      },
+      "median_live_ms": 245.92,
+      "max_live_ms": 266.95,
+      "detail_min": null,
+      "detail_max": null,
+      "first_play_stopped_before_step": true,
+      "backward_scrub_preserved_live_state": true
+    },
+    {
+      "case": "fast-collider",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "Live source reopen",
+      "first_difference": null
+    },
+    {
+      "case": "fast-collider",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "POINT_CACHE",
+      "range": [
+        1,
+        9
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null
+    },
+    {
+      "case": "fast-collider",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "SHAPE_KEYS",
+      "range": [
+        1,
+        9
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null
+    },
+    {
+      "case": "fast-collider",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "Play Live",
+      "first_difference": {
+        "frame": 4,
+        "cloth_min_z": 0.0004919693456031382,
+        "cloth_max_z": 0.008684055879712105,
+        "collider_z": 0.2,
+        "sweep_per_frame_m": 0.4,
+        "sweep_m_s": 9.6
+      },
+      "range": [
+        1,
+        9
+      ],
+      "objects": {
+        "Cloth": 16
+      },
+      "median_live_ms": 266.72,
+      "max_live_ms": 507.55,
+      "detail_min": null,
+      "detail_max": null,
+      "first_play_stopped_before_step": true,
+      "backward_scrub_preserved_live_state": true
+    },
+    {
+      "case": "fast-collider",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "Live source reopen",
+      "first_difference": null
+    },
+    {
+      "case": "fast-collider",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "POINT_CACHE",
+      "range": [
+        1,
+        9
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null
+    },
+    {
+      "case": "fast-collider",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "SHAPE_KEYS",
+      "range": [
+        1,
+        9
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null
+    },
+    {
+      "case": "dense",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "Play Live",
+      "first_difference": null,
+      "range": [
+        1,
+        18
+      ],
+      "objects": {
+        "Cloth": 4225
+      },
+      "median_live_ms": 397.13,
+      "max_live_ms": 442.85,
+      "detail_min": null,
+      "detail_max": null,
+      "first_play_stopped_before_step": true,
+      "backward_scrub_preserved_live_state": true
+    },
+    {
+      "case": "dense",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "Live source reopen",
+      "first_difference": null
+    },
+    {
+      "case": "dense",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "POINT_CACHE",
+      "range": [
+        1,
+        18
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null
+    },
+    {
+      "case": "dense",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "SHAPE_KEYS",
+      "range": [
+        1,
+        18
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null
+    },
+    {
+      "case": "dense",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "Play Live",
+      "first_difference": null,
+      "range": [
+        1,
+        18
+      ],
+      "objects": {
+        "Cloth": 4225
+      },
+      "median_live_ms": 4459.36,
+      "max_live_ms": 4996.05,
+      "detail_min": null,
+      "detail_max": null,
+      "first_play_stopped_before_step": true,
+      "backward_scrub_preserved_live_state": true
+    },
+    {
+      "case": "dense",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "Live source reopen",
+      "first_difference": null
+    },
+    {
+      "case": "dense",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "POINT_CACHE",
+      "range": [
+        1,
+        18
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null
+    },
+    {
+      "case": "dense",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "SHAPE_KEYS",
+      "range": [
+        1,
+        18
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null
+    },
+    {
+      "case": "layered",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "Play Live",
+      "first_difference": null,
+      "range": [
+        1,
+        28
+      ],
+      "objects": {
+        "Lower Cotton": 169,
+        "Upper Silk": 169
+      },
+      "median_live_ms": 360.64,
+      "max_live_ms": 607.67,
+      "detail_min": 0,
+      "detail_max": 0,
+      "first_play_stopped_before_step": true,
+      "backward_scrub_preserved_live_state": true
+    },
+    {
+      "case": "layered",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "Live source reopen",
+      "first_difference": null
+    },
+    {
+      "case": "layered",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "POINT_CACHE",
+      "range": [
+        1,
+        28
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null
+    },
+    {
+      "case": "layered",
+      "backend": "Native C99 + Win32 ThreadPool + AVX2/FMA GEMM",
+      "path": "SHAPE_KEYS",
+      "range": [
+        1,
+        28
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null
+    },
+    {
+      "case": "layered",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "Play Live",
+      "first_difference": null,
+      "range": [
+        1,
+        28
+      ],
+      "objects": {
+        "Lower Cotton": 169,
+        "Upper Silk": 169
+      },
+      "median_live_ms": 3192.54,
+      "max_live_ms": 8852.0,
+      "detail_min": 0,
+      "detail_max": 0,
+      "first_play_stopped_before_step": true,
+      "backward_scrub_preserved_live_state": true
+    },
+    {
+      "case": "layered",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "Live source reopen",
+      "first_difference": null
+    }
+  ],
+  "workflow_run": "https://github.com/Ni-zav/nedo-blender/actions/runs/48351138928",
+  "note": "The process reached its workflow time limit during the NumPy layered-cloth Point Cache verification. The two NumPy layered-cloth modal bakes ran in a follow-up workflow."
+}

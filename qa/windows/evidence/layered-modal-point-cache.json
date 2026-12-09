@@ -1,0 +1,56 @@
+{
+  "environment": {
+    "os": "Microsoft Windows Server 2025 Datacenter 10.0.26100 build 26100",
+    "cpu": "AMD EPYC 9V74 80-Core Processor",
+    "blender": "5.3.0",
+    "build_hash": "02f0899d78e3",
+    "addon": "1.6.0",
+    "numpy": "2.3.4",
+    "background": false,
+    "viewport_renderer": "Mesa llvmpipe"
+  },
+  "results": [
+    {
+      "case": "layered",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "Play Live",
+      "first_difference": null,
+      "range": [
+        1,
+        28
+      ],
+      "objects": {
+        "Lower Cotton": 169,
+        "Upper Silk": 169
+      },
+      "median_live_ms": 2248.95,
+      "max_live_ms": 5968.95,
+      "detail_min": 0,
+      "detail_max": 0,
+      "first_play_stopped_before_step": true,
+      "backward_scrub_preserved_live_state": true
+    },
+    {
+      "case": "layered",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "Live source reopen",
+      "first_difference": null
+    },
+    {
+      "case": "layered",
+      "backend": "NumPy (No BLAS \u2014 Slow)",
+      "path": "POINT_CACHE",
+      "range": [
+        1,
+        28
+      ],
+      "first_live_mismatch": null,
+      "first_backward_mismatch": null,
+      "first_reopen_mismatch": null,
+      "clear_mismatch": null,
+      "clear_lingering": [],
+      "first_rebake_mismatch": null
+    }
+  ],
+  "workflow_run": "https://github.com/Ni-zav/nedo-blender/actions/runs/48355567063"
+}

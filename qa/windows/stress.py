@@ -419,7 +419,7 @@ def test(case, backend):
     restarted = sample_at(start)
     emit({"case": case, "backend": label, "path": "Live source reopen",
           "first_difference": difference(states[start], restarted)})
-    for mode in ("POINT_CACHE", "SHAPE_KEYS"):
+    for mode in os.environ.get("NEDO_QA_BAKE_MODES", "POINT_CACHE,SHAPE_KEYS").split(","):
         reopen(source)
         if not bpy.app.background:
             yield 0.02
