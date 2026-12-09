@@ -18,6 +18,7 @@ switch ($Phase) {
         $env:NEDO_QA_CASES = 'layered'
         $env:NEDO_QA_BACKENDS = 'NUMPY'
     }
+    'viewport-edges' { $script = 'qa/windows/viewport_edges.py' }
     'edges' { $script = 'qa/windows/workflow_edges.py' }
     default { throw "Unknown phase $Phase" }
 }

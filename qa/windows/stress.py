@@ -14,7 +14,7 @@ import bpy
 import numpy as np
 from mathutils.bvhtree import BVHTree
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(os.environ.get("NEDO_QA_SOURCE_ROOT", Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(ROOT))
 import nedo_sim
 from nedo_sim.bridge import get_session
@@ -25,6 +25,8 @@ from nedo_sim.operators import _live_timer_callback
 OUT = Path(os.environ["NEDO_QA_OUT"]).resolve()
 OUT.mkdir(exist_ok=True, parents=True)
 META = {
+    "source_sha": os.environ.get("NEDO_QA_SOURCE_SHA"),
+    "architecture": platform.machine(),
     "os": os.environ.get("NEDO_QA_OS", platform.platform()),
     "cpu": os.environ.get("NEDO_QA_CPU", platform.machine()),
     "blender": bpy.app.version_string,
