@@ -18,7 +18,9 @@ jobs:
           python-version: '3.13'
       - uses: ilammy/msvc-dev-cmd@v1
       - name: Build Windows Native C99 kernel
-        run: python scripts/build_native.py
+        run: |
+          python -m pip install numpy
+          python scripts/build_native.py
       - name: Download Blender 5.3.0 x64
         shell: pwsh
         run: |

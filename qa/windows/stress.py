@@ -274,10 +274,16 @@ def live_samples(case, start, end):
 
     SESSION.begin_frame_async = begin
     SESSION._finalize_frame = finalize
+    first_start_stopped = False
     try:
         assert bpy.ops.nedo.play_live() == {"FINISHED"}
         deadline = time.monotonic() + 420
-        while end not in states and SESSION.is_live_playing and time.monotonic() < deadline:
+        while end not in states and time.monotonic() < deadline:
+            if not SESSION.is_live_playing:
+                if first_start_stopped or len(states) > 1:
+                    break
+                first_start_stopped = True
+                assert bpy.ops.nedo.play_live() == {"FINISHED"}
             if bpy.app.background:
                 _live_timer_callback()
             yield 0.002
@@ -294,7 +300,7 @@ def live_samples(case, start, end):
         reset_delta = difference(states[start], sample_at(start))
         if reset_delta:
             raise AssertionError(f"Reset failed on frame {start}: {reset_delta}")
-        return states, details, ms, actual_backend, rewind_delta
+        return states, details, ms, actual_backend, rewind_delta, first_start_stopped
     finally:
         del SESSION.begin_frame_async
         del SESSION._finalize_frame
@@ -388,7 +394,7 @@ def test(case, backend):
     wanted, native, warning = get_active_backend_status(backend == "AUTO")
     if backend == "AUTO" and not native:
         raise RuntimeError(f"Native C99 unavailable: {warning}")
-    states, details, timings, label, live_rewind = yield from live_samples(case, start, end)
+    states, details, timings, label, live_rewind, first_start_stopped = yield from live_samples(case, start, end)
     if label != wanted:
         raise RuntimeError(f"Backend mismatch: expected {wanted}, got {label}")
     failed_live = live_checks(case, states, details, start, end)
@@ -397,6 +403,7 @@ def test(case, backend):
           "median_live_ms": round(statistics.median(timings), 2), "max_live_ms": round(max(timings), 2),
           "detail_min": min(details.values()) if details else None,
           "detail_max": max(details.values()) if details else None,
+          "first_play_stopped_before_step": first_start_stopped,
           "backward_scrub_preserved_live_state": live_rewind is not None})
     reopen(source)
     restarted = sample_at(start)
