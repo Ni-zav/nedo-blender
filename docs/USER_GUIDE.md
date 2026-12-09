@@ -5,7 +5,7 @@
 Everything you need for 90% of simulations is right at the top of the **NeDO** sidebar (`N` key in 3D Viewport):
 
 1. **Selected Object Roles**:
-   - **Cloth**: Simulates any quad or triangle mesh as a flexible fabric/garment. Your original quad topology is preserved (triangulation happens virtually).
+   - **Cloth**: Simulates any quad or triangle mesh as a flexible fabric/garment. With Penetration-Free DAT and either Self-Collision or Joint Body DAT enabled, evaluated quads use the solver's rest diagonals during preview and after baking. The editable mesh retains its quad faces.
    - **Soft Body**: Automatically wraps any mesh in a volumetric tetrahedral cage with barycentric skinning and simulates 3D Stable Neo-Hookean elasticity.
    - **Collider**: Marks any static, keyframed, or armature-deformed mesh as a collision surface with friction.
    - **`×` (Remove)**: Removes the object from NeDO simulation.

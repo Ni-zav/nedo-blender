@@ -5,7 +5,7 @@ import bpy
 from bpy.props import EnumProperty
 
 from .bridge import get_session
-from .bridge.blender_mesh import remove_baked_tear_mask
+from .bridge.blender_mesh import remove_baked_tear_mask, remove_collision_triangulation
 from .bridge.point_cache import remove_mesh_cache_modifier
 from .core.native_bridge import compile_native_library, get_native_backend
 
@@ -305,6 +305,8 @@ class NEDO_OT_clear_bake(bpy.types.Operator):
             if remove_mesh_cache_modifier(obj):
                 removed += 1
             if remove_baked_tear_mask(obj):
+                removed += 1
+            if remove_collision_triangulation(obj, baked=True):
                 removed += 1
             if obj.data.shape_keys:
                 for kb in list(obj.data.shape_keys.key_blocks):

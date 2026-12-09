@@ -36,9 +36,12 @@ from .blender_mesh import (
     extract_softbody_from_object,
     extract_softbody_pin_node_indices,
     extract_tri_to_poly,
+    mark_baked_collision_triangulation,
     positions_to_local_z_up,
     remove_baked_tear_mask,
+    remove_collision_triangulation,
     restore_preview_rest,
+    set_collision_triangulation,
     store_preview_rest,
     sync_torn_faces_to_object,
     torn_polygon_mask,
@@ -277,6 +280,12 @@ class SimulationSession:
                 tri_poly = None
 
             cfg = self._build_config(scene, obj)
+            if o_props.role == "CLOTH" and (self.is_baking or not self._is_baked(obj)):
+                if cfg.enable_dat and (cfg.enable_self_collision or cfg.enable_joint_body_dat):
+                    set_collision_triangulation(obj)
+                else:
+                    remove_collision_triangulation(obj)
+                    remove_collision_triangulation(obj, baked=True)
             solver = NedoSolver(model, net, cfg)
             state = solver.create_state()
             pin_binding = PinBinding.build(obj, model, pin_idx, depsgraph=depsgraph)
@@ -312,7 +321,10 @@ class SimulationSession:
         if restore_meshes:
             restored = set()
             for obj in scene.objects:
-                if obj.type == "MESH" and restore_preview_rest(obj.data):
+                if obj.type != "MESH":
+                    continue
+                remove_collision_triangulation(obj)
+                if restore_preview_rest(obj.data):
                     restored.add(obj.data.as_pointer())
                     clear_torn_faces_on_object(obj)
             if self._scene_id == scene.as_pointer():
@@ -803,6 +815,11 @@ class SimulationSession:
             for writer in bake_ctx.writers.values():
                 writer.close()
 
+            if bake_ctx.frames_baked > 0:
+                for name in bake_ctx.obj_names:
+                    obj = scene.objects.get(name)
+                    if obj is not None:
+                        mark_baked_collision_triangulation(obj)
             self.reset(scene, restore_meshes=restore)
 
             if bake_ctx.mode == "POINT_CACHE" and bake_ctx.frames_baked > 0:
