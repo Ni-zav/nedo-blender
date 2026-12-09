@@ -1,0 +1,50 @@
+name: NeDO Windows Blender QA
+
+on:
+  push:
+    branches: ['qa/blender-53-windows-*']
+
+permissions:
+  contents: read
+
+jobs:
+  blender-qa:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Build Windows Native C99 kernel
+        run: python scripts/build_native.py
+      - name: Download Blender 5.3.0 x64
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'blender-5.3.0-windows-x64.zip'
+          curl.exe --fail --location --retry 3 --silent --show-error -o $archive https://download.blender.org/release/Blender5.3/blender-5.3.0-windows-x64.zip
+          if ($LASTEXITCODE -ne 0) { throw 'Blender download failed' }
+          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash
+          if ($hash -ne '3ac567a63d59d9934f7b9213bfb27ba05760e1fb366f8f55c381573ec3eabfa8') { throw "Unexpected Blender SHA256 $hash" }
+          tar.exe -xf $archive -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw 'Blender extraction failed' }
+      - name: Retest issues 3 and 4, then run the stress matrix
+        shell: pwsh
+        run: |
+          $blender = Join-Path $env:RUNNER_TEMP 'blender-5.3.0-windows-x64\blender.exe'
+          $description = Get-CimInstance -ClassName Win32_OperatingSystem
+          $env:NEDO_QA_OS = "$($description.Caption) $($description.Version) build $($description.BuildNumber)"
+          $env:NEDO_QA_CPU = (Get-CimInstance -ClassName Win32_Processor).Name
+          $env:NEDO_QA_OUT = Join-Path $PWD 'qa-output'
+          $env:NEDO_QA_BLENDER = $blender
+          New-Item -ItemType Directory $env:NEDO_QA_OUT -Force | Out-Null
+          & $blender --background --factory-startup --python-exit-code 2 --python qa/windows/stress.py 2>&1 | Tee-Object 'qa-output\background.log'
+          if ($LASTEXITCODE -ne 0) { throw "Blender exited $LASTEXITCODE" }
+      - name: Upload QA evidence and scenes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nedo-blender-53-windows-qa
+          path: qa-output/
+          retention-days: 30
