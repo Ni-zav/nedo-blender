@@ -206,8 +206,10 @@ def detect_self_contacts_numpy(
 
     # EE candidates: hash edges into cells
     e_pts = positions[edges]
-    e_lo = np.floor((e_pts.min(axis=1) - query_radius * 0.5) * inv_cell).astype(np.int64)
-    e_hi = np.floor((e_pts.max(axis=1) + query_radius * 0.5) * inv_cell).astype(np.int64)
+    edge_min = e_pts.min(axis=1)
+    edge_max = e_pts.max(axis=1)
+    e_lo = np.floor((edge_min - query_radius * 0.5) * inv_cell).astype(np.int64)
+    e_hi = np.floor((edge_max + query_radius * 0.5) * inv_cell).astype(np.int64)
 
     cell_edges: dict[tuple[int, int, int], list[int]] = {}
     ee_a_list: list[int] = []
@@ -215,9 +217,8 @@ def detect_self_contacts_numpy(
     seen_ee: set[int] = set()
     num_edges = len(edges)
 
-    oversized = np.prod(e_hi - e_lo + 1, axis=1) > 27
-    edge_min = e_pts.min(axis=1)
-    edge_max = e_pts.max(axis=1)
+    # Caps preserve the 27-cell cutoff without overflowing a huge AABB's volume.
+    oversized = np.prod(np.minimum(e_hi - e_lo + 1, 28), axis=1) > 27
     edge_ids = np.arange(num_edges)
 
     for e_id in range(num_edges):
