@@ -30,7 +30,7 @@ if ($Mode -eq 'background') {
 }
 
 function Start-Viewport {
-    $launch = Start-Process -FilePath $blender -ArgumentList "--factory-startup --noaudio --python-exit-code 2 --python $script" -PassThru -RedirectStandardOutput $log -RedirectStandardError $stderr
+    $launch = Start-Process -FilePath $blender -ArgumentList "--factory-startup --noaudio --window-geometry 20 20 720 420 --python-exit-code 2 --python $script" -PassThru -RedirectStandardOutput $log -RedirectStandardError $stderr
     $started = Join-Path $env:NEDO_QA_OUT 'viewport.started'
     for ($n = 0; $n -lt 40; $n++) {
         if ($launch.HasExited -or (Test-Path $started)) { break }

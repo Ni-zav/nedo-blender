@@ -414,11 +414,15 @@ def test(case, backend):
           "first_play_stopped_before_step": first_start_stopped,
           "backward_scrub_preserved_live_state": live_rewind is not None})
     reopen(source)
+    if not bpy.app.background:
+        yield 0.02
     restarted = sample_at(start)
     emit({"case": case, "backend": label, "path": "Live source reopen",
           "first_difference": difference(states[start], restarted)})
     for mode in ("POINT_CACHE", "SHAPE_KEYS"):
         reopen(source)
+        if not bpy.app.background:
+            yield 0.02
         baked_file = folder / f"{mode.lower()}.blend"
         save(baked_file)
         bpy.context.scene.nedo_scene.bake_mode = mode
@@ -427,6 +431,8 @@ def test(case, backend):
         scrubbed = {f: sample_at(f) for f in range(end, start - 1, -1)}
         save(baked_file)
         reopen(baked_file)
+        if not bpy.app.background:
+            yield 0.02
         reopened = {f: sample_at(f) for f in range(end, start - 1, -1)}
         assert bpy.ops.nedo.clear_bake() == {"FINISHED"}
         cleared = sample_at(start)
@@ -479,10 +485,17 @@ if __name__ == "__main__":
         runner = run()
 
         def advance():
-            try:
-                return next(runner)
-            except StopIteration:
-                bpy.ops.wm.quit_blender()
-                return None
+            wm = bpy.data.window_managers[0]
+            window = wm.windows[0] if wm.windows else None
+            if window is None:
+                return 0.02
+            view = next((area for area in window.screen.areas if area.type == "VIEW_3D"), None)
+            region = next((region for region in view.regions if region.type == "WINDOW"), None) if view else None
+            with bpy.context.temp_override(window=window, area=view, region=region):
+                try:
+                    return next(runner)
+                except StopIteration:
+                    bpy.ops.wm.quit_blender()
+                    return None
 
         bpy.app.timers.register(advance, first_interval=0.1, persistent=True)
