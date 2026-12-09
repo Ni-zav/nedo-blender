@@ -34,6 +34,10 @@ switch -Regex ($Phase) {
         $env:NEDO_QA_CASES = 'layered'
         $env:NEDO_QA_BACKENDS = 'NUMPY'
     }
+    '^pin-lifecycle$' {
+        $env:NEDO_QA_PIN_LIFECYCLE = '1'
+        $script = 'qa/windows/viewport_edges.py'
+    }
     '^viewport-edges$' { $script = 'qa/windows/viewport_edges.py' }
     '^edges$' { $script = 'qa/windows/workflow_edges.py' }
     default { throw "Unknown phase $Phase" }

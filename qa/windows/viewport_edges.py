@@ -1,7 +1,7 @@
 """Measure the issue #6–11 workflows with their filed fixtures in a real viewport."""
 from __future__ import annotations
 
-import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -56,7 +56,7 @@ def ensure_timeline_handler():
     return True
 
 
-def bake(directory, mode, path, sync_enabled):
+def bake(directory, mode, path, sync_enabled, *, keep_sync=False):
     directory.mkdir(exist_ok=True)
     scene = bpy.context.scene
     props = scene.nedo_scene
@@ -68,7 +68,8 @@ def bake(directory, mode, path, sync_enabled):
         yield from qa.bake()
     else:
         assert bpy.ops.nedo.bake_timeline("EXEC_DEFAULT") == {"FINISHED"}
-    props.sync_timeline = False
+    if not keep_sync:
+        props.sync_timeline = False
     return {frame: qa.sample_at(frame) for frame in frames}
 
 
@@ -149,14 +150,71 @@ def test(backend):
                    actual_min_z=[minimum_z(actual[f]) for f in (1, 2)])
 
 
+def check_lifecycle(backend):
+    label, native, warning = qa.get_active_backend_status(backend == "AUTO")
+    assert backend != "AUTO" or native, warning
+    root = qa.OUT / backend.lower()
+    root.mkdir(exist_ok=True)
+    for issue, source, sync_enabled in ((7, pinned, False), (11, sync, True)):
+        for path in ("sync", "modal"):
+            for mode in ("POINT_CACHE", "SHAPE_KEYS"):
+                trial = root / f"issue-{issue}-{path}-{mode.lower()}"
+                trial.mkdir(exist_ok=True)
+                yield from open_file(source, backend)
+                rest = qa.sample_at(1)
+                control = yield from bake(trial / "control-cache", mode, path, False)
+
+                yield from open_file(source, backend)
+                if issue == 7:
+                    yield from play_eight()
+                actual = yield from bake(trial / "baked-cache", mode, path, sync_enabled, keep_sync=True)
+                assert session.last_backend == label
+                assert bpy.context.scene.nedo_scene.sync_timeline == sync_enabled
+                steps_before_scrub = session.total_steps
+                scrubbed = {f: qa.sample_at(f) for f in (2, 1)}
+                scrub_steps = session.total_steps - steps_before_scrub
+                baked_file = trial / "baked.blend"
+                qa.save(baked_file)
+
+                yield from open_file(baked_file, backend)
+                assert bpy.context.scene.nedo_scene.sync_timeline == sync_enabled
+                steps_before_reopen_scrub = session.total_steps
+                reopened = {f: qa.sample_at(f) for f in (2, 1)}
+                reopen_steps = session.total_steps - steps_before_reopen_scrub
+                assert bpy.ops.nedo.clear_bake() == {"FINISHED"}
+                cleared = qa.sample_at(1)
+                cloth = bpy.context.scene.objects["Cloth"]
+                lingering = [mod.name for mod in cloth.modifiers if mod.name.startswith("NeDO_")]
+                keys = cloth.data.shape_keys
+                if keys:
+                    lingering.extend(key.name for key in keys.key_blocks if key.name.startswith("NeDO_F"))
+
+                rebaked = yield from bake(trial / "rebaked-cache", mode, path, sync_enabled, keep_sync=True)
+                assert session.last_backend == label
+                assert bpy.context.scene.nedo_scene.sync_timeline == sync_enabled
+                qa.emit({"issue": issue, "backend": label, "path": path, "mode": mode,
+                         "sync_remained_enabled": sync_enabled,
+                         "first_bake_mismatch": qa.first_diff(control, actual),
+                         "first_backward_mismatch": qa.first_diff({f: control[f] for f in (1, 2)}, scrubbed),
+                         "first_reopen_mismatch": qa.first_diff({f: control[f] for f in (1, 2)}, reopened),
+                         "clear_mismatch": qa.difference(rest, cleared),
+                         "clear_lingering": lingering,
+                         "first_rebake_mismatch": qa.first_diff(control, rebaked),
+                         "steps_added_by_baked_scrub": scrub_steps,
+                         "steps_added_by_reopened_baked_scrub": reopen_steps,
+                         "baked_min_z": [minimum_z(actual[f]) for f in (1, 2)],
+                         "rebaked_min_z": [minimum_z(rebaked[f]) for f in (1, 2)]})
+
+
 def run():
     (qa.OUT / "viewport.started").touch()
     assert not bpy.app.background
     assert bpy.app.version_string == "5.3.0" and bpy.app.build_hash == b"02f0899d78e3"
     assert qa.np.__version__ == "2.3.4" and qa.META["architecture"] == "AMD64"
     qa.nedo_sim.register()
+    check = check_lifecycle if os.environ.get("NEDO_QA_PIN_LIFECYCLE") == "1" else test
     for backend in ("AUTO", "NUMPY"):
-        yield from test(backend)
+        yield from check(backend)
     (qa.OUT / "viewport.done").touch()
 
 

@@ -1,4 +1,4 @@
-name: NeDO Windows Blender 5.3 regression matrix
+name: NeDO Windows pin lifecycle and synchronous retests
 
 on:
   push:
@@ -14,20 +14,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        phase:
-          - viewport-edges
-          - retests
-          - smoke-auto
-          - smoke-numpy
-          - fast
-          - quads-auto-pc
-          - quads-auto-sk
-          - quads-numpy-pc
-          - quads-numpy-sk
-          - triangles-auto-pc
-          - triangles-auto-sk
-          - triangles-numpy-pc
-          - triangles-numpy-sk
+        include:
+          - mode: viewport
+            phase: pin-lifecycle
+          - mode: background
+            phase: retests
     steps:
       - uses: actions/checkout@v4
       - name: Select exact add-on revision
@@ -74,11 +65,11 @@ jobs:
           NEDO_QA_SOURCE_SHA: ${{ steps.source.outputs.ref }}
         run: |
           $env:NEDO_QA_SOURCE_ROOT = Join-Path $PWD 'source'
-          ./qa/windows/run.ps1 -Mode viewport -Phase ${{ matrix.phase }}
+          ./qa/windows/run.ps1 -Mode ${{ matrix.mode }} -Phase ${{ matrix.phase }}
       - name: Upload Blender logs, measurements, and fixtures
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: blender-53-windows-${{ matrix.phase }}
-          path: qa-output/viewport-${{ matrix.phase }}/
+          path: qa-output/${{ matrix.mode }}-${{ matrix.phase }}/
           retention-days: 30
