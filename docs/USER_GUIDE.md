@@ -17,8 +17,8 @@ Everything you need for 90% of simulations is right at the top of the **NeDO** s
 4. **Simulate**:
    - **Play Live**: Non-blocking, real-time interactive simulation right in the viewport (runs solver substeps in a background worker thread so the UI stays responsive). You can move colliders or pinned cloth while it runs!
    - **Step 1 Frame (`▶|`)**: Advance one frame at a time.
-   - **Reset (`↺`)**: Stop live playback and restore all meshes to their rest positions.
-   - **Bake Timeline**: Simulates `Start..End` asynchronously with interactive progress feedback (`ESC` to cancel immediately) and writes either a compact **Point Cache (`.pc2`)** with a non-destructive `NeDO_Cache` modifier (`MESH_CACHE`) or classic animated **Shape Keys** (`NeDO_F0001`, ...). Both modes preserve cloth tears with a Geometry Nodes modifier saved in the `.blend` file. **Clear Bake** also removes the baked tear mask.
+   - **Reset (`↺`)**: Stop live playback and restore all meshes to their rest positions. A `.blend` saved during a preview includes the rest positions so you can reset after reopening.
+   - **Bake Timeline**: Starts from rest and simulates `Start..End` asynchronously with interactive progress feedback (`ESC` to cancel immediately). It writes either a compact **Point Cache (`.pc2`)** with a non-destructive `NeDO_Cache` modifier (`MESH_CACHE`) or classic animated **Shape Keys** (`NeDO_F0001`, ...). Both modes preserve cloth tears with a Geometry Nodes modifier saved in the `.blend` file. **Clear Bake** also removes the baked tear mask.
    - **Demo Buttons**: One-click **Cloth**, **2-Layer**, and **Soft Body** test scenes.
 
 ---
@@ -34,7 +34,7 @@ Click **`▸ Advanced`** to unlock full solver control:
 - **Vertex Group Maps**: Paint `Stiffness Map`, `Density Map`, and `Bending Map` Vertex Groups to vary stiffness, mass, or bending rigidity smoothly across a garment or soft body.
 
 ### 2. Physics & Wind
-- **Sync with Timeline**: Steps NeDO automatically when scrubbing/playing Blender's timeline (resets on `frame_start`).
+- **Sync with Timeline**: Simulates unbaked objects as the timeline moves. Forward jumps simulate each skipped frame. Backward seeks replay from rest at the scene start through the requested frame. Bake Timeline controls its own stepping in both bake modes.
 - **Substeps / Frame**: Higher substeps reduce `dt` for stiffer materials or fast motion (4 is a great default).
 - **Gravity (m/s²)** & **Air Damping**: Standard gravity and exponential velocity damping.
 - **Wind Strength & Direction**: Aerodynamic wind pressure projected onto cloth face normals.
