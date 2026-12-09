@@ -14,12 +14,14 @@ switch -Regex ($Phase) {
     '^fast$' {
         $env:NEDO_QA_CASES = 'fast-collider'
         $env:NEDO_QA_SYNC_BAKE = '1'
+        $env:NEDO_QA_STEP_ONCE = '1'
     }
     '^(quads|triangles)-(auto|numpy)-(pc|sk)$' {
         $env:NEDO_QA_CASES = $Matches[1]
         $env:NEDO_QA_BACKENDS = $Matches[2].ToUpper()
         $env:NEDO_QA_BAKE_MODES = if ($Matches[3] -eq 'pc') { 'POINT_CACHE' } else { 'SHAPE_KEYS' }
-        if ($Matches[3] -eq 'sk') { $env:NEDO_QA_SYNC_BAKE = '1' }
+        $env:NEDO_QA_SYNC_BAKE = '1'
+        if ($Matches[3] -eq 'sk') { $env:NEDO_QA_STEP_ONCE = '1' }
     }
     '^smoke-(auto|numpy)$' {
         $env:NEDO_QA_CASES = 'hard-pin,animated-attach,dense'

@@ -470,6 +470,24 @@ def test(case, backend):
     wanted, native, warning = get_active_backend_status(backend == "AUTO")
     if backend == "AUTO" and not native:
         raise RuntimeError(f"Native C99 unavailable: {warning}")
+    stepped = {}
+    if measure and os.environ.get("NEDO_QA_STEP_ONCE") == "1":
+        assert not bpy.context.scene.nedo_scene.sync_timeline
+        stepped[start] = sample_at(start)
+        metrics = {start: measure(stepped[start])}
+        for frame in range(start + 1, end + 1):
+            bpy.context.scene.frame_set(frame)
+            assert bpy.ops.nedo.step_once() == {"FINISHED"}
+            assert SESSION.last_backend == wanted
+            stepped[frame] = snapshot()
+            metrics[frame] = measure(stepped[frame])
+        assert SESSION.total_steps == end - start
+        emit({"case": case, "backend": wanted, "path": "Step 1 Frame",
+              "range": [start, end], "solver_steps": SESSION.total_steps,
+              **spatial_report(case, metrics)})
+        reopen(source)
+        if not bpy.app.background:
+            yield 0.04
     states, details, timings, label, live_rewind, first_start_stopped, measured_live = (
         yield from live_samples(case, start, end, measure)
     )
@@ -490,6 +508,9 @@ def test(case, backend):
           "backward_scrub_preserved_live_state": live_rewind is not None,
           "max_start_to_end_motion_m": movement,
           **spatial_report(case, measured_live)})
+    if stepped:
+        emit({"case": case, "backend": label, "path": "Step 1 Frame / Play Live parity",
+              "range": [start, end], "first_difference": first_diff(states, stepped)})
     reopen(source)
     if not bpy.app.background:
         yield 0.02
