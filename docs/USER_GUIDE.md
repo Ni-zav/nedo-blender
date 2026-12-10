@@ -58,7 +58,6 @@ Click **`▸ Advanced`** to unlock full solver control:
 - **Initialization**: `Adaptive` (NeDO default), `Inertial`, or `Gravity`.
 - **Compute Backend**: `Auto (Native C99 + BLAS)` or `Pure NumPy`.
 - **Custom Weights (`.npz`)**: Load non-executable `.npz` weight files verified with `allow_pickle=False`. Convert upstream `.pt` checkpoints offline via `python3 scripts/convert_weights.py`.
-- **Compile Native Accelerator**: One-click local compilation of `nedo_core.c` if running on a new OS/architecture.
 
 ### 6. Live Diagnostics
-Displays the active compute engine (`Native C99 ...` or `NumPy (No BLAS — Slow)` warning if the native binary is missing), session readiness, per-frame milliseconds, effective FPS, vertex/triangle/tet counts, and maximum edge stretch ratio.
+Displays the active compute engine (`Native C99 ...` or `NumPy (No BLAS — Slow)` warning if the native accelerator wheel is unavailable), session readiness, per-frame milliseconds, effective FPS, vertex/triangle/tet counts, and maximum edge stretch ratio.

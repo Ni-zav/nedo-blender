@@ -4,7 +4,7 @@ from __future__ import annotations
 bl_info = {
     "name": "NeDO Neural Physics",
     "author": "NeDO Blender Integration (based on Zhou et al. / NVIDIA & DUT)",
-    "version": (1, 6, 1),
+    "version": (1, 6, 2),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar (N) > NeDO",
     "description": "Fast, penetration-free neural cloth & volumetric soft-body simulator (113K-param NeDO)",
@@ -39,9 +39,6 @@ if _HAS_BPY:
                 err = get_native_load_error()
                 if err:
                     box.label(text=err, icon="INFO")
-                if warn:
-                    box.label(text="Install GitHub Release ZIP (nedo_sim-*.zip) or compile native C99 below.", icon="INFO")
-            box.operator("nedo.build_native", text="Compile / Rebuild Native C99 Accelerator", icon="PLAY")
 
     @persistent
     def _on_load_pre(_dummy):

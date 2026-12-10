@@ -250,8 +250,7 @@ class VIEW3D_PT_nedo_main(bpy.types.Panel):
             col.prop(s_props, "weights_path")
             native = get_native_backend()
             if native is None:
-                col.separator()
-                col.operator("nedo.build_native", icon="PREFERENCES")
+                col.label(text="Native accelerator unavailable", icon="INFO")
             else:
                 col.label(text=f"Native: {native.name}", icon="CHECKMARK")
 
