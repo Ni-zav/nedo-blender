@@ -206,8 +206,10 @@ def detect_self_contacts_numpy(
 
     # EE candidates: hash edges into cells
     e_pts = positions[edges]
-    e_lo = np.floor((e_pts.min(axis=1) - query_radius * 0.5) * inv_cell).astype(np.int64)
-    e_hi = np.floor((e_pts.max(axis=1) + query_radius * 0.5) * inv_cell).astype(np.int64)
+    edge_min = e_pts.min(axis=1)
+    edge_max = e_pts.max(axis=1)
+    e_lo = np.floor((edge_min - query_radius * 0.5) * inv_cell).astype(np.int64)
+    e_hi = np.floor((edge_max + query_radius * 0.5) * inv_cell).astype(np.int64)
 
     cell_edges: dict[tuple[int, int, int], list[int]] = {}
     ee_a_list: list[int] = []
@@ -215,27 +217,22 @@ def detect_self_contacts_numpy(
     seen_ee: set[int] = set()
     num_edges = len(edges)
 
+    # Caps preserve the 27-cell cutoff without overflowing a huge AABB's volume.
+    oversized = np.prod(np.minimum(e_hi - e_lo + 1, 28), axis=1) > 27
+    edge_ids = np.arange(num_edges)
+
     for e_id in range(num_edges):
+        if oversized[e_id]:
+            # Oversized edges never enter the hash. Query every regular edge
+            # and subsequent oversized edges so the result is independent of order.
+            gap = np.maximum(np.maximum(edge_min[e_id] - edge_max, edge_min - edge_max[e_id]), 0.0)
+            in_range = np.sum(gap * gap, axis=-1) <= query_radius * query_radius
+            hits = edge_ids[in_range & (~oversized | (edge_ids > e_id))]
+            ee_a_list.extend(np.minimum(e_id, hits).tolist())
+            ee_b_list.extend(np.maximum(e_id, hits).tolist())
+            continue
         lx, ly, lz = e_lo[e_id].tolist()
         hx, hy, hz = e_hi[e_id].tolist()
-        if (hx - lx + 1) * (hy - ly + 1) * (hz - lz + 1) > 27:
-            # Oversized edge fallback: vectorized AABB test against remaining edges
-            mn0 = np.minimum(e_pts[e_id, 0], e_pts[e_id, 1]) - query_radius
-            mx0 = np.maximum(e_pts[e_id, 0], e_pts[e_id, 1]) + query_radius
-            if e_id + 1 < num_edges:
-                rem_pts = e_pts[e_id + 1:]
-                mn1 = np.minimum(rem_pts[:, 0], rem_pts[:, 1])
-                mx1 = np.maximum(rem_pts[:, 0], rem_pts[:, 1])
-                gap = np.maximum(np.maximum(mn0 - mx1, mn1 - mx0), 0.0)
-                hits = np.nonzero(np.sum(gap * gap, axis=-1) <= query_radius * query_radius)[0]
-                for h_off in hits.tolist():
-                    other = e_id + 1 + h_off
-                    pair_key = e_id * num_edges + other
-                    if pair_key not in seen_ee:
-                        seen_ee.add(pair_key)
-                        ee_a_list.append(e_id)
-                        ee_b_list.append(other)
-            continue
         for cx in range(lx, hx + 1):
             for cy in range(ly, hy + 1):
                 for cz in range(lz, hz + 1):
@@ -825,6 +822,90 @@ def query_bipartite_numpy(
     return lv, lf, lea, leb
 
 
+def _query_aabb_pairs(
+    lo: np.ndarray, hi: np.ndarray, other_lo: np.ndarray, other_hi: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Find overlapping boxes by partitioning the first set and culling at each split."""
+    centers = lo + (hi - lo) * 0.5
+    pairs = []
+
+    def visit(ids: np.ndarray, other_ids: np.ndarray) -> None:
+        keep = ~_dat_aabbs_separated_batch(
+            lo[ids].min(axis=0), hi[ids].max(axis=0), other_lo[other_ids], other_hi[other_ids]
+        )
+        other_ids = other_ids[keep]
+        if not len(other_ids):
+            return
+        if len(ids) <= 16:
+            a, b = np.nonzero(~_dat_aabbs_separated_batch(
+                lo[ids, None], hi[ids, None], other_lo[other_ids], other_hi[other_ids]
+            ))
+            if len(a):
+                pairs.append((ids[a], other_ids[b]))
+            return
+        axis = int(np.argmax(np.ptp(centers[ids], axis=0)))
+        mid = len(ids) // 2
+        ids = ids[np.argpartition(centers[ids, axis], mid)]
+        visit(ids[:mid], other_ids)
+        visit(ids[mid:], other_ids)
+
+    if len(lo) and len(other_lo):
+        visit(np.arange(len(lo), dtype=np.int32), np.arange(len(other_lo), dtype=np.int32))
+    if not pairs:
+        empty = np.empty(0, dtype=np.int32)
+        return empty, empty
+    left, right = zip(*pairs)
+    return np.concatenate(left), np.concatenate(right)
+
+
+def _swept_cloth_conflicts(
+    current: np.ndarray, proposed: np.ndarray,
+    faces: np.ndarray, edges: np.ndarray, vt_filter: np.ndarray, ee_filter: np.ndarray,
+    margin: float,
+) -> np.ndarray:
+    """Find vertices in cloth pairs that lose their original separating plane."""
+    lo = np.minimum(current, proposed) - margin
+    hi = np.maximum(current, proposed) + margin
+    moved = np.any(current != proposed, axis=1)
+    conflicts = []
+
+    def check(left: np.ndarray, right: np.ndarray, filter_keys: np.ndarray, *, edge_pairs: bool = False) -> None:
+        a, b = _query_aabb_pairs(
+            lo[left].min(axis=1), hi[left].max(axis=1),
+            lo[right].min(axis=1), hi[right].max(axis=1),
+        )
+        keep = moved[left[a]].any(axis=1) | moved[right[b]].any(axis=1)
+        if edge_pairs:
+            keep &= a < b
+        a, b = a[keep], b[keep]
+        keys = a.astype(np.int64) * len(right) + b
+        keep = ~np.isin(keys, filter_keys)
+        left_ids, right_ids = left[a[keep]], right[b[keep]]
+        if not len(left_ids):
+            return
+
+        p, q = current[left_ids], current[right_ids]
+        scale = np.maximum(np.abs(p).max(axis=(1, 2)), np.abs(q).max(axis=(1, 2)))
+        eps = _dat_separation_eps(scale)
+        if edge_pairs:
+            axis, _, start_gap = _dat_ee_separator_batch(*p.transpose(1, 0, 2), *q.transpose(1, 0, 2), eps)
+        else:
+            axis, _, start_gap = _dat_vt_separator_batch(p[:, 0], *q.transpose(1, 0, 2), eps)
+        end_p, end_q = proposed[left_ids], proposed[right_ids]
+        origin = end_q[:, :1]
+        end_gap = (
+            np.einsum("ijk,ik->ij", end_p - origin, axis).min(axis=1)
+            - np.einsum("ijk,ik->ij", end_q - origin, axis).max(axis=1)
+        )
+        # A common axis separating both endpoints also separates the linear sweep.
+        lost_gap = (start_gap > 0.0) & (end_gap < np.minimum(start_gap, eps))
+        conflicts.extend((left_ids[lost_gap].ravel(), right_ids[lost_gap].ravel()))
+
+    check(np.arange(len(current))[:, None], faces, vt_filter)
+    check(edges, edges, ee_filter, edge_pairs=True)
+    return np.unique(np.concatenate(conflicts)) if conflicts else np.empty(0, dtype=np.int32)
+
+
 class JointBodyDAT:
     """Coupled deformable-and-collider DAT + cross-contact (adapted from upstream nedo.collision.joint)."""
 
@@ -849,6 +930,8 @@ class JointBodyDAT:
         self.query_radius = float(query_radius)
         self.gamma = float(gamma)
         self.edge_eps = float(edge_eps)
+        self.deform_vt_filter = deform_vt_filter
+        self.deform_ee_filter = deform_ee_filter
 
         body_faces_i32 = np.ascontiguousarray(body_faces, dtype=np.int32).reshape(-1, 3)
         body_verts_f32 = np.ascontiguousarray(body_verts, dtype=np.float32).reshape(-1, 3)
@@ -922,6 +1005,87 @@ class JointBodyDAT:
 
     def matches_topology(self, nv: int, nb: int, n_bfaces: int) -> bool:
         return self.nv == nv and self.nb == nb and (len(self.faces_comb) - self.nf) == n_bfaces
+
+    def advance_translating_body(
+        self, deform: np.ndarray, body_prev: np.ndarray, body_target: np.ndarray, pinned: np.ndarray,
+        *, enable_self_collision: bool,
+    ) -> bool:
+        """Carry free vertices swept by translating triangles to the collider's target pose."""
+        if np.array_equal(body_prev, body_target):
+            return False
+        faces = self.faces_comb[self.nf:] - self.nv
+        motion = (body_target - body_prev)[faces]
+        displacement = motion[:, 0]
+        scale = np.max(np.abs(body_target))
+        tolerance = 4.0 * np.finfo(np.float32).eps * max(1.0, scale)
+        if np.any(np.abs(motion - displacement[:, None]) > tolerance):
+            return False
+
+        travel = np.linalg.norm(displacement, axis=1)
+        moving = travel > tolerance
+        if not np.any(moving):
+            return False
+
+        # In the translating triangle's frame a stationary cloth vertex
+        # traces a segment with the opposite displacement.
+        free = np.flatnonzero(~pinned)
+        moving_faces = faces[moving]
+        triangles = body_prev[moving_faces]
+        moved_triangles = body_target[moving_faces]
+        lo = np.minimum(triangles.min(axis=1), moved_triangles.min(axis=1)) - 2.0 * tolerance
+        hi = np.maximum(triangles.max(axis=1), moved_triangles.max(axis=1)) + 2.0 * tolerance
+        points = deform[free]
+        vertices, hits = _query_aabb_pairs(points, points, lo, hi)
+        if not len(hits):
+            return True
+        a, b, c = triangles[hits].transpose(1, 0, 2)
+        direction = displacement[moving][hits]
+        ab, ac = b - a, c - a
+        normal = np.cross(ab, ac)
+        area = np.linalg.norm(normal, axis=1)
+        normal /= np.maximum(area, 1e-30)[:, None]
+        relative = deform[free[vertices]] - a
+        signed_start = np.einsum("ij,ij->i", relative, normal)
+        advance = np.einsum("ij,ij->i", direction, normal)
+        # Include a vertex initially on the plane if the plane advances into it.
+        crosses = (area > 1e-20) & (np.abs(advance) > tolerance)
+        time = signed_start / np.where(crosses, advance, 1.0)
+        crosses &= (time >= 0.0) & (time <= 1.0)
+        local_hit = relative - time[:, None] * direction
+        for edge, offset in ((ab, local_hit), (c - b, local_hit - ab), (-ac, local_hit - ac)):
+            side = np.einsum("ij,ij->i", np.cross(edge, offset), normal)
+            crosses &= side >= -tolerance * np.linalg.norm(edge, axis=1)
+
+        # Preserve the original side, independent of triangle winding.
+        order = np.argsort(time[crosses], kind="stable")
+        swept = np.flatnonzero(crosses)[order]
+        _, first = np.unique(vertices[swept], return_index=True)
+        contact = swept[first]
+        if not len(contact):
+            return True
+        margin = max(4.0 * _DAT_SEPARATION_EPS, 2.0 * tolerance)
+        penetration = np.abs(advance[contact] - signed_start[contact]) + margin
+        hit_ids = free[vertices[contact]]
+        push_normal = np.copysign(1.0, advance[contact])[:, None] * normal[contact]
+        proposed = deform.copy()
+        proposed[hit_ids] += penetration[:, None] * push_normal
+        if enable_self_collision:
+            carry = penetration.max() * push_normal[np.argmax(penetration)]
+            carry_ids = hit_ids
+            for attempt in range(5):
+                conflicts = _swept_cloth_conflicts(
+                    deform, proposed, self.faces_comb[:self.nf], self.edges_comb[:self.ne],
+                    self.deform_vt_filter, self.deform_ee_filter, margin,
+                )
+                if not len(conflicts):
+                    break
+                if attempt == 4 or np.any(pinned[conflicts]) or np.any(push_normal @ carry < penetration - tolerance):
+                    return False
+                # Carry blocking cloth together, with its original relative spacing.
+                carry_ids = np.union1d(carry_ids, conflicts)
+                proposed[carry_ids] = deform[carry_ids] + carry
+        deform[:] = proposed
+        return True
 
     def detect(self, combined_pos: np.ndarray, native=None) -> ContactSnapshot:
         ref = np.ascontiguousarray(combined_pos, dtype=np.float32).copy()

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 
 import numpy as np
 
@@ -15,6 +16,11 @@ from ..core.geometry import ClothModel, TetModel, build_cloth_model, build_tet_m
 NO_TEAR_FRAME = np.iinfo(np.int32).max
 _BAKED_TEAR_ATTR = "nedo_tear_frame"
 _BAKED_TEAR_MODIFIER = "NeDO_BakedTearMask"
+_PREVIEW_REST_ATTR = ".nedo_preview_rest"
+_PREVIEW_POSE_HASH = ".nedo_preview_pose_hash"
+_COLLISION_DIAGONAL_ATTR = "nedo_collision_diagonal"
+_COLLISION_TRIANGULATION = "NeDO_CollisionTriangulation"
+_BAKED_COLLISION_TRIANGULATION = "NeDO_BakedCollisionTriangulation"
 
 
 def blender_to_nedo(pts_z_up: np.ndarray) -> np.ndarray:
@@ -507,13 +513,38 @@ def apply_positions_to_object(
     obj: bpy.types.Object,
     positions_y_up: np.ndarray,
     model: ClothModel | TetModel,
+    *,
+    preview_rest: np.ndarray | None = None,
 ) -> None:
     """Write simulated NeDO Y-up positions back to Blender object's mesh (fast bulk foreach_set)."""
     local_z = positions_to_local_z_up(obj, positions_y_up, model)
     mesh = obj.data
     if len(local_z) == len(mesh.vertices):
+        if preview_rest is not None and len(preview_rest) == len(local_z):
+            if mesh.attributes.get(_PREVIEW_REST_ATTR) is None:
+                attr = mesh.attributes.new(_PREVIEW_REST_ATTR, "FLOAT_VECTOR", "POINT")
+                attr.data.foreach_set("vector", preview_rest.ravel())
+            mesh[_PREVIEW_POSE_HASH] = hashlib.blake2b(local_z, digest_size=16).hexdigest()
         mesh.vertices.foreach_set("co", local_z.ravel())
         mesh.update()
+
+
+def restore_preview_rest(mesh: bpy.types.Mesh) -> bool:
+    """Clear the saved preview, restoring its rest coordinates if the mesh is unedited."""
+    attr = mesh.attributes.get(_PREVIEW_REST_ATTR)
+    if attr is None or attr.domain != "POINT" or attr.data_type != "FLOAT_VECTOR":
+        return False
+    coords = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
+    preview_hash = mesh.get(_PREVIEW_POSE_HASH)
+    if preview_hash is not None:
+        mesh.vertices.foreach_get("co", coords)
+        del mesh[_PREVIEW_POSE_HASH]
+    if preview_hash is None or hashlib.blake2b(coords, digest_size=16).hexdigest() == preview_hash:
+        attr.data.foreach_get("vector", coords)
+        mesh.vertices.foreach_set("co", coords)
+    mesh.attributes.remove(attr)
+    mesh.update()
+    return True
 
 
 def _tri_barycentric(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarray:
@@ -738,13 +769,103 @@ def torn_polygon_mask(
     return torn
 
 
-def _tear_attribute(mesh: bpy.types.Mesh, name: str, data_type: str):
+def _face_attribute(mesh: bpy.types.Mesh, name: str, data_type: str):
     attr = mesh.attributes.get(name)
     if attr is None or attr.domain != "FACE" or attr.data_type != data_type:
         if attr is not None:
             mesh.attributes.remove(attr)
         attr = mesh.attributes.new(name=name, type=data_type, domain="FACE")
     return attr
+
+
+def _collision_triangulation_group():
+    name = f"{_COLLISION_TRIANGULATION}_Tree"
+    group = bpy.data.node_groups.get(name)
+    if group is not None:
+        return group
+    group = bpy.data.node_groups.new(name, "GeometryNodeTree")
+    group.interface.new_socket(name="Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    group.interface.new_socket(name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    geometry = group.nodes.new("NodeGroupInput").outputs["Geometry"]
+    output = group.nodes.new("NodeGroupOutput")
+    attribute = group.nodes.new("GeometryNodeInputNamedAttribute")
+    attribute.data_type = "INT"
+    attribute.inputs["Name"].default_value = _COLLISION_DIAGONAL_ATTR
+    diagonal = next(s for s in attribute.outputs if s.enabled and s.name == "Attribute")
+    for value, method, label in ((1, "FIXED", "Fixed"), (2, "FIXED_ALTERNATE", "Fixed Alternate")):
+        compare = group.nodes.new("FunctionNodeCompare")
+        compare.data_type = "INT"
+        compare.operation = "EQUAL"
+        compare_a, compare_b = (s for s in compare.inputs if s.enabled)
+        group.links.new(diagonal, compare_a)
+        compare_b.default_value = value
+
+        triangulate = group.nodes.new("GeometryNodeTriangulate")
+        if "Quad Method" in triangulate.inputs:
+            triangulate.inputs["Quad Method"].default_value = label
+        else:
+            triangulate.quad_method = method
+        group.links.new(geometry, triangulate.inputs["Mesh"])
+        group.links.new(compare.outputs["Result"], triangulate.inputs["Selection"])
+        geometry = triangulate.outputs["Mesh"]
+    group.links.new(geometry, output.inputs["Geometry"])
+    return group
+
+
+def set_collision_triangulation(obj: bpy.types.Object) -> None:
+    """Use the rest mesh's quad diagonals in evaluated geometry during simulation."""
+    mesh = obj.data
+    quads = {p.index: tuple(p.vertices) for p in mesh.polygons if p.loop_total == 4}
+    if not quads:
+        remove_collision_triangulation(obj)
+        remove_collision_triangulation(obj, baked=True)
+        return
+
+    if mesh.users > 1:
+        obj.data = mesh.copy()
+        mesh = obj.data
+    mesh.calc_loop_triangles()
+    diagonals = np.zeros(len(mesh.polygons), dtype=np.int32)
+    for triangle in mesh.loop_triangles:
+        quad = quads.get(triangle.polygon_index)
+        if quad is not None:
+            fixed = quad[0] in triangle.vertices and quad[2] in triangle.vertices
+            diagonals[triangle.polygon_index] = 1 if fixed else 2
+
+    _face_attribute(mesh, _COLLISION_DIAGONAL_ATTR, "INT").data.foreach_set("value", diagonals)
+    modifier = obj.modifiers.get(_COLLISION_TRIANGULATION)
+    if modifier is None:
+        modifier = obj.modifiers.get(_BAKED_COLLISION_TRIANGULATION)
+        if modifier is None:
+            modifier = obj.modifiers.new(name=_COLLISION_TRIANGULATION, type="NODES")
+            modifier.node_group = _collision_triangulation_group()
+        else:
+            modifier.name = _COLLISION_TRIANGULATION
+    index = obj.modifiers.find(modifier.name)
+    target = max(obj.modifiers.find("NeDO_Cache"), obj.modifiers.find(_BAKED_TEAR_MODIFIER)) + 1
+    if index < target:
+        target -= 1
+    if index != target:
+        obj.modifiers.move(index, target)
+    mesh.update()
+
+
+def mark_baked_collision_triangulation(obj: bpy.types.Object) -> None:
+    modifier = obj.modifiers.get(_COLLISION_TRIANGULATION)
+    if modifier is not None:
+        modifier.name = _BAKED_COLLISION_TRIANGULATION
+
+
+def remove_collision_triangulation(obj: bpy.types.Object, *, baked: bool = False) -> bool:
+    name = _BAKED_COLLISION_TRIANGULATION if baked else _COLLISION_TRIANGULATION
+    modifier = obj.modifiers.get(name)
+    if modifier is None:
+        return False
+    obj.modifiers.remove(modifier)
+    attribute = obj.data.attributes.get(_COLLISION_DIAGONAL_ATTR)
+    if attribute is not None:
+        obj.data.attributes.remove(attribute)
+    return True
 
 
 def _tear_mask_modifier(obj: bpy.types.Object, name: str, attr_name: str, *, baked: bool):
@@ -797,8 +918,12 @@ def sync_torn_faces_to_object(
     torn = torn_polygon_mask(len(mesh.polygons), active_faces, tri_to_poly, face_perm)
     if torn is None:
         return
-    _tear_attribute(mesh, "nedo_torn", "BOOLEAN").data.foreach_set("value", torn)
-    _tear_mask_modifier(obj, "NeDO_TearMask", "nedo_torn", baked=False)
+    _face_attribute(mesh, "nedo_torn", "BOOLEAN").data.foreach_set("value", torn)
+    modifier = _tear_mask_modifier(obj, "NeDO_TearMask", "nedo_torn", baked=False)
+    triangulation = obj.modifiers.find(_COLLISION_TRIANGULATION)
+    index = obj.modifiers.find(modifier.name)
+    if 0 <= triangulation < index:
+        obj.modifiers.move(index, triangulation)
     mesh.update()
 
 
@@ -807,7 +932,7 @@ def attach_baked_tear_mask(obj: bpy.types.Object, tear_frames: np.ndarray) -> No
     if obj.data.users > 1:
         obj.data = obj.data.copy()
     mesh = obj.data
-    _tear_attribute(mesh, _BAKED_TEAR_ATTR, "INT").data.foreach_set("value", tear_frames)
+    _face_attribute(mesh, _BAKED_TEAR_ATTR, "INT").data.foreach_set("value", tear_frames)
     mod = _tear_mask_modifier(obj, _BAKED_TEAR_MODIFIER, _BAKED_TEAR_ATTR, baked=True)
     # Evaluate the face mask on the base topology, after any vertex cache.
     index = obj.modifiers.find(mod.name)

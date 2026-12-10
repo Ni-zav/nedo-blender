@@ -5,7 +5,7 @@
 Everything you need for 90% of simulations is right at the top of the **NeDO** sidebar (`N` key in 3D Viewport):
 
 1. **Selected Object Roles**:
-   - **Cloth**: Simulates any quad or triangle mesh as a flexible fabric/garment. Your original quad topology is preserved (triangulation happens virtually).
+   - **Cloth**: Simulates any quad or triangle mesh as a flexible fabric/garment. With Penetration-Free DAT and either Self-Collision or Joint Body DAT enabled, evaluated quads use the solver's rest diagonals during preview and after baking. The editable mesh retains its quad faces.
    - **Soft Body**: Automatically wraps any mesh in a volumetric tetrahedral cage with barycentric skinning and simulates 3D Stable Neo-Hookean elasticity.
    - **Collider**: Marks any static, keyframed, or armature-deformed mesh as a collision surface with friction.
    - **`×` (Remove)**: Removes the object from NeDO simulation.
@@ -17,8 +17,9 @@ Everything you need for 90% of simulations is right at the top of the **NeDO** s
 4. **Simulate**:
    - **Play Live**: Non-blocking, real-time interactive simulation right in the viewport (runs solver substeps in a background worker thread so the UI stays responsive). You can move colliders or pinned cloth while it runs!
    - **Step 1 Frame (`▶|`)**: Advance one frame at a time.
-   - **Reset (`↺`)**: Stop live playback and restore all meshes to their rest positions.
-   - **Bake Timeline**: Simulates `Start..End` asynchronously with interactive progress feedback (`ESC` to cancel immediately) and writes either a compact **Point Cache (`.pc2`)** with a non-destructive `NeDO_Cache` modifier (`MESH_CACHE`) or classic animated **Shape Keys** (`NeDO_F0001`, ...). Both modes preserve cloth tears with a Geometry Nodes modifier saved in the `.blend` file. **Clear Bake** also removes the baked tear mask.
+   - **Reset (`↺`)**: Stop live playback and restore all meshes to their rest positions. A `.blend` saved during a preview includes the rest positions so you can reset after reopening.
+     If you edit the mesh coordinates after pausing, the edited mesh becomes the rest pose when NeDO rebuilds the simulation.
+   - **Bake Timeline**: Starts from rest and simulates `Start..End` asynchronously with interactive progress feedback (`ESC` to cancel immediately). It writes either a compact **Point Cache (`.pc2`)** with a non-destructive `NeDO_Cache` modifier (`MESH_CACHE`) or classic animated **Shape Keys** (`NeDO_F0001`, ...). Both modes preserve cloth tears with a Geometry Nodes modifier saved in the `.blend` file. **Clear Bake** also removes the baked tear mask.
    - **Demo Buttons**: One-click **Cloth**, **2-Layer**, and **Soft Body** test scenes.
 
 ---
@@ -34,7 +35,7 @@ Click **`▸ Advanced`** to unlock full solver control:
 - **Vertex Group Maps**: Paint `Stiffness Map`, `Density Map`, and `Bending Map` Vertex Groups to vary stiffness, mass, or bending rigidity smoothly across a garment or soft body.
 
 ### 2. Physics & Wind
-- **Sync with Timeline**: Steps NeDO automatically when scrubbing/playing Blender's timeline (resets on `frame_start`).
+- **Sync with Timeline**: Simulates unbaked objects as the timeline moves. Forward jumps simulate each skipped frame. Backward seeks replay from rest at the scene start through the requested frame. Bake Timeline controls its own stepping in both bake modes.
 - **Substeps / Frame**: Higher substeps reduce `dt` for stiffer materials or fast motion (4 is a great default).
 - **Gravity (m/s²)** & **Air Damping**: Standard gravity and exponential velocity damping.
 - **Wind Strength & Direction**: Aerodynamic wind pressure projected onto cloth face normals.
@@ -43,7 +44,7 @@ Click **`▸ Advanced`** to unlock full solver control:
 - **Body Contact Thickness & Stiffness**: Distance margin and penalty stiffness against Collider meshes.
 - **Self-Collision**: Enables spatial-hash Vertex-Triangle (VT) and Edge-Edge (EE) collision across Cloth↔Cloth, SoftBody↔SoftBody, and Cloth↔SoftBody meshes while preserving each object's own material settings.
 - **Penetration-Free DAT**: Enables Divide-and-Truncate (DAT) step truncation to prevent layers from passing through each other.
-- **Joint Body DAT**: Jointly truncates fast-moving animated colliders against cloth (`JointBodyDAT`) and applies cross-contact forces to prevent tunneling.
+- **Joint Body DAT**: Sweeps translating colliders to their animated poses and carries contacted cloth vertices on the side they occupied before contact. Joint projection and cross-contact forces handle the resulting cloth motion.
 - **Broad-Phase Radius / DAT Gamma / Filter Rings / Reuse Contacts**: Fine-tune contact query radius, truncation safety factor (`0.85`), topological k-ring exclusion (`2`), and snapshot reuse.
 - **Cache Folder**: Optional output directory when `Bake Mode` is `Point Cache (.pc2)`.
 

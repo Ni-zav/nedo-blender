@@ -5,7 +5,7 @@ import bpy
 from bpy.props import EnumProperty
 
 from .bridge import get_session
-from .bridge.blender_mesh import remove_baked_tear_mask
+from .bridge.blender_mesh import remove_baked_tear_mask, remove_collision_triangulation
 from .bridge.point_cache import remove_mesh_cache_modifier
 from .core.native_bridge import compile_native_library, get_native_backend
 
@@ -102,12 +102,17 @@ class NEDO_OT_play_live(bpy.types.Operator):
 
     def execute(self, context):
         session = get_session()
+        if session.is_baking:
+            self.report({"WARNING"}, "A NeDO bake is in progress")
+            return {"CANCELLED"}
         if session.is_live_playing:
             session.is_live_playing = False
             session.cancel_async(wait=False)
             self.report({"INFO"}, "NeDO live simulation paused")
             return {"FINISHED"}
 
+        if session.is_async_busy:
+            session.cancel_async(wait=True)
         if not session.entries:
             count = session.initialize(context.scene)
             if count == 0:
@@ -128,6 +133,9 @@ class NEDO_OT_step_once(bpy.types.Operator):
 
     def execute(self, context):
         session = get_session()
+        if session.is_baking:
+            self.report({"WARNING"}, "A NeDO bake is in progress")
+            return {"CANCELLED"}
         ms = session.step_frame(context)
         if not session.entries:
             self.report({"WARNING"}, "No NeDO Cloth or Soft Body objects in scene")
@@ -143,6 +151,9 @@ class NEDO_OT_reset_sim(bpy.types.Operator):
 
     def execute(self, context):
         session = get_session()
+        if session.is_baking:
+            self.report({"WARNING"}, "A NeDO bake is in progress")
+            return {"CANCELLED"}
         session.is_live_playing = False
         session.reset(context.scene, restore_meshes=True)
         self.report({"INFO"}, "NeDO simulation reset to rest pose")
@@ -171,8 +182,9 @@ class NEDO_OT_bake_timeline(bpy.types.Operator):
         if context.window is None:
             return self.execute(context)
         session = get_session()
-        session.is_live_playing = False
-        session.cancel_async(wait=True)
+        if session.is_baking:
+            self.report({"WARNING"}, "A NeDO bake is already in progress")
+            return {"CANCELLED"}
         s = context.scene.nedo_scene
         f_start = min(s.bake_start, s.bake_end)
         f_end = max(s.bake_start, s.bake_end)
@@ -219,7 +231,7 @@ class NEDO_OT_bake_timeline(bpy.types.Operator):
                         context.scene.frame_set(self._cur_frame)
                         if not session.begin_frame_async(context):
                             self._cleanup_modal(context)
-                            session.finish_bake(context, ctx, restore=True)
+                            session.finish_bake(context, ctx, keep_output=False)
                             self._bake_ctx = None
                             self.report({"ERROR"}, f"Bake stopped: no active simulation objects at frame {self._cur_frame}")
                             return {"CANCELLED"}
@@ -244,7 +256,7 @@ class NEDO_OT_bake_timeline(bpy.types.Operator):
                 except Exception as exc:
                     self._cleanup_modal(context)
                     session.cancel_async(wait=True)
-                    session.finish_bake(context, ctx, restore=True)
+                    session.finish_bake(context, ctx, keep_output=False)
                     self._bake_ctx = None
                     self._frame_started = False
                     self.report({"ERROR"}, f"Bake failed at frame {self._cur_frame}: {exc}")
@@ -265,7 +277,9 @@ class NEDO_OT_bake_timeline(bpy.types.Operator):
 
     def execute(self, context):
         session = get_session()
-        session.is_live_playing = False
+        if session.is_baking:
+            self.report({"WARNING"}, "A NeDO bake is already in progress")
+            return {"CANCELLED"}
         s = context.scene.nedo_scene
         f_start = min(s.bake_start, s.bake_end)
         f_end = max(s.bake_start, s.bake_end)
@@ -284,6 +298,9 @@ class NEDO_OT_clear_bake(bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
+        if get_session().is_baking:
+            self.report({"WARNING"}, "A NeDO bake is in progress")
+            return {"CANCELLED"}
         removed = 0
         for obj in context.scene.objects:
             if obj.type != "MESH":
@@ -291,6 +308,8 @@ class NEDO_OT_clear_bake(bpy.types.Operator):
             if remove_mesh_cache_modifier(obj):
                 removed += 1
             if remove_baked_tear_mask(obj):
+                removed += 1
+            if remove_collision_triangulation(obj, baked=True):
                 removed += 1
             if obj.data.shape_keys:
                 for kb in list(obj.data.shape_keys.key_blocks):

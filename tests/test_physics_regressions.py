@@ -24,6 +24,7 @@ from nedo_sim.core import (
 from nedo_sim.core.collision import (
     ContactPairs,
     ContactSnapshot,
+    _query_aabb_pairs,
     closest_point_edge_edge_batch,
     cloth_contact_gradient_numpy,
     dat_project_numpy,
@@ -267,37 +268,87 @@ def test_cloth_stretch_and_crease_plasticity() -> None:
 def test_joint_body_dat_prevents_tunneling() -> None:
     w, c = load_weights()
     net = LearnedOptimizer(w, c)
-    c_verts, c_faces = make_grid(6, 6, size=0.4)
+    c_verts, c_faces = make_grid(4, 4, size=0.4)
     c_verts[:, 1] = 0.0
-    pinned = np.zeros(len(c_verts), dtype=bool)
-    pinned[[0, 5, 30, 35]] = True
-    model = build_cloth_model(c_verts, c_faces, pinned=pinned, filter_rings=1)
+    count = len(c_verts)
+    rest = np.concatenate([c_verts, c_verts + np.array([3, 0, 0], dtype=np.float32)])
+    pinned = np.zeros(len(rest), dtype=bool)
+    pinned[count] = True
+    model = build_cloth_model(rest, np.concatenate([c_faces, c_faces + count]), pinned=pinned, filter_rings=1)
 
-    # Fast-moving collider sheet sweeping downward across the cloth
-    b_prev, b_faces = make_grid(4, 4, size=0.25)
-    b_prev[:, 1] = 0.012
-    b_next = b_prev.copy()
-    b_next[:, 1] = -0.020  # 32mm jump right through y=0 cloth!
+    # The finite plane sweeps 40 cm in a substep, far beyond the DAT budget.
+    b_prev, b_faces = make_grid(2, 2, size=1.0)
+    for use_native in (False, True):
+        for direction in (-1.0, 1.0):
+            b_prev[:, 1] = -direction * 0.2
+            b_next = b_prev.copy()
+            b_next[:, 1] = direction * 0.2
+            cfg = SimConfig(
+                dt=1/96, gravity=0.0, iterations=6, enable_self_collision=True, enable_dat=True,
+                enable_joint_body_dat=True, query_radius=0.012, use_native=use_native,
+            )
+            solver = NedoSolver(model, net, cfg)
+            state = solver.create_state()
+            solver.step(
+                state,
+                SimControl(
+                    pin_targets=rest[pinned].copy(),
+                    body_mesh_prev_verts=b_prev,
+                    body_mesh_verts=b_next,
+                    body_mesh_faces=b_faces,
+                ),
+            )
+            gap = (state.positions[:count, 1] - b_next[0, 1]) * direction
+            assert np.all(gap > 0.0), (solver.backend_name, direction, gap)
+            np.testing.assert_allclose(state.positions[count:], rest[count:], atol=1e-3)
+            np.testing.assert_array_equal(state.positions[pinned], rest[pinned])
+    print("[DAT] Translating plane preserves both sides and respects its finite extent")
 
-    cfg = SimConfig(
-        dt=1/240, gravity=0.0, iterations=8, enable_self_collision=True, enable_dat=True,
-        enable_joint_body_dat=True, query_radius=0.02, dat_gamma=0.85,
-        body_contact_radius=0.005, joint_pair_contact_stiffness=1500.0,
-    )
-    solver = NedoSolver(model, net, cfg)
-    state = solver.create_state()
-    solver.step(
-        state,
-        SimControl(
-            pin_targets=c_verts[pinned].copy(),
-            body_mesh_prev_verts=b_prev,
-            body_mesh_verts=b_next,
-            body_mesh_faces=b_faces,
-        ),
-    )
-    assert np.all(np.isfinite(state.positions))
-    assert state.joint_body_dat is not None
-    print(f"[v1.4] JointBodyDAT cross_pairs={len(state.joint_body_dat.cross_pairs.vertex_ids)} OK")
+
+def test_swept_broad_phase_matches_exhaustive_overlap() -> None:
+    rng = np.random.default_rng(74)
+    points = rng.uniform(-4.0, 4.0, (129, 3)).astype(np.float32)
+    starts = rng.uniform(-6.0, 6.0, (173, 3)).astype(np.float32)
+    ends = starts + rng.uniform(-5.0, 5.0, starts.shape)
+    lo = np.minimum(starts, ends) - 0.1
+    hi = np.maximum(starts, ends) + 0.1
+    vertices, faces = _query_aabb_pairs(points, points, lo, hi)
+    expected = np.nonzero(np.all((lo <= points[:, None]) & (points[:, None] <= hi), axis=-1))
+    np.testing.assert_array_equal(np.sort(vertices * len(lo) + faces), expected[0] * len(lo) + expected[1])
+    print("[DAT] Swept broad phase matches exhaustive overlap")
+
+
+def test_joint_body_dat_preserves_swept_cloth_layers() -> None:
+    w, c = load_weights()
+    net = LearnedOptimizer(w, c)
+    cloth, faces = make_grid(4, 4, size=0.4)
+    body_start, body_faces = make_grid(2, 2, size=1.0)
+    count = len(cloth)
+    for use_native in (False, True):
+        for direction in (-1.0, 1.0):
+            body_start[:, 1] = -direction * 0.25
+            body_end = body_start.copy()
+            body_end[:, 1] = direction * 0.25
+            for top_height in (0.125, 0.250002):
+                rest = np.concatenate([cloth, cloth])
+                rest[:count, 1] = 0.0
+                rest[count:, 1] = direction * top_height
+                model = build_cloth_model(rest, np.concatenate([faces, faces + count]), filter_rings=1)
+                cfg = SimConfig(
+                    dt=1/96, gravity=0.0, iterations=6, enable_self_collision=True, enable_dat=True,
+                    enable_joint_body_dat=True, query_radius=0.012, use_native=use_native,
+                )
+                solver = NedoSolver(model, net, cfg)
+                state = solver.create_state()
+                solver.step(state, SimControl(
+                    body_mesh_prev_verts=body_start, body_mesh_verts=body_end, body_mesh_faces=body_faces,
+                ))
+                lower = state.positions[:count, 1] * direction
+                upper = state.positions[count:, 1] * direction
+                assert lower.min() > 0.25 and upper.min() > lower.max(), (
+                    solver.backend_name, direction, top_height, lower, upper,
+                )
+    print("[DAT] Fast collider sweeps preserve cloth order and a positive gap")
 
 
 def test_coupled_heterogeneous_cloth_and_softbody() -> None:
@@ -391,6 +442,29 @@ def test_pc2_point_cache_roundtrip() -> None:
     print("[v1.4] PC2 Point Cache write/read roundtrip OK")
 
 
+def test_numpy_dat_finds_oversized_edge_in_both_orders() -> None:
+    verts = np.array([
+        [-0.014, 0.001, 0], [0.014, 0.001, 0], [0, 0.02, 0],
+        [0, 0, -0.4], [0, 0, 0.4], [0.02, -0.02, 0],
+    ], dtype=np.float32)
+    faces = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int32)
+    edges = np.array([[0, 1], [3, 4]], dtype=np.int32)
+    empty_filter = np.empty(0, dtype=np.int64)
+    radius = 0.02
+    proposed = verts.copy()
+    proposed[:2, 1] -= 0.005
+
+    for order in (edges.copy(), edges[::-1].copy()):
+        pairs = detect_self_contacts_numpy(verts, faces, order, empty_filter, empty_filter, radius)
+        assert pairs.edge_a.tolist() == [0]
+        assert pairs.edge_b.tolist() == [1]
+        # Isolate EE truncation from the VT candidates for this crossing.
+        no_vt = np.empty(0, dtype=np.int32)
+        snap = ContactSnapshot(verts, ContactPairs(no_vt, no_vt, pairs.edge_a, pairs.edge_b))
+        projected, _ = dat_project_numpy(snap, proposed, verts, faces, order, radius)
+        assert float(projected[:2, 1].min()) > float(projected[3:5, 1].max())
+
+
 def test_ee_short_edge_crossing_and_dat_parity() -> None:
     native = get_native_backend()
     assert native is not None, "Native C99 library must be built"
@@ -441,6 +515,7 @@ def test_ee_short_edge_crossing_and_dat_parity() -> None:
 
 if __name__ == "__main__":
     test_collision_and_dat_c_vs_numpy_parity()
+    test_numpy_dat_finds_oversized_edge_in_both_orders()
     test_ee_short_edge_crossing_and_dat_parity()
     test_multilayer_cloth_non_crossing()
     test_stitching_pulls_panels_together()
@@ -450,6 +525,8 @@ if __name__ == "__main__":
     test_stitched_cloth_with_self_collision_and_dat()
     test_cloth_stretch_and_crease_plasticity()
     test_joint_body_dat_prevents_tunneling()
+    test_swept_broad_phase_matches_exhaustive_overlap()
+    test_joint_body_dat_preserves_swept_cloth_layers()
     test_coupled_heterogeneous_cloth_and_softbody()
     test_morton_reordering_parity()
     test_pc2_point_cache_roundtrip()
