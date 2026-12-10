@@ -509,6 +509,38 @@ def positions_to_local_z_up(
     return np.ascontiguousarray((world_z @ mat_inv[:3, :3].T) + mat_inv[:3, 3], dtype=np.float32)
 
 
+_PREVIEW_POSITIONS = ".nedo_preview_positions"
+_PREVIEW_MODIFIER = "NeDO_ShapePreview"
+
+
+def _show_preview_positions(obj, positions):
+    """Override evaluated shape keys at the same stack position as a point cache."""
+    mesh = obj.data
+    attr = mesh.attributes.get(_PREVIEW_POSITIONS)
+    if attr is None:
+        attr = mesh.attributes.new(_PREVIEW_POSITIONS, "FLOAT_VECTOR", "POINT")
+    attr.data.foreach_set("vector", positions.ravel())
+    if obj.modifiers.get(_PREVIEW_MODIFIER) is not None:
+        return
+    group = bpy.data.node_groups.get(_PREVIEW_MODIFIER)
+    if group is None:
+        group = bpy.data.node_groups.new(_PREVIEW_MODIFIER, "GeometryNodeTree")
+        for direction in ("INPUT", "OUTPUT"):
+            group.interface.new_socket(name="Geometry", in_out=direction, socket_type="NodeSocketGeometry")
+        source = group.nodes.new("NodeGroupInput")
+        output = group.nodes.new("NodeGroupOutput")
+        attribute = group.nodes.new("GeometryNodeInputNamedAttribute")
+        attribute.data_type = "FLOAT_VECTOR"
+        attribute.inputs["Name"].default_value = _PREVIEW_POSITIONS
+        position = group.nodes.new("GeometryNodeSetPosition")
+        group.links.new(source.outputs["Geometry"], position.inputs["Geometry"])
+        group.links.new(attribute.outputs["Attribute"], position.inputs["Position"])
+        group.links.new(position.outputs["Geometry"], output.inputs["Geometry"])
+    modifier = obj.modifiers.new(_PREVIEW_MODIFIER, "NODES")
+    modifier.node_group = group
+    obj.modifiers.move(obj.modifiers.find(modifier.name), 0)
+
+
 def apply_positions_to_object(
     obj: bpy.types.Object,
     positions_y_up: np.ndarray,
@@ -525,12 +557,21 @@ def apply_positions_to_object(
                 attr = mesh.attributes.new(_PREVIEW_REST_ATTR, "FLOAT_VECTOR", "POINT")
                 attr.data.foreach_set("vector", preview_rest.ravel())
             mesh[_PREVIEW_POSE_HASH] = hashlib.blake2b(local_z, digest_size=16).hexdigest()
+        if mesh.shape_keys is not None and preview_rest is not None:
+            _show_preview_positions(obj, local_z)
         mesh.vertices.foreach_set("co", local_z.ravel())
         mesh.update()
 
 
-def restore_preview_rest(mesh: bpy.types.Mesh) -> bool:
+def restore_preview_rest(obj: bpy.types.Object) -> bool:
     """Clear the saved preview, restoring its rest coordinates if the mesh is unedited."""
+    mesh = obj.data
+    modifier = obj.modifiers.get(_PREVIEW_MODIFIER)
+    if modifier is not None:
+        obj.modifiers.remove(modifier)
+    positions = mesh.attributes.get(_PREVIEW_POSITIONS)
+    if positions is not None:
+        mesh.attributes.remove(positions)
     attr = mesh.attributes.get(_PREVIEW_REST_ATTR)
     if attr is None or attr.domain != "POINT" or attr.data_type != "FLOAT_VECTOR":
         return False

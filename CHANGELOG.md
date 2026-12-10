@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.6.1] — Bake recovery and simulation playback
+
+- Give each object a distinct point cache filename.
+- Preserve previous baked shape keys if a replacement bake fails.
+- Show live simulation on meshes with shape keys.
+- Initialize simulation for the active scene after a scene change.
+- Include the timeline replay and collision fixes from PR #15.
+
 ## [1.6.0] — Morton LBVH Collision Acceleration & Penetration-Free Multi-Layer DAT
 
 ### Collision & Solver Performance (Up to 8.7× Faster SC + DAT on Apple M4)

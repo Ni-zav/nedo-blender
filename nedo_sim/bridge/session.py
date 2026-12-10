@@ -5,6 +5,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
+import hashlib
 import re
 import tempfile
 import time
@@ -75,6 +76,7 @@ class BakeSession:
     writers: dict[str, PC2Writer] = field(default_factory=dict)
     cache_paths: dict[str, Path] = field(default_factory=dict)
     tear_frames: dict[str, np.ndarray] = field(default_factory=dict)
+    staged_keys: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     added_shape_bases: set[str] = field(default_factory=set)
     frames_baked: int = 0
     cache_stage: tempfile.TemporaryDirectory | None = None
@@ -240,7 +242,7 @@ class SimulationSession:
         for obj in sim_objs:
             if unbaked_only and self._is_baked(obj):
                 continue
-            if restore_preview_rest(obj.data):
+            if restore_preview_rest(obj):
                 clear_torn_faces_on_object(obj)
             o_props = obj.nedo_obj
             freeze_pins = (o_props.pin_mode == "HARD")
@@ -327,7 +329,7 @@ class SimulationSession:
                 if obj.type != "MESH":
                     continue
                 remove_collision_triangulation(obj)
-                if restore_preview_rest(obj.data):
+                if restore_preview_rest(obj):
                     restored.add(obj.data.as_pointer())
                     clear_torn_faces_on_object(obj)
             if self._scene_id == scene.as_pointer():
@@ -477,7 +479,7 @@ class SimulationSession:
 
         scene = context.scene
         depsgraph = context.evaluated_depsgraph_get()
-        if not self.entries:
+        if not self.entries or self._scene_id != scene.as_pointer():
             count = self.initialize(scene, depsgraph=depsgraph)
             if count == 0:
                 return False
@@ -595,6 +597,9 @@ class SimulationSession:
 
         Status is one of: 'IDLE', 'RUNNING', 'SUBSTEP_DONE', 'FRAME_DONE', 'CANCELLED'.
         """
+        if self._frame_plan is not None and self._scene_id != context.scene.as_pointer():
+            self.cancel_async(wait=True)
+            return "IDLE", 0.0
         if self._inflight_future is None:
             if self._cancel_requested:
                 self._cancel_requested = False
@@ -636,7 +641,7 @@ class SimulationSession:
             self.cancel_async(wait=True)
         scene = context.scene
         depsgraph = context.evaluated_depsgraph_get()
-        if not self.entries:
+        if not self.entries or self._scene_id != scene.as_pointer():
             count = self.initialize(scene, depsgraph=depsgraph)
             if count == 0:
                 return 0.0
@@ -748,7 +753,6 @@ class SimulationSession:
             remove_mesh_cache_modifier(obj)
             remove_baked_tear_mask(obj)
             clear_torn_faces_on_object(obj)
-            self._clear_object_shape_keys(obj)
 
         if bake_ctx.mode == "POINT_CACHE":
             cache_dir = self._resolve_cache_dir(scene)
@@ -756,7 +760,8 @@ class SimulationSession:
             bake_ctx.cache_stage = tempfile.TemporaryDirectory(prefix=".nedo-", dir=cache_dir)
             for obj in member_objs:
                 safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", obj.name).strip("_") or "nedo_mesh"
-                pc2_path = cache_dir / f"{safe}.pc2"
+                digest = hashlib.sha256(obj.name.encode("utf-8")).hexdigest()[:24]
+                pc2_path = cache_dir / f"{safe}-{digest}.pc2"
                 staged_path = Path(bake_ctx.cache_stage.name) / f"{len(bake_ctx.writers)}.pc2"
                 writer = PC2Writer(staged_path, len(obj.data.vertices), start_frame=float(bake_ctx.frame_start))
                 bake_ctx.writers[obj.name] = writer
@@ -780,7 +785,9 @@ class SimulationSession:
                 local_z = positions_to_local_z_up(obj, entry.state.positions, entry.model)
                 bake_ctx.writers[name].write_frame(local_z)
             else:
-                kb = obj.shape_key_add(name=f"NeDO_F{frame:04d}", from_mix=False)
+                final_name = f"NeDO_F{frame:04d}"
+                kb = obj.shape_key_add(name=f".nedo_stage_{frame}", from_mix=False)
+                bake_ctx.staged_keys.setdefault(name, []).append((kb.name, final_name))
                 n_v = len(obj.data.vertices)
                 coords = np.empty(n_v * 3, dtype=np.float32)
                 obj.data.vertices.foreach_get("co", coords)
@@ -857,6 +864,13 @@ class SimulationSession:
                         obj = scene.objects.get(name)
                         if obj is not None and obj.type == "MESH" and len(obj.data.polygons) == len(tear_frames):
                             attach_baked_tear_mask(obj, tear_frames)
+                    for name in bake_ctx.obj_names:
+                        obj = scene.objects.get(name)
+                        if obj is None:
+                            continue
+                        self._clear_object_shape_keys(obj)
+                        for staged_name, final_name in bake_ctx.staged_keys.get(name, []):
+                            obj.data.shape_keys.key_blocks[staged_name].name = final_name
                     published = True
             finally:
                 if not published:
@@ -870,7 +884,10 @@ class SimulationSession:
                 remove_mesh_cache_modifier(obj)
                 remove_baked_tear_mask(obj)
                 remove_collision_triangulation(obj, baked=True)
-                self._clear_object_shape_keys(obj)
+                for staged_name, _ in bake_ctx.staged_keys.get(name, []):
+                    key = obj.data.shape_keys.key_blocks.get(staged_name)
+                    if key is not None:
+                        obj.shape_key_remove(key)
                 if name in bake_ctx.added_shape_bases and obj.data.shape_keys is not None:
                     if len(obj.data.shape_keys.key_blocks) == 1:
                         obj.shape_key_clear()
