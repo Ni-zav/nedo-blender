@@ -24,6 +24,7 @@ from nedo_sim.core import (
 from nedo_sim.core.collision import (
     ContactPairs,
     ContactSnapshot,
+    _query_aabb_pairs,
     closest_point_edge_edge_batch,
     cloth_contact_gradient_numpy,
     dat_project_numpy,
@@ -304,6 +305,52 @@ def test_joint_body_dat_prevents_tunneling() -> None:
     print("[DAT] Translating plane preserves both sides and respects its finite extent")
 
 
+def test_swept_broad_phase_matches_exhaustive_overlap() -> None:
+    rng = np.random.default_rng(74)
+    points = rng.uniform(-4.0, 4.0, (129, 3)).astype(np.float32)
+    starts = rng.uniform(-6.0, 6.0, (173, 3)).astype(np.float32)
+    ends = starts + rng.uniform(-5.0, 5.0, starts.shape)
+    lo = np.minimum(starts, ends) - 0.1
+    hi = np.maximum(starts, ends) + 0.1
+    vertices, faces = _query_aabb_pairs(points, points, lo, hi)
+    expected = np.nonzero(np.all((lo <= points[:, None]) & (points[:, None] <= hi), axis=-1))
+    np.testing.assert_array_equal(np.sort(vertices * len(lo) + faces), expected[0] * len(lo) + expected[1])
+    print("[DAT] Swept broad phase matches exhaustive overlap")
+
+
+def test_joint_body_dat_preserves_swept_cloth_layers() -> None:
+    w, c = load_weights()
+    net = LearnedOptimizer(w, c)
+    cloth, faces = make_grid(4, 4, size=0.4)
+    body_start, body_faces = make_grid(2, 2, size=1.0)
+    count = len(cloth)
+    for use_native in (False, True):
+        for direction in (-1.0, 1.0):
+            body_start[:, 1] = -direction * 0.25
+            body_end = body_start.copy()
+            body_end[:, 1] = direction * 0.25
+            for top_height in (0.125, 0.250002):
+                rest = np.concatenate([cloth, cloth])
+                rest[:count, 1] = 0.0
+                rest[count:, 1] = direction * top_height
+                model = build_cloth_model(rest, np.concatenate([faces, faces + count]), filter_rings=1)
+                cfg = SimConfig(
+                    dt=1/96, gravity=0.0, iterations=6, enable_self_collision=True, enable_dat=True,
+                    enable_joint_body_dat=True, query_radius=0.012, use_native=use_native,
+                )
+                solver = NedoSolver(model, net, cfg)
+                state = solver.create_state()
+                solver.step(state, SimControl(
+                    body_mesh_prev_verts=body_start, body_mesh_verts=body_end, body_mesh_faces=body_faces,
+                ))
+                lower = state.positions[:count, 1] * direction
+                upper = state.positions[count:, 1] * direction
+                assert lower.min() > 0.25 and upper.min() > lower.max(), (
+                    solver.backend_name, direction, top_height, lower, upper,
+                )
+    print("[DAT] Fast collider sweeps preserve cloth order and a positive gap")
+
+
 def test_coupled_heterogeneous_cloth_and_softbody() -> None:
     w, c = load_weights()
     net = LearnedOptimizer(w, c)
@@ -478,6 +525,8 @@ if __name__ == "__main__":
     test_stitched_cloth_with_self_collision_and_dat()
     test_cloth_stretch_and_crease_plasticity()
     test_joint_body_dat_prevents_tunneling()
+    test_swept_broad_phase_matches_exhaustive_overlap()
+    test_joint_body_dat_preserves_swept_cloth_layers()
     test_coupled_heterogeneous_cloth_and_softbody()
     test_morton_reordering_parity()
     test_pc2_point_cache_roundtrip()

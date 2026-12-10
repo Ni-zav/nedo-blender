@@ -231,7 +231,7 @@ class NEDO_OT_bake_timeline(bpy.types.Operator):
                         context.scene.frame_set(self._cur_frame)
                         if not session.begin_frame_async(context):
                             self._cleanup_modal(context)
-                            session.finish_bake(context, ctx, restore=True)
+                            session.finish_bake(context, ctx, keep_output=False)
                             self._bake_ctx = None
                             self.report({"ERROR"}, f"Bake stopped: no active simulation objects at frame {self._cur_frame}")
                             return {"CANCELLED"}
@@ -256,7 +256,7 @@ class NEDO_OT_bake_timeline(bpy.types.Operator):
                 except Exception as exc:
                     self._cleanup_modal(context)
                     session.cancel_async(wait=True)
-                    session.finish_bake(context, ctx, restore=True)
+                    session.finish_bake(context, ctx, keep_output=False)
                     self._bake_ctx = None
                     self._frame_started = False
                     self.report({"ERROR"}, f"Bake failed at frame {self._cur_frame}: {exc}")
@@ -298,6 +298,9 @@ class NEDO_OT_clear_bake(bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
+        if get_session().is_baking:
+            self.report({"WARNING"}, "A NeDO bake is in progress")
+            return {"CANCELLED"}
         removed = 0
         for obj in context.scene.objects:
             if obj.type != "MESH":

@@ -822,6 +822,90 @@ def query_bipartite_numpy(
     return lv, lf, lea, leb
 
 
+def _query_aabb_pairs(
+    lo: np.ndarray, hi: np.ndarray, other_lo: np.ndarray, other_hi: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Find overlapping boxes by partitioning the first set and culling at each split."""
+    centers = lo + (hi - lo) * 0.5
+    pairs = []
+
+    def visit(ids: np.ndarray, other_ids: np.ndarray) -> None:
+        keep = ~_dat_aabbs_separated_batch(
+            lo[ids].min(axis=0), hi[ids].max(axis=0), other_lo[other_ids], other_hi[other_ids]
+        )
+        other_ids = other_ids[keep]
+        if not len(other_ids):
+            return
+        if len(ids) <= 16:
+            a, b = np.nonzero(~_dat_aabbs_separated_batch(
+                lo[ids, None], hi[ids, None], other_lo[other_ids], other_hi[other_ids]
+            ))
+            if len(a):
+                pairs.append((ids[a], other_ids[b]))
+            return
+        axis = int(np.argmax(np.ptp(centers[ids], axis=0)))
+        mid = len(ids) // 2
+        ids = ids[np.argpartition(centers[ids, axis], mid)]
+        visit(ids[:mid], other_ids)
+        visit(ids[mid:], other_ids)
+
+    if len(lo) and len(other_lo):
+        visit(np.arange(len(lo), dtype=np.int32), np.arange(len(other_lo), dtype=np.int32))
+    if not pairs:
+        empty = np.empty(0, dtype=np.int32)
+        return empty, empty
+    left, right = zip(*pairs)
+    return np.concatenate(left), np.concatenate(right)
+
+
+def _swept_cloth_conflicts(
+    current: np.ndarray, proposed: np.ndarray,
+    faces: np.ndarray, edges: np.ndarray, vt_filter: np.ndarray, ee_filter: np.ndarray,
+    margin: float,
+) -> np.ndarray:
+    """Find vertices in cloth pairs that lose their original separating plane."""
+    lo = np.minimum(current, proposed) - margin
+    hi = np.maximum(current, proposed) + margin
+    moved = np.any(current != proposed, axis=1)
+    conflicts = []
+
+    def check(left: np.ndarray, right: np.ndarray, filter_keys: np.ndarray, *, edge_pairs: bool = False) -> None:
+        a, b = _query_aabb_pairs(
+            lo[left].min(axis=1), hi[left].max(axis=1),
+            lo[right].min(axis=1), hi[right].max(axis=1),
+        )
+        keep = moved[left[a]].any(axis=1) | moved[right[b]].any(axis=1)
+        if edge_pairs:
+            keep &= a < b
+        a, b = a[keep], b[keep]
+        keys = a.astype(np.int64) * len(right) + b
+        keep = ~np.isin(keys, filter_keys)
+        left_ids, right_ids = left[a[keep]], right[b[keep]]
+        if not len(left_ids):
+            return
+
+        p, q = current[left_ids], current[right_ids]
+        scale = np.maximum(np.abs(p).max(axis=(1, 2)), np.abs(q).max(axis=(1, 2)))
+        eps = _dat_separation_eps(scale)
+        if edge_pairs:
+            axis, _, start_gap = _dat_ee_separator_batch(*p.transpose(1, 0, 2), *q.transpose(1, 0, 2), eps)
+        else:
+            axis, _, start_gap = _dat_vt_separator_batch(p[:, 0], *q.transpose(1, 0, 2), eps)
+        end_p, end_q = proposed[left_ids], proposed[right_ids]
+        origin = end_q[:, :1]
+        end_gap = (
+            np.einsum("ijk,ik->ij", end_p - origin, axis).min(axis=1)
+            - np.einsum("ijk,ik->ij", end_q - origin, axis).max(axis=1)
+        )
+        # A common axis separating both endpoints also separates the linear sweep.
+        lost_gap = (start_gap > 0.0) & (end_gap < np.minimum(start_gap, eps))
+        conflicts.extend((left_ids[lost_gap].ravel(), right_ids[lost_gap].ravel()))
+
+    check(np.arange(len(current))[:, None], faces, vt_filter)
+    check(edges, edges, ee_filter, edge_pairs=True)
+    return np.unique(np.concatenate(conflicts)) if conflicts else np.empty(0, dtype=np.int32)
+
+
 class JointBodyDAT:
     """Coupled deformable-and-collider DAT + cross-contact (adapted from upstream nedo.collision.joint)."""
 
@@ -846,6 +930,8 @@ class JointBodyDAT:
         self.query_radius = float(query_radius)
         self.gamma = float(gamma)
         self.edge_eps = float(edge_eps)
+        self.deform_vt_filter = deform_vt_filter
+        self.deform_ee_filter = deform_ee_filter
 
         body_faces_i32 = np.ascontiguousarray(body_faces, dtype=np.int32).reshape(-1, 3)
         body_verts_f32 = np.ascontiguousarray(body_verts, dtype=np.float32).reshape(-1, 3)
@@ -921,7 +1007,8 @@ class JointBodyDAT:
         return self.nv == nv and self.nb == nb and (len(self.faces_comb) - self.nf) == n_bfaces
 
     def advance_translating_body(
-        self, deform: np.ndarray, body_prev: np.ndarray, body_target: np.ndarray, pinned: np.ndarray
+        self, deform: np.ndarray, body_prev: np.ndarray, body_target: np.ndarray, pinned: np.ndarray,
+        *, enable_self_collision: bool,
     ) -> bool:
         """Carry free vertices swept by translating triangles to the collider's target pose."""
         if np.array_equal(body_prev, body_target):
@@ -942,14 +1029,16 @@ class JointBodyDAT:
         # In the translating triangle's frame a stationary cloth vertex
         # traces a segment with the opposite displacement.
         free = np.flatnonzero(~pinned)
-        positions = np.concatenate([deform[free], body_prev], axis=0)
-        empty_edges = np.empty((0, 2), dtype=np.int32)
         moving_faces = faces[moving]
-        vertices, hits, _, _ = query_bipartite_numpy(
-            positions, len(free), empty_edges, moving_faces + len(free), empty_edges,
-            float(travel.max()) + tolerance,
-        )
-        a, b, c = body_prev[moving_faces[hits]].transpose(1, 0, 2)
+        triangles = body_prev[moving_faces]
+        moved_triangles = body_target[moving_faces]
+        lo = np.minimum(triangles.min(axis=1), moved_triangles.min(axis=1)) - 2.0 * tolerance
+        hi = np.maximum(triangles.max(axis=1), moved_triangles.max(axis=1)) + 2.0 * tolerance
+        points = deform[free]
+        vertices, hits = _query_aabb_pairs(points, points, lo, hi)
+        if not len(hits):
+            return True
+        a, b, c = triangles[hits].transpose(1, 0, 2)
         direction = displacement[moving][hits]
         ab, ac = b - a, c - a
         normal = np.cross(ab, ac)
@@ -972,11 +1061,30 @@ class JointBodyDAT:
         swept = np.flatnonzero(crosses)[order]
         _, first = np.unique(vertices[swept], return_index=True)
         contact = swept[first]
+        if not len(contact):
+            return True
         margin = max(4.0 * _DAT_SEPARATION_EPS, 2.0 * tolerance)
         penetration = np.abs(advance[contact] - signed_start[contact]) + margin
-        deform[free[vertices[contact]]] += (
-            np.copysign(penetration, advance[contact])[:, None] * normal[contact]
-        )
+        hit_ids = free[vertices[contact]]
+        push_normal = np.copysign(1.0, advance[contact])[:, None] * normal[contact]
+        proposed = deform.copy()
+        proposed[hit_ids] += penetration[:, None] * push_normal
+        if enable_self_collision:
+            carry = penetration.max() * push_normal[np.argmax(penetration)]
+            carry_ids = hit_ids
+            for attempt in range(5):
+                conflicts = _swept_cloth_conflicts(
+                    deform, proposed, self.faces_comb[:self.nf], self.edges_comb[:self.ne],
+                    self.deform_vt_filter, self.deform_ee_filter, margin,
+                )
+                if not len(conflicts):
+                    break
+                if attempt == 4 or np.any(pinned[conflicts]) or np.any(push_normal @ carry < penetration - tolerance):
+                    return False
+                # Carry blocking cloth together, with its original relative spacing.
+                carry_ids = np.union1d(carry_ids, conflicts)
+                proposed[carry_ids] = deform[carry_ids] + carry
+        deform[:] = proposed
         return True
 
     def detect(self, combined_pos: np.ndarray, native=None) -> ContactSnapshot:

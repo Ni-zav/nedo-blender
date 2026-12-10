@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
@@ -42,7 +43,6 @@ from .blender_mesh import (
     remove_collision_triangulation,
     restore_preview_rest,
     set_collision_triangulation,
-    store_preview_rest,
     sync_torn_faces_to_object,
     torn_polygon_mask,
 )
@@ -69,12 +69,15 @@ class BakeSession:
     frame_start: int
     frame_end: int
     orig_frame: int
+    orig_subframe: float
     t0: float
     obj_names: list[str]
     writers: dict[str, PC2Writer] = field(default_factory=dict)
     cache_paths: dict[str, Path] = field(default_factory=dict)
     tear_frames: dict[str, np.ndarray] = field(default_factory=dict)
+    added_shape_bases: set[str] = field(default_factory=set)
     frames_baked: int = 0
+    cache_stage: tempfile.TemporaryDirectory | None = None
 
 
 @dataclass
@@ -100,7 +103,7 @@ class SimulationSession:
         self.is_live_playing: bool = False
         self.is_baking: bool = False
         self._seeking_timeline = False
-        self._timeline_cursor: tuple[int, int] | None = None
+        self._timeline_cursor: tuple[int, int, int] | None = None
         self._network_cache: tuple[str, LearnedOptimizer] | None = None
         self.last_frame_ms: float = 0.0
         self.total_steps: int = 0
@@ -348,10 +351,15 @@ class SimulationSession:
         scene = context.scene
         target = scene.frame_current
         start = scene.frame_start
-        scene_id = scene.as_pointer()
-        if self._timeline_cursor == (scene_id, target):
+        timeline = (scene.as_pointer(), start)
+        unbaked_names = {obj.name for obj in self._active_sim_objects(scene) if not self._is_baked(obj)}
+        cursor = self._timeline_cursor
+        if cursor is not None and (cursor[:2] != timeline or self.entries.keys() != unbaked_names):
+            cursor = None
+        if cursor == (*timeline, target):
             return
-        if not any(not self._is_baked(obj) for obj in self._active_sim_objects(scene)):
+        self._timeline_cursor = None
+        if not unbaked_names:
             return
 
         self._seeking_timeline = True
@@ -359,9 +367,8 @@ class SimulationSession:
         try:
             # A sequential seek continues the existing state. A rewind replays
             # from rest so velocities, pin targets and collision history agree.
-            cursor = self._timeline_cursor
-            if cursor is not None and cursor[0] == scene_id and start < cursor[1] < target:
-                last_frame = cursor[1]
+            if cursor is not None and start < cursor[2] < target:
+                last_frame = cursor[2]
             else:
                 self.reset(scene)
                 if target <= start:
@@ -375,11 +382,13 @@ class SimulationSession:
                 if scene.frame_current != frame or scene.frame_subframe:
                     scene.frame_set(frame)
                 self.step_frame(context)
-            self._timeline_cursor = (scene_id, target)
         finally:
-            if scene.frame_current != target or scene.frame_subframe != subframe:
-                scene.frame_set(target, subframe=subframe)
-            self._seeking_timeline = False
+            try:
+                if scene.frame_current != target or scene.frame_subframe != subframe:
+                    scene.frame_set(target, subframe=subframe)
+            finally:
+                self._seeking_timeline = False
+        self._timeline_cursor = (*timeline, target)
 
     def _build_substep_control(
         self,
@@ -431,9 +440,10 @@ class SimulationSession:
             obj = scene.objects.get(name)
             if entry is None or obj is None or obj.type != "MESH":
                 continue
-            if not self.is_baking:
-                store_preview_rest(obj.data, entry.local_rest)
-            apply_positions_to_object(obj, entry.state.positions, entry.model)
+            apply_positions_to_object(
+                obj, entry.state.positions, entry.model,
+                preview_rest=None if self.is_baking else entry.local_rest,
+            )
             if (
                 entry.role == "CLOTH"
                 and entry.solver.config.enable_tearing
@@ -712,6 +722,7 @@ class SimulationSession:
             frame_start=frame_start,
             frame_end=frame_end,
             orig_frame=scene.frame_current,
+            orig_subframe=scene.frame_subframe,
             t0=time.perf_counter(),
             obj_names=[],
         )
@@ -726,7 +737,7 @@ class SimulationSession:
             self._prepare_bake_targets(scene, bake_ctx)
         except Exception:
             if self.is_baking:
-                self.finish_bake(context, bake_ctx)
+                self.finish_bake(context, bake_ctx, keep_output=False)
             raise
         return bake_ctx
 
@@ -742,10 +753,12 @@ class SimulationSession:
         if bake_ctx.mode == "POINT_CACHE":
             cache_dir = self._resolve_cache_dir(scene)
             cache_dir.mkdir(parents=True, exist_ok=True)
+            bake_ctx.cache_stage = tempfile.TemporaryDirectory(prefix=".nedo-", dir=cache_dir)
             for obj in member_objs:
                 safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", obj.name).strip("_") or "nedo_mesh"
                 pc2_path = cache_dir / f"{safe}.pc2"
-                writer = PC2Writer(pc2_path, len(obj.data.vertices), start_frame=float(bake_ctx.frame_start))
+                staged_path = Path(bake_ctx.cache_stage.name) / f"{len(bake_ctx.writers)}.pc2"
+                writer = PC2Writer(staged_path, len(obj.data.vertices), start_frame=float(bake_ctx.frame_start))
                 bake_ctx.writers[obj.name] = writer
                 writer.open()
                 bake_ctx.cache_paths[obj.name] = pc2_path
@@ -753,6 +766,7 @@ class SimulationSession:
             for obj in member_objs:
                 if not obj.data.shape_keys:
                     obj.shape_key_add(name="Basis", from_mix=False)
+                    bake_ctx.added_shape_bases.add(obj.name)
 
     def record_baked_frame(self, context: bpy.types.Context, bake_ctx: BakeSession, frame: int) -> None:
         """Write current simulated state for `frame` into the active bake target."""
@@ -808,35 +822,58 @@ class SimulationSession:
         self.record_baked_frame(context, bake_ctx, frame)
 
     def finish_bake(
-        self, context: bpy.types.Context, bake_ctx: BakeSession, restore: bool = True
+        self, context: bpy.types.Context, bake_ctx: BakeSession, restore: bool = True, *, keep_output: bool = True
     ) -> tuple[int, float]:
         scene = context.scene
-        try:
-            for writer in bake_ctx.writers.values():
-                writer.close()
+        published = False
+        publish = keep_output and bake_ctx.frames_baked > 0
+        with ExitStack() as cleanup:
+            cleanup.callback(setattr, self, "is_baking", False)
+            cleanup.callback(scene.frame_set, bake_ctx.orig_frame, subframe=bake_ctx.orig_subframe)
+            if bake_ctx.cache_stage is not None:
+                cleanup.callback(bake_ctx.cache_stage.cleanup)
+            try:
+                try:
+                    with ExitStack() as writers:
+                        for writer in bake_ctx.writers.values():
+                            writers.callback(writer.close)
+                    if publish:
+                        for name in bake_ctx.obj_names:
+                            obj = scene.objects.get(name)
+                            if obj is not None:
+                                mark_baked_collision_triangulation(obj)
+                finally:
+                    self.reset(scene, restore_meshes=restore)
 
-            if bake_ctx.frames_baked > 0:
-                for name in bake_ctx.obj_names:
-                    obj = scene.objects.get(name)
-                    if obj is not None:
-                        mark_baked_collision_triangulation(obj)
-            self.reset(scene, restore_meshes=restore)
+                if publish and bake_ctx.mode == "POINT_CACHE":
+                    for name, pc2_path in bake_ctx.cache_paths.items():
+                        obj = scene.objects.get(name)
+                        if obj is not None:
+                            bake_ctx.writers[name].path.replace(pc2_path)
+                            attach_mesh_cache_modifier(obj, pc2_path, frame_start=bake_ctx.frame_start)
 
-            if bake_ctx.mode == "POINT_CACHE" and bake_ctx.frames_baked > 0:
-                for name, pc2_path in bake_ctx.cache_paths.items():
-                    obj = scene.objects.get(name)
-                    if obj is not None and pc2_path.exists():
-                        attach_mesh_cache_modifier(obj, pc2_path, frame_start=bake_ctx.frame_start)
-
-            for name, tear_frames in bake_ctx.tear_frames.items():
-                obj = scene.objects.get(name)
-                if obj is not None and obj.type == "MESH" and len(obj.data.polygons) == len(tear_frames):
-                    attach_baked_tear_mask(obj, tear_frames)
-
-            scene.frame_set(bake_ctx.orig_frame)
-        finally:
-            self.is_baking = False
+                if publish:
+                    for name, tear_frames in bake_ctx.tear_frames.items():
+                        obj = scene.objects.get(name)
+                        if obj is not None and obj.type == "MESH" and len(obj.data.polygons) == len(tear_frames):
+                            attach_baked_tear_mask(obj, tear_frames)
+                    published = True
+            finally:
+                if not published:
+                    self._discard_bake_output(scene, bake_ctx)
         return bake_ctx.frames_baked, (time.perf_counter() - bake_ctx.t0)
+
+    def _discard_bake_output(self, scene: bpy.types.Scene, bake_ctx: BakeSession) -> None:
+        for name in bake_ctx.obj_names:
+            obj = scene.objects.get(name)
+            if obj is not None and obj.type == "MESH":
+                remove_mesh_cache_modifier(obj)
+                remove_baked_tear_mask(obj)
+                remove_collision_triangulation(obj, baked=True)
+                self._clear_object_shape_keys(obj)
+                if name in bake_ctx.added_shape_bases and obj.data.shape_keys is not None:
+                    if len(obj.data.shape_keys.key_blocks) == 1:
+                        obj.shape_key_clear()
 
     def bake_to_shape_keys(
         self, context: bpy.types.Context, frame_start: int, frame_end: int
@@ -860,7 +897,7 @@ class SimulationSession:
             for f in range(frame_start, frame_end + 1):
                 self.step_bake_frame(context, bake_ctx, f)
         except Exception:
-            self.finish_bake(context, bake_ctx)
+            self.finish_bake(context, bake_ctx, keep_output=False)
             raise
         return self.finish_bake(context, bake_ctx, restore=True)
 

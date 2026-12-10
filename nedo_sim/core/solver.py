@@ -653,7 +653,10 @@ class NedoSolver:
         # Blender commits collider animation independently of the cloth solver.
         # Advance translating surfaces before DAT so the contact solve uses the
         # prescribed pose instead of a truncated collider that won't be displayed.
-        advanced = jdat.advance_translating_body(candidate, body_prev, body_target, self.model.pinned)
+        advanced = jdat.advance_translating_body(
+            candidate, body_prev, body_target, self.model.pinned,
+            enable_self_collision=cfg.enable_self_collision,
+        )
         body_curr = body_target.copy() if advanced else body_prev.copy()
         if advanced or jdat.snapshot is None or not cfg.reuse_contacts:
             jdat.detect(np.concatenate([candidate, body_curr], axis=0), native=native)

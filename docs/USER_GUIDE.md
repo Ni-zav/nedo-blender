@@ -18,6 +18,7 @@ Everything you need for 90% of simulations is right at the top of the **NeDO** s
    - **Play Live**: Non-blocking, real-time interactive simulation right in the viewport (runs solver substeps in a background worker thread so the UI stays responsive). You can move colliders or pinned cloth while it runs!
    - **Step 1 Frame (`▶|`)**: Advance one frame at a time.
    - **Reset (`↺`)**: Stop live playback and restore all meshes to their rest positions. A `.blend` saved during a preview includes the rest positions so you can reset after reopening.
+     If you edit the mesh coordinates after pausing, the edited mesh becomes the rest pose when NeDO rebuilds the simulation.
    - **Bake Timeline**: Starts from rest and simulates `Start..End` asynchronously with interactive progress feedback (`ESC` to cancel immediately). It writes either a compact **Point Cache (`.pc2`)** with a non-destructive `NeDO_Cache` modifier (`MESH_CACHE`) or classic animated **Shape Keys** (`NeDO_F0001`, ...). Both modes preserve cloth tears with a Geometry Nodes modifier saved in the `.blend` file. **Clear Bake** also removes the baked tear mask.
    - **Demo Buttons**: One-click **Cloth**, **2-Layer**, and **Soft Body** test scenes.
 

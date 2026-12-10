@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 
 import numpy as np
 
@@ -16,6 +17,7 @@ NO_TEAR_FRAME = np.iinfo(np.int32).max
 _BAKED_TEAR_ATTR = "nedo_tear_frame"
 _BAKED_TEAR_MODIFIER = "NeDO_BakedTearMask"
 _PREVIEW_REST_ATTR = ".nedo_preview_rest"
+_PREVIEW_POSE_HASH = ".nedo_preview_pose_hash"
 _COLLISION_DIAGONAL_ATTR = "nedo_collision_diagonal"
 _COLLISION_TRIANGULATION = "NeDO_CollisionTriangulation"
 _BAKED_COLLISION_TRIANGULATION = "NeDO_BakedCollisionTriangulation"
@@ -511,29 +513,35 @@ def apply_positions_to_object(
     obj: bpy.types.Object,
     positions_y_up: np.ndarray,
     model: ClothModel | TetModel,
+    *,
+    preview_rest: np.ndarray | None = None,
 ) -> None:
     """Write simulated NeDO Y-up positions back to Blender object's mesh (fast bulk foreach_set)."""
     local_z = positions_to_local_z_up(obj, positions_y_up, model)
     mesh = obj.data
     if len(local_z) == len(mesh.vertices):
+        if preview_rest is not None and len(preview_rest) == len(local_z):
+            if mesh.attributes.get(_PREVIEW_REST_ATTR) is None:
+                attr = mesh.attributes.new(_PREVIEW_REST_ATTR, "FLOAT_VECTOR", "POINT")
+                attr.data.foreach_set("vector", preview_rest.ravel())
+            mesh[_PREVIEW_POSE_HASH] = hashlib.blake2b(local_z, digest_size=16).hexdigest()
         mesh.vertices.foreach_set("co", local_z.ravel())
         mesh.update()
 
 
-def store_preview_rest(mesh: bpy.types.Mesh, local_rest: np.ndarray) -> None:
-    """Keep the pre-preview coordinates with the mesh when the blend is saved."""
-    if mesh.attributes.get(_PREVIEW_REST_ATTR) is None and len(mesh.vertices) == len(local_rest):
-        attr = mesh.attributes.new(_PREVIEW_REST_ATTR, "FLOAT_VECTOR", "POINT")
-        attr.data.foreach_set("vector", local_rest.ravel())
-
-
 def restore_preview_rest(mesh: bpy.types.Mesh) -> bool:
+    """Clear the saved preview, restoring its rest coordinates if the mesh is unedited."""
     attr = mesh.attributes.get(_PREVIEW_REST_ATTR)
     if attr is None or attr.domain != "POINT" or attr.data_type != "FLOAT_VECTOR":
         return False
     coords = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
-    attr.data.foreach_get("vector", coords)
-    mesh.vertices.foreach_set("co", coords)
+    preview_hash = mesh.get(_PREVIEW_POSE_HASH)
+    if preview_hash is not None:
+        mesh.vertices.foreach_get("co", coords)
+        del mesh[_PREVIEW_POSE_HASH]
+    if preview_hash is None or hashlib.blake2b(coords, digest_size=16).hexdigest() == preview_hash:
+        attr.data.foreach_get("vector", coords)
+        mesh.vertices.foreach_set("co", coords)
     mesh.attributes.remove(attr)
     mesh.update()
     return True

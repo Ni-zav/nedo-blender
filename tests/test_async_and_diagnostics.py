@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -386,6 +387,121 @@ def test_blender_timeline_workflows_if_available() -> None:
         nedo_sim.unregister()
 
 
+def test_blender_timeline_and_bake_recovery_if_available() -> None:
+    try:
+        import bpy
+    except ImportError:
+        print("[Blender] bpy not present; skipping timeline and bake recovery tests")
+        return
+
+    import nedo_sim
+    from nedo_sim.bridge import get_session
+    from nedo_sim.bridge.point_cache import read_pc2
+
+    nedo_sim.register()
+    try:
+        with tempfile.TemporaryDirectory() as temp:
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            ctx = bpy.context
+            scene = ctx.scene
+            session = get_session()
+            scene.nedo_scene.cache_dir = temp
+            scene.nedo_scene.substeps = 1
+            bpy.ops.mesh.primitive_grid_add(x_subdivisions=4, y_subdivisions=4)
+            cloth = ctx.object
+            cloth.name = "Test Cloth"
+            cloth.nedo_obj.role = "CLOTH"
+
+            def seek(frame, subframe=0.0):
+                bpy.context.scene.frame_set(frame, subframe=subframe)
+                session.seek_timeline(bpy.context)
+
+            seek(5)
+            scene.frame_start = 3
+            seek(5)
+            assert session.total_steps == 2
+            seek(6)
+            from_new_start = session.entries[cloth.name].state.positions.copy()
+            session.reset(scene)
+            seek(6)
+            np.testing.assert_array_equal(session.entries[cloth.name].state.positions, from_new_start)
+
+            seek(4)
+            step = session.step_frame
+
+            def fail_replay(context):
+                if context.scene.frame_current == 6:
+                    raise RuntimeError("Test replay failure")
+                return step(context)
+
+            with patch.object(session, "step_frame", side_effect=fail_replay):
+                np.testing.assert_raises_regex(RuntimeError, "Test replay failure", seek, 6, 0.375)
+            assert scene.frame_current == 6 and scene.frame_subframe == 0.375
+            seek(6, 0.375)
+            np.testing.assert_array_equal(session.entries[cloth.name].state.positions, from_new_start)
+
+            # Edits to a reopened preview become the rest coordinates for the next bake.
+            preview = Path(temp) / "preview.blend"
+            bpy.ops.wm.save_as_mainfile(filepath=str(preview))
+            bpy.ops.wm.open_mainfile(filepath=str(preview), load_ui=False)
+            ctx = bpy.context
+            scene = ctx.scene
+            cloth = scene.objects["Test Cloth"]
+            cloth.data.vertices[0].co.z += 0.125
+            cloth.data.update()
+            edited = np.array([v.co[:] for v in cloth.data.vertices], dtype=np.float32)
+            assert session.bake_to_point_cache(ctx, 3, 5)[0] == 3
+            cache_path = Path(cloth.modifiers["NeDO_Cache"].filepath)
+            np.testing.assert_array_equal(read_pc2(cache_path)[1][0], edited)
+            saved_cache = cache_path.read_bytes()
+
+            bake_step = session.step_bake_frame
+
+            def fail_bake(context, bake_ctx, frame):
+                if frame > bake_ctx.frame_start:
+                    raise RuntimeError("Test bake failure")
+                return bake_step(context, bake_ctx, frame)
+
+            for mode in ("POINT_CACHE", "SHAPE_KEYS"):
+                seek(6, 0.375)
+                with patch.object(session, "step_bake_frame", side_effect=fail_bake):
+                    np.testing.assert_raises_regex(
+                        RuntimeError, "Test bake failure", session.bake_timeline, ctx, 3, 5, mode,
+                    )
+                assert not session.is_baking
+                assert scene.frame_current == 6 and scene.frame_subframe == 0.375
+                assert "NeDO_Cache" not in cloth.modifiers
+                assert "NeDO_BakedCollisionTriangulation" not in cloth.modifiers
+                assert cloth.data.shape_keys is None or not any(
+                    key.name.startswith("NeDO_F") for key in cloth.data.shape_keys.key_blocks
+                )
+                assert cache_path.read_bytes() == saved_cache
+                assert not list(Path(temp).glob(".nedo-*"))
+                seek(4)
+                assert cloth.name in session.entries
+
+            assert session.bake_to_point_cache(ctx, 3, 5)[0] == 3
+            bpy.ops.mesh.primitive_grid_add(x_subdivisions=4, y_subdivisions=4, location=(2, 0, 0))
+            other = ctx.object
+            other.nedo_obj.role = "CLOTH"
+            seek(4)
+            assert set(session.entries) == {other.name}
+            assert bpy.ops.nedo.clear_bake() == {"FINISHED"}
+            seek(5)
+            assert set(session.entries) == {cloth.name, other.name}
+            assert session.total_steps == 2
+
+            bake_ctx = session.begin_bake(ctx, 3, 5, mode="POINT_CACHE")
+            assert bake_ctx is not None
+            try:
+                assert bpy.ops.nedo.clear_bake() == {"CANCELLED"}
+            finally:
+                session.finish_bake(ctx, bake_ctx, keep_output=False)
+            print("[Blender] Timeline replay, edited rest, failed bake cleanup, and Clear Bake recovery OK")
+    finally:
+        nedo_sim.unregister()
+
+
 def test_blender_softbody_colliders_if_available() -> None:
     try:
         import bpy
@@ -555,6 +671,7 @@ if __name__ == "__main__":
     test_bvh_exact_contact_parity()
     test_blender_async_session_if_available()
     test_blender_timeline_workflows_if_available()
+    test_blender_timeline_and_bake_recovery_if_available()
     test_blender_baked_tearing_if_available()
     test_blender_softbody_colliders_if_available()
     test_multilayer_zero_interpenetration_if_available()
