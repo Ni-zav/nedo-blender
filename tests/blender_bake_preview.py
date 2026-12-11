@@ -78,6 +78,9 @@ def check_preview_and_scenes(scene):
     assert session.begin_frame_async(bpy.context)
     other_scene = bpy.data.scenes.new("Second scene")
     bpy.context.window.scene = other_scene
+    other_scene.nedo_scene.backend = "NUMPY"
+    assert session.has_active_scene(scene)
+    assert not session.has_active_scene(other_scene)
     other = cloth("Second cloth")
     assert session.poll_frame_async(bpy.context)[0] == "IDLE"
     assert bpy.ops.nedo.step_once() == {"FINISHED"}

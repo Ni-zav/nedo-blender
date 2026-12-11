@@ -217,6 +217,9 @@ class SimulationSession:
             use_native=(s_props.backend == "AUTO"),
         )
 
+    def has_active_scene(self, scene: bpy.types.Scene) -> bool:
+        return bool(self.entries) and self._scene_id == scene.as_pointer()
+
     def _active_sim_objects(self, scene: bpy.types.Scene) -> list[bpy.types.Object]:
         return [
             o for o in scene.objects
@@ -518,7 +521,7 @@ class SimulationSession:
 
         scene = context.scene
         depsgraph = context.evaluated_depsgraph_get()
-        if not self.entries or self._scene_id != scene.as_pointer():
+        if not self.has_active_scene(scene):
             count = self.initialize(scene, depsgraph=depsgraph)
             if count == 0:
                 return False
@@ -680,7 +683,7 @@ class SimulationSession:
             self.cancel_async(wait=True)
         scene = context.scene
         depsgraph = context.evaluated_depsgraph_get()
-        if not self.entries or self._scene_id != scene.as_pointer():
+        if not self.has_active_scene(scene):
             count = self.initialize(scene, depsgraph=depsgraph)
             if count == 0:
                 return 0.0

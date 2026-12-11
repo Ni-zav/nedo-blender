@@ -331,13 +331,15 @@ def get_native_backend() -> NativeBackend | None:
 
             _CACHED_BACKEND = NativeBackend(_nedo_blender_native)
         except ModuleNotFoundError:
-            _LAST_LOAD_ERROR = "NeDO accelerator wheel is unavailable. Install the extension ZIP for your platform."
+            _LAST_LOAD_ERROR = "NeDO accelerator wheel is unavailable."
         except ImportError as exc:
             _LAST_LOAD_ERROR = f"Could not import the NeDO accelerator: {exc}"
         except AttributeError as exc:
             _LAST_LOAD_ERROR = f"NeDO accelerator is incompatible: {exc}"
         except MemoryError:
             _LAST_LOAD_ERROR = "Not enough memory to initialize the NeDO accelerator."
+        except Exception as exc:
+            _LAST_LOAD_ERROR = f"Could not initialize the NeDO accelerator: {exc}"
         else:
             _LAST_LOAD_ERROR = ""
             return _CACHED_BACKEND
@@ -355,10 +357,9 @@ def get_active_backend_status(use_native: bool = True) -> tuple[str, bool, str]:
     label = numpy_backend_label()
     err = get_native_load_error()
     if not numpy_has_blas():
-        warn = (
-            "Native accelerator unavailable and Blender NumPy has no BLAS "
-            "(expect ~20-40x slower matmuls). Install the extension ZIP for your platform."
-        )
+        warn = "Blender NumPy has no BLAS. Simulation can be slower."
+        if use_native:
+            warn += " Use a native ZIP if available for your platform. Otherwise, use the -numpy.zip build."
     elif use_native and err:
         warn = err
     else:

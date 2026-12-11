@@ -75,7 +75,14 @@ def test_native_loader_recovers_after_unavailable_wheel() -> None:
     )
     working.nedo_backend_info = lambda: "Native test backend"
     partial = SimpleNamespace(nedo_backend_info=working.nedo_backend_info)
-    for unavailable, expected in ((None, "unavailable"), (partial, "incompatible")):
+    broken = SimpleNamespace(**vars(working))
+    def fail_startup():
+        raise RuntimeError("startup failed")
+
+    broken.nedo_backend_info = fail_startup
+    for unavailable, expected in (
+        (None, "unavailable"), (partial, "incompatible"), (broken, "startup failed"),
+    ):
         with (
             patch.dict(sys.modules, {name: unavailable}),
             patch.multiple(native_bridge, _CACHED_BACKEND=None, _RETRY_LOAD_AT=0.0, _LAST_LOAD_ERROR=""),
