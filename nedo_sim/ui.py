@@ -197,17 +197,24 @@ class VIEW3D_PT_nedo_main(bpy.types.Panel):
             col.prop(s_props, "body_contact_stiffness")
             col.separator()
             col.prop(s_props, "enable_self_collision")
+            self_contact = col.column(align=True)
+            self_contact.enabled = s_props.enable_self_collision
+            self_contact.prop(s_props, "cloth_contact_radius")
+            self_contact.prop(s_props, "cloth_contact_stiffness")
+            col.separator()
+            col.prop(s_props, "enable_dat")
+            joint_contact = col.row(align=True)
+            joint_contact.enabled = s_props.enable_dat
+            joint_contact.prop(s_props, "enable_joint_body_dat")
             sub = col.column(align=True)
-            sub.enabled = s_props.enable_self_collision
-            sub.prop(s_props, "enable_dat")
-            sub.prop(s_props, "cloth_contact_radius")
-            sub.prop(s_props, "cloth_contact_stiffness")
+            sub.enabled = s_props.enable_self_collision or (
+                s_props.enable_dat and s_props.enable_joint_body_dat
+            )
             sub.prop(s_props, "query_radius")
             sub.prop(s_props, "dat_gamma")
             sub.prop(s_props, "filter_rings")
             sub.prop(s_props, "reuse_contacts")
             col.separator()
-            col.prop(s_props, "enable_joint_body_dat")
             col.prop(s_props, "friction_eps")
             if s_props.bake_mode == "POINT_CACHE":
                 col.prop(s_props, "cache_dir")

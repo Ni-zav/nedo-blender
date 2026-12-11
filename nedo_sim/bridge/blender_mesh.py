@@ -853,18 +853,11 @@ def _collision_triangulation_group():
     return group
 
 
-def set_collision_triangulation(obj: bpy.types.Object) -> None:
-    """Use the rest mesh's quad diagonals in evaluated geometry during simulation."""
-    mesh = obj.data
+def collision_diagonals(mesh: bpy.types.Mesh) -> np.ndarray | None:
+    """Record the rest diagonal of each quad in mesh polygon order."""
     quads = {p.index: tuple(p.vertices) for p in mesh.polygons if p.loop_total == 4}
     if not quads:
-        remove_collision_triangulation(obj)
-        remove_collision_triangulation(obj, baked=True)
-        return
-
-    if mesh.users > 1:
-        obj.data = mesh.copy()
-        mesh = obj.data
+        return None
     mesh.calc_loop_triangles()
     diagonals = np.zeros(len(mesh.polygons), dtype=np.int32)
     for triangle in mesh.loop_triangles:
@@ -872,7 +865,22 @@ def set_collision_triangulation(obj: bpy.types.Object) -> None:
         if quad is not None:
             fixed = quad[0] in triangle.vertices and quad[2] in triangle.vertices
             diagonals[triangle.polygon_index] = 1 if fixed else 2
+    return diagonals
 
+
+def set_collision_triangulation(obj: bpy.types.Object, diagonals: np.ndarray | None = None) -> None:
+    """Use the rest mesh's quad diagonals in evaluated geometry during simulation."""
+    mesh = obj.data
+    if diagonals is None:
+        diagonals = collision_diagonals(mesh)
+    if diagonals is None:
+        remove_collision_triangulation(obj)
+        remove_collision_triangulation(obj, baked=True)
+        return
+
+    if mesh.users > 1:
+        obj.data = mesh.copy()
+        mesh = obj.data
     _face_attribute(mesh, _COLLISION_DIAGONAL_ATTR, "INT").data.foreach_set("value", diagonals)
     modifier = obj.modifiers.get(_COLLISION_TRIANGULATION)
     if modifier is None:
@@ -1026,6 +1034,11 @@ class ColliderManager:
     ) -> None:
         """Extract all collider meshes once per frame and detect static vs moving colliders."""
         self._frame_data.clear()
+        active_names = {obj.name for obj in collider_objects}
+        for name in self._prev_verts.keys() - active_names:
+            del self._prev_verts[name]
+            self._static_cache.pop(name, None)
+            self._tris_list_cache.pop(name, None)
         for col_obj in collider_objects:
             eval_obj = col_obj.evaluated_get(depsgraph) if depsgraph is not None else col_obj
             eval_mesh = eval_obj.to_mesh()
@@ -1065,7 +1078,7 @@ class ColliderManager:
                 if (
                     cached is not None
                     and cached[0].shape == verts_y.shape
-                    and cached[1].shape == tris.shape
+                    and np.array_equal(cached[1], tris)
                     and bool(np.max(np.abs(cached[0] - verts_y)) < 1e-6)
                 ):
                     cached_bvh = cached[2]

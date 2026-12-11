@@ -255,7 +255,7 @@ class NedoSolver:
 
     def _detect_contacts(self, reference: np.ndarray) -> ContactSnapshot:
         cfg = self.config
-        if not cfg.enable_self_collision or cfg.cloth_contact_stiffness <= 0.0:
+        if not cfg.enable_self_collision or (not cfg.enable_dat and cfg.cloth_contact_stiffness <= 0.0):
             return ContactSnapshot(reference.copy(), self._empty_pairs)
         native = self._native if cfg.use_native else None
         if native is not None:
@@ -640,12 +640,20 @@ class NedoSolver:
         )
 
         jdat = state.joint_body_dat
-        if jdat is None or not jdat.matches_topology(len(self.model.rest), len(body_target), len(body_faces)):
+        if (
+            jdat is None
+            or jdat.enable_self_collision != cfg.enable_self_collision
+            or jdat.query_radius != cfg.query_radius
+            or jdat.gamma != cfg.dat_gamma
+            or jdat.edge_eps != cfg.edge_eps
+            or not jdat.matches_body(body_target, body_faces)
+        ):
             jdat = JointBodyDAT(
                 self.model.rest, self.model.faces, self.model.edges,
                 self.model.vt_filter, self.model.ee_filter,
                 body_target, body_faces,
                 query_radius=cfg.query_radius, gamma=cfg.dat_gamma, edge_eps=cfg.edge_eps,
+                enable_self_collision=cfg.enable_self_collision,
             )
             state.joint_body_dat = jdat
 
@@ -658,7 +666,25 @@ class NedoSolver:
             enable_self_collision=cfg.enable_self_collision,
         )
         body_curr = body_target.copy() if advanced else body_prev.copy()
-        if advanced or jdat.snapshot is None or not cfg.reuse_contacts:
+        pins_moving = self.has_pins and control.pin_targets is not None and not np.array_equal(
+            candidate[self.pin_indices], target[self.pin_indices],
+        )
+        if pins_moving:
+            prescribed = candidate.copy()
+            prescribed[self.pin_indices] = target[self.pin_indices]
+            # A clear sweep can reach the full target. Let DAT limit any blocked motion.
+            if jdat.pin_sweep_is_clear(candidate, prescribed, body_curr):
+                candidate = prescribed
+                if not advanced:
+                    # The original pins may have blocked the collider carry.
+                    advanced = jdat.advance_translating_body(
+                        candidate, body_prev, body_target, self.model.pinned,
+                        enable_self_collision=cfg.enable_self_collision,
+                    )
+                    if advanced:
+                        body_curr = body_target.copy()
+
+        if pins_moving or advanced or jdat.snapshot is None or not cfg.reuse_contacts:
             jdat.detect(np.concatenate([candidate, body_curr], axis=0), native=native)
 
         for _ in range(8):
@@ -728,6 +754,10 @@ class NedoSolver:
         ):
             candidate = self._step_joint_body(state, control, inertial, target, native)
         else:
+            if state.joint_body_dat is not None:
+                # Joint detection can filter out cloth pairs that this path needs.
+                state.joint_body_dat = None
+                state.collision_snapshot = None
             # Prepare collision snapshot and initial candidate
             if cfg.enable_dat and cfg.enable_self_collision:
                 if not cfg.reuse_contacts or state.collision_snapshot is None:
@@ -825,7 +855,7 @@ class NedoSolver:
         state.previous_velocity = state.velocity
         state.velocity = (candidate - state.positions) * inv_dt
         state.positions = candidate
-        if not cfg.reuse_contacts:
+        if not cfg.reuse_contacts or (not cfg.enable_self_collision and state.joint_body_dat is None):
             state.collision_snapshot = None
         state.frame += 1
 
