@@ -80,6 +80,7 @@ class BakeSession:
     tear_frames: dict[str, np.ndarray] = field(default_factory=dict)
     staged_keys: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     added_shape_bases: set[str] = field(default_factory=set)
+    original_shared_meshes: dict[str, bpy.types.Mesh] = field(default_factory=dict)
     frames_baked: int = 0
     cache_stage: tempfile.TemporaryDirectory | None = None
 
@@ -760,6 +761,11 @@ class SimulationSession:
         try:
             self.reset(scene)
             scene.frame_set(frame_start)
+            for obj in self._active_sim_objects(scene):
+                if obj.data.users > 1:
+                    original = obj.data
+                    obj.data = original.copy()
+                    bake_ctx.original_shared_meshes[obj.name] = original
             if not self.initialize(scene, context.evaluated_depsgraph_get()):
                 self.finish_bake(context, bake_ctx)
                 return None
@@ -898,7 +904,13 @@ class SimulationSession:
                     published = True
             finally:
                 if not published:
-                    self._discard_bake_output(scene, bake_ctx)
+                    try:
+                        self._discard_bake_output(scene, bake_ctx)
+                    finally:
+                        for name, mesh in bake_ctx.original_shared_meshes.items():
+                            obj = scene.objects.get(name)
+                            if obj is not None and obj.type == "MESH":
+                                obj.data = mesh
         return bake_ctx.frames_baked, (time.perf_counter() - bake_ctx.t0)
 
     def _discard_bake_output(self, scene: bpy.types.Scene, bake_ctx: BakeSession) -> None:

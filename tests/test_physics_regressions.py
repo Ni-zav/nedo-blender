@@ -341,6 +341,24 @@ def test_joint_body_dat_checks_prescribed_pin_sweeps() -> None:
             pin_targets=blocked_target, body_mesh_verts=layer, body_mesh_faces=faces[:1],
         ))
         assert state.positions[:3, 1].max() < layer[0, 1], solver.backend_name
+
+        # A pin layer can clear the path for a moving collider.
+        cfg.enable_self_collision = True
+        carry_rest = np.concatenate([triangle, triangle + np.array([0, 0.1, 0], dtype=np.float32)])
+        carry_pins = ~pinned
+        carry_model = build_cloth_model(carry_rest, faces, pinned=carry_pins)
+        carry_solver = NedoSolver(carry_model, network, cfg)
+        carry_state = carry_solver.create_state()
+        collider = np.array([[-1, 0, -1], [1, 0, -1], [0, 0, 1]], dtype=np.float32)
+        lifted = triangle + np.array([0, 0.5, 0], dtype=np.float32)
+        carry_solver.step(carry_state, SimControl(
+            pin_targets=lifted,
+            body_mesh_prev_verts=collider + np.array([0, -0.2, 0], dtype=np.float32),
+            body_mesh_verts=collider + np.array([0, 0.2, 0], dtype=np.float32),
+            body_mesh_faces=faces[:1],
+        ))
+        assert carry_state.positions[~carry_pins, 1].min() > 0.2, solver.backend_name
+        np.testing.assert_array_equal(carry_state.positions[carry_pins], lifted)
     print("[DAT] Pin sweeps preserve layer and collider separation and reach clear targets")
 
 

@@ -762,6 +762,60 @@ def test_blender_point_contacts_keep_first_collider_motion_if_available() -> Non
         nedo_sim.unregister()
 
 
+def test_blender_point_cache_preserves_linked_mesh_if_available() -> None:
+    try:
+        import bpy
+    except ImportError:
+        return
+
+    import nedo_sim
+    from nedo_sim.bridge import get_session
+
+    def coords(mesh):
+        values = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
+        mesh.vertices.foreach_get("co", values)
+        return values
+
+    nedo_sim.register()
+    try:
+        for publish in (False, True):
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            ctx = bpy.context
+            bpy.ops.mesh.primitive_plane_add(size=2, location=(0, 0, -3))
+            collider = ctx.object
+            collider.nedo_obj.role = "COLLIDER"
+            collider.hide_viewport = True
+            bpy.ops.mesh.primitive_grid_add(x_subdivisions=4, y_subdivisions=4, size=0.5, location=(0, 0, 1))
+            cloth = ctx.object
+            cloth.nedo_obj.role = "CLOTH"
+            source_mesh = cloth.data
+            rest = coords(source_mesh)
+            linked = bpy.data.objects.new("Linked object", source_mesh)
+            ctx.scene.collection.objects.link(linked)
+            session = get_session()
+
+            with tempfile.TemporaryDirectory() as temp:
+                ctx.scene.nedo_scene.cache_dir = temp
+                bake = session.begin_bake(ctx, 1, 3, mode="POINT_CACHE")
+                session.step_bake_frame(ctx, bake, 1)
+                session.step_bake_frame(ctx, bake, 2)
+                assert not np.array_equal(coords(cloth.data), rest)
+                collider.hide_viewport = False
+                ctx.view_layer.update()
+                session.step_bake_frame(ctx, bake, 3)
+                session.finish_bake(ctx, bake, keep_output=publish)
+                assert linked.data == source_mesh
+                np.testing.assert_array_equal(coords(linked.data), rest)
+                if publish:
+                    assert cloth.modifiers.get("NeDO_Cache") is not None
+                else:
+                    assert cloth.data == source_mesh
+                    assert cloth.modifiers.get("NeDO_Cache") is None
+        print("[Blender] Point Cache publication and cancellation preserve linked geometry")
+    finally:
+        nedo_sim.unregister()
+
+
 def test_blender_collider_bvh_refreshes_after_diagonal_change_if_available() -> None:
     try:
         import bpy
@@ -922,5 +976,6 @@ if __name__ == "__main__":
     test_blender_joint_body_live_changes_if_available()
     test_blender_point_contacts_keep_first_collider_motion_if_available()
     test_blender_collider_bvh_refreshes_after_diagonal_change_if_available()
+    test_blender_point_cache_preserves_linked_mesh_if_available()
     test_multilayer_zero_interpenetration_if_available()
     print("\nALL ASYNC & DIAGNOSTICS TESTS PASSED!")

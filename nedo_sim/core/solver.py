@@ -675,6 +675,14 @@ class NedoSolver:
             # A clear sweep can reach the full target. Let DAT limit any blocked motion.
             if jdat.pin_sweep_is_clear(candidate, prescribed, body_curr):
                 candidate = prescribed
+                if not advanced:
+                    # The original pins may have blocked the collider carry.
+                    advanced = jdat.advance_translating_body(
+                        candidate, body_prev, body_target, self.model.pinned,
+                        enable_self_collision=cfg.enable_self_collision,
+                    )
+                    if advanced:
+                        body_curr = body_target.copy()
 
         if pins_moving or advanced or jdat.snapshot is None or not cfg.reuse_contacts:
             jdat.detect(np.concatenate([candidate, body_curr], axis=0), native=native)
