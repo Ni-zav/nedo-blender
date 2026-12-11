@@ -1034,6 +1034,11 @@ class ColliderManager:
     ) -> None:
         """Extract all collider meshes once per frame and detect static vs moving colliders."""
         self._frame_data.clear()
+        active_names = {obj.name for obj in collider_objects}
+        for name in self._prev_verts.keys() - active_names:
+            del self._prev_verts[name]
+            self._static_cache.pop(name, None)
+            self._tris_list_cache.pop(name, None)
         for col_obj in collider_objects:
             eval_obj = col_obj.evaluated_get(depsgraph) if depsgraph is not None else col_obj
             eval_mesh = eval_obj.to_mesh()

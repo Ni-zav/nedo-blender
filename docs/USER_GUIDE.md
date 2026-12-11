@@ -21,6 +21,7 @@ Everything you need for 90% of simulations is right at the top of the **NeDO** s
      If you edit the mesh coordinates after pausing, the edited mesh becomes the rest pose when NeDO rebuilds the simulation.
    - **Bake Timeline**: Starts from rest and simulates `Start..End` asynchronously with interactive progress feedback (`ESC` to cancel immediately). It writes either a compact **Point Cache (`.pc2`)** with a non-destructive `NeDO_Cache` modifier (`MESH_CACHE`) or classic animated **Shape Keys** (`NeDO_F0001`, ...). Both modes preserve cloth tears with a Geometry Nodes modifier saved in the `.blend` file. **Clear Bake** also removes the baked tear mask.
    - Baking gives each simulated object its own mesh data if it shares a mesh with another object. Canceling a bake restores the original mesh links.
+   - Preview collision triangulation can also give a shared cloth mesh its own data. Reset preserves the separate mesh.
    - **Demo Buttons**: One-click **Cloth**, **2-Layer**, and **Soft Body** test scenes.
 
 ---
