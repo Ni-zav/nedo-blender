@@ -778,8 +778,11 @@ def test_blender_bakes_preserve_linked_mesh_if_available() -> None:
     except ImportError:
         return
 
+    from types import SimpleNamespace
+
     import nedo_sim
     from nedo_sim.bridge import get_session
+    from nedo_sim.operators import NEDO_OT_bake_timeline
 
     def coords(mesh):
         values = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
@@ -815,7 +818,23 @@ def test_blender_bakes_preserve_linked_mesh_if_available() -> None:
                 collider.hide_viewport = False
                 ctx.view_layer.update()
                 session.step_bake_frame(ctx, bake, 3)
-                session.finish_bake(ctx, bake, keep_output=publish)
+                if publish:
+                    operator = SimpleNamespace(
+                        _bake_ctx=bake, _cleanup_modal=lambda context: None, report=lambda *args: None,
+                    )
+                    escape = SimpleNamespace(type="ESC", value="PRESS")
+                    assert NEDO_OT_bake_timeline.modal(operator, ctx, escape) == {"CANCELLED"}
+                    assert cloth.data != source_mesh
+                else:
+                    old_name = cloth.name
+                    private_name = cloth.data.name
+                    cloth.name = "Renamed cloth"
+                    replacement_mesh = bpy.data.meshes.new("Replacement mesh")
+                    replacement = bpy.data.objects.new(old_name, replacement_mesh)
+                    ctx.scene.collection.objects.link(replacement)
+                    session.finish_bake(ctx, bake, keep_output=False)
+                    assert replacement.data == replacement_mesh
+                    assert bpy.data.meshes.get(private_name) is None
                 assert linked.data == source_mesh
                 np.testing.assert_array_equal(coords(linked.data), rest)
                 assert linked.data.shape_keys is None
@@ -827,6 +846,49 @@ def test_blender_bakes_preserve_linked_mesh_if_available() -> None:
                 else:
                     assert "NeDO_F0003" in cloth.data.shape_keys.key_blocks
         print("[Blender] Point Cache and Shape Keys bakes preserve linked geometry")
+    finally:
+        nedo_sim.unregister()
+
+
+def test_blender_preview_preserves_linked_mesh_in_other_scene_if_available() -> None:
+    try:
+        import bpy
+    except ImportError:
+        return
+
+    import nedo_sim
+    from nedo_sim.bridge import get_session
+
+    nedo_sim.register()
+    try:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        ctx = bpy.context
+        bpy.ops.mesh.primitive_grid_add(x_subdivisions=4, y_subdivisions=4, size=0.5, location=(0, 0, 1))
+        cloth = ctx.object
+        cloth.nedo_obj.role = "CLOTH"
+        original = cloth.data
+        rest = [tuple(vertex.co) for vertex in original.vertices]
+        other_scene = bpy.data.scenes.new("Other scene")
+        linked = bpy.data.objects.new("Linked object", original)
+        other_scene.collection.objects.link(linked)
+
+        bpy.ops.mesh.primitive_plane_add(size=2, location=(0, 0, -3))
+        collider = ctx.object
+        collider.nedo_obj.role = "COLLIDER"
+        collider.hide_viewport = True
+        session = get_session()
+        assert session.initialize(ctx.scene) == 1
+        session.step_frame(ctx)
+        assert cloth.data != original
+        assert [tuple(vertex.co) for vertex in cloth.data.vertices] != rest
+        collider.hide_viewport = False
+        ctx.view_layer.update()
+        session.step_frame(ctx)
+        session.reset(ctx.scene)
+        assert linked.data == original
+        assert [tuple(vertex.co) for vertex in original.vertices] == rest
+        assert [tuple(vertex.co) for vertex in cloth.data.vertices] == rest
+        print("[Blender] Preview and Reset preserve linked geometry in another scene")
     finally:
         nedo_sim.unregister()
 
@@ -992,5 +1054,6 @@ if __name__ == "__main__":
     test_blender_point_contacts_keep_first_collider_motion_if_available()
     test_blender_collider_bvh_refreshes_after_diagonal_change_if_available()
     test_blender_bakes_preserve_linked_mesh_if_available()
+    test_blender_preview_preserves_linked_mesh_in_other_scene_if_available()
     test_multilayer_zero_interpenetration_if_available()
     print("\nALL ASYNC & DIAGNOSTICS TESTS PASSED!")

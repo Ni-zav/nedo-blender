@@ -359,6 +359,20 @@ def test_joint_body_dat_checks_prescribed_pin_sweeps() -> None:
         ))
         assert carry_state.positions[~carry_pins, 1].min() > 0.2, solver.backend_name
         np.testing.assert_array_equal(carry_state.positions[carry_pins], lifted)
+
+        # The same carry must stop when a stationary face blocks the cloth.
+        stationary = collider + np.array([0, 0.15, 0], dtype=np.float32)
+        body_previous = np.concatenate([collider + np.array([0, -0.2, 0], dtype=np.float32), stationary])
+        body_next = np.concatenate([collider + np.array([0, 0.2, 0], dtype=np.float32), stationary])
+        for pins_must_move in (False, True):
+            cloth_model = carry_model if pins_must_move else build_cloth_model(triangle, faces[:1])
+            blocked_solver = NedoSolver(cloth_model, network, cfg)
+            blocked_state = blocked_solver.create_state()
+            blocked_solver.step(blocked_state, SimControl(
+                pin_targets=lifted if pins_must_move else None,
+                body_mesh_prev_verts=body_previous, body_mesh_verts=body_next, body_mesh_faces=faces,
+            ))
+            assert blocked_state.positions[:3, 1].max() < stationary[0, 1], solver.backend_name
     print("[DAT] Pin sweeps preserve layer and collider separation and reach clear targets")
 
 

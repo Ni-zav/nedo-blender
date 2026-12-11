@@ -54,6 +54,7 @@ from .point_cache import PC2Writer, attach_mesh_cache_modifier, remove_mesh_cach
 @dataclass
 class ObjectSimEntry:
     obj_name: str
+    obj_uid: int
     role: str  # "CLOTH" | "SOFTBODY"
     model: ClothModel | TetModel
     solver: NedoSolver
@@ -74,15 +75,22 @@ class BakeSession:
     orig_frame: int
     orig_subframe: float
     t0: float
-    obj_names: list[str]
+    objects: dict[str, tuple[bpy.types.Object, bpy.types.Mesh]] = field(default_factory=dict)
     writers: dict[str, PC2Writer] = field(default_factory=dict)
     cache_paths: dict[str, Path] = field(default_factory=dict)
     tear_frames: dict[str, np.ndarray] = field(default_factory=dict)
     staged_keys: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     added_shape_bases: set[str] = field(default_factory=set)
-    original_shared_meshes: dict[str, bpy.types.Mesh] = field(default_factory=dict)
+    original_shared_meshes: list[tuple[bpy.types.Object, bpy.types.Mesh, bpy.types.Mesh]] = field(default_factory=list)
     frames_baked: int = 0
     cache_stage: tempfile.TemporaryDirectory | None = None
+
+    def target(self, name: str) -> bpy.types.Object | None:
+        obj, mesh = self.objects[name]
+        try:
+            return obj if obj.type == "MESH" and obj.data == mesh else None
+        except ReferenceError:
+            return None
 
 
 @dataclass
@@ -223,9 +231,10 @@ class SimulationSession:
 
     def _iter_member_objects(self, scene: bpy.types.Scene):
         """Yield (obj, local_rest) for every simulated Blender object."""
+        objects_by_uid = {obj.session_uid: obj for obj in scene.objects if obj.type == "MESH"}
         for entry in self.entries.values():
-            obj = scene.objects.get(entry.obj_name)
-            if obj is not None and obj.type == "MESH":
+            obj = objects_by_uid.get(entry.obj_uid)
+            if obj is not None:
                 yield obj, entry.local_rest
 
     @staticmethod
@@ -305,6 +314,7 @@ class SimulationSession:
             pin_binding = PinBinding.build(obj, model, pin_idx, depsgraph=depsgraph)
             self.entries[obj.name] = ObjectSimEntry(
                 obj_name=obj.name,
+                obj_uid=obj.session_uid,
                 role=o_props.role,
                 model=model,
                 solver=solver,
@@ -465,8 +475,12 @@ class SimulationSession:
         for name in active_names:
             entry = self.entries.get(name)
             obj = scene.objects.get(name)
-            if entry is None or obj is None or obj.type != "MESH":
+            if entry is None or obj is None or obj.type != "MESH" or obj.session_uid != entry.obj_uid:
                 continue
+            if not self.is_baking and obj.data.users > 1:
+                # A preview must not write simulated coordinates into another object's mesh.
+                obj.data = obj.data.copy()
+                obj.data.use_fake_user = False
             apply_positions_to_object(
                 obj, entry.state.positions, entry.model,
                 preview_rest=None if self.is_baking else entry.local_rest,
@@ -520,7 +534,7 @@ class SimulationSession:
         active_items: list[tuple[ObjectSimEntry, bpy.types.Object]] = []
         for entry in list(self.entries.values()):
             obj = scene.objects.get(entry.obj_name)
-            if obj is None or obj.type != "MESH":
+            if obj is None or obj.type != "MESH" or obj.session_uid != entry.obj_uid:
                 continue
             self._update_entry_config(scene, obj, entry, has_colliders=bool(colliders))
             entry.pin_binding.begin_frame(scene, depsgraph)
@@ -564,7 +578,7 @@ class SimulationSession:
         for name in plan.active_names:
             entry = self.entries.get(name)
             obj = scene.objects.get(name)
-            if entry is not None and obj is not None and obj.type == "MESH":
+            if entry is not None and obj is not None and obj.type == "MESH" and obj.session_uid == entry.obj_uid:
                 items.append((entry, obj))
 
         if not items:
@@ -682,7 +696,7 @@ class SimulationSession:
         active_items: list[tuple[ObjectSimEntry, bpy.types.Object]] = []
         for entry in list(self.entries.values()):
             obj = scene.objects.get(entry.obj_name)
-            if obj is None or obj.type != "MESH":
+            if obj is None or obj.type != "MESH" or obj.session_uid != entry.obj_uid:
                 continue
             self._update_entry_config(scene, obj, entry, has_colliders=bool(colliders))
             entry.pin_binding.begin_frame(scene, depsgraph)
@@ -754,7 +768,6 @@ class SimulationSession:
             orig_frame=scene.frame_current,
             orig_subframe=scene.frame_subframe,
             t0=time.perf_counter(),
-            obj_names=[],
         )
         self.is_live_playing = False
         self.is_baking = True
@@ -764,8 +777,10 @@ class SimulationSession:
             for obj in self._active_sim_objects(scene):
                 if obj.data.users > 1:
                     original = obj.data
-                    obj.data = original.copy()
-                    bake_ctx.original_shared_meshes[obj.name] = original
+                    private = original.copy()
+                    private.use_fake_user = False
+                    bake_ctx.original_shared_meshes.append((obj, original, private))
+                    obj.data = private
             if not self.initialize(scene, context.evaluated_depsgraph_get()):
                 self.finish_bake(context, bake_ctx)
                 return None
@@ -778,7 +793,7 @@ class SimulationSession:
 
     def _prepare_bake_targets(self, scene: bpy.types.Scene, bake_ctx: BakeSession) -> None:
         member_objs = [obj for obj, _ in self._iter_member_objects(scene)]
-        bake_ctx.obj_names = [obj.name for obj in member_objs]
+        bake_ctx.objects = {obj.name: (obj, obj.data) for obj in member_objs}
         for obj in member_objs:
             remove_mesh_cache_modifier(obj)
             remove_baked_tear_mask(obj)
@@ -805,9 +820,8 @@ class SimulationSession:
 
     def record_baked_frame(self, context: bpy.types.Context, bake_ctx: BakeSession, frame: int) -> None:
         """Write current simulated state for `frame` into the active bake target."""
-        scene = context.scene
-        for name in bake_ctx.obj_names:
-            obj = scene.objects.get(name)
+        for name in bake_ctx.objects:
+            obj = bake_ctx.target(name)
             entry = self.entries.get(name)
             if obj is None or entry is None:
                 continue
@@ -875,8 +889,8 @@ class SimulationSession:
                         for writer in bake_ctx.writers.values():
                             writers.callback(writer.close)
                     if publish:
-                        for name in bake_ctx.obj_names:
-                            obj = scene.objects.get(name)
+                        for name in bake_ctx.objects:
+                            obj = bake_ctx.target(name)
                             if obj is not None:
                                 mark_baked_collision_triangulation(obj)
                 finally:
@@ -884,18 +898,18 @@ class SimulationSession:
 
                 if publish and bake_ctx.mode == "POINT_CACHE":
                     for name, pc2_path in bake_ctx.cache_paths.items():
-                        obj = scene.objects.get(name)
+                        obj = bake_ctx.target(name)
                         if obj is not None:
                             bake_ctx.writers[name].path.replace(pc2_path)
                             attach_mesh_cache_modifier(obj, pc2_path, frame_start=bake_ctx.frame_start)
 
                 if publish:
                     for name, tear_frames in bake_ctx.tear_frames.items():
-                        obj = scene.objects.get(name)
+                        obj = bake_ctx.target(name)
                         if obj is not None and obj.type == "MESH" and len(obj.data.polygons) == len(tear_frames):
                             attach_baked_tear_mask(obj, tear_frames)
-                    for name in bake_ctx.obj_names:
-                        obj = scene.objects.get(name)
+                    for name in bake_ctx.objects:
+                        obj = bake_ctx.target(name)
                         if obj is None:
                             continue
                         self._clear_object_shape_keys(obj)
@@ -905,17 +919,25 @@ class SimulationSession:
             finally:
                 if not published:
                     try:
-                        self._discard_bake_output(scene, bake_ctx)
+                        self._discard_bake_output(bake_ctx)
                     finally:
-                        for name, mesh in bake_ctx.original_shared_meshes.items():
-                            obj = scene.objects.get(name)
-                            if obj is not None and obj.type == "MESH":
-                                obj.data = mesh
+                        for obj, original, private in bake_ctx.original_shared_meshes:
+                            try:
+                                if obj.data == private:
+                                    obj.data = original
+                            except ReferenceError:
+                                # The user can delete a target during a modal bake.
+                                pass
+                            try:
+                                if private.users == 0:
+                                    bpy.data.meshes.remove(private)
+                            except ReferenceError:
+                                pass
         return bake_ctx.frames_baked, (time.perf_counter() - bake_ctx.t0)
 
-    def _discard_bake_output(self, scene: bpy.types.Scene, bake_ctx: BakeSession) -> None:
-        for name in bake_ctx.obj_names:
-            obj = scene.objects.get(name)
+    def _discard_bake_output(self, bake_ctx: BakeSession) -> None:
+        for name in bake_ctx.objects:
+            obj = bake_ctx.target(name)
             if obj is not None and obj.type == "MESH":
                 remove_mesh_cache_modifier(obj)
                 remove_baked_tear_mask(obj)

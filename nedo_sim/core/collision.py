@@ -1115,6 +1115,22 @@ class JointBodyDAT:
                 # Carry blocking cloth together, with its original relative spacing.
                 carry_ids = np.union1d(carry_ids, conflicts)
                 proposed[carry_ids] = deform[carry_ids] + carry
+        if np.any(~moving):
+            # Carry only if free cloth stays on its original side of stationary
+            # collider faces. The moving faces drive the carry.
+            stationary_ids, stationary_faces = np.unique(faces[~moving], return_inverse=True)
+            stationary_faces = stationary_faces.reshape(-1, 3).astype(np.int32) + self.nv
+            stationary_edges, _, _ = mesh_topology(stationary_faces)
+            stationary = body_target[stationary_ids]
+            empty = np.empty(0, dtype=np.int64)
+            conflicts = _swept_cloth_conflicts(
+                np.concatenate([deform, stationary]), np.concatenate([proposed, stationary]),
+                np.concatenate([self.faces_comb[:self.nf], stationary_faces]),
+                np.concatenate([self.edges_comb[:self.ne], stationary_edges]),
+                empty, empty, margin, cross_only=(self.nv, self.nf, self.ne),
+            )
+            if len(conflicts):
+                return False
         deform[:] = proposed
         return True
 
