@@ -146,6 +146,11 @@ def test_native_network_checks_csr_offsets() -> None:
     pinned = np.zeros(3, dtype=bool)
     update, _ = native.network_forward(network, gradient, history, pinned, graph)
     assert np.isfinite(update).all()
+    expected_update, expected_history = network.forward(gradient, history, pinned, graph)
+    with patch.object(native.lib, "network_forward", side_effect=MemoryError):
+        fallback_update, fallback_history = native.network_forward(network, gradient, history, pinned, graph)
+    np.testing.assert_array_equal(fallback_update, expected_update)
+    np.testing.assert_array_equal(fallback_history.log_scale, expected_history.log_scale)
     graph.row_ptr[1] = graph.row_ptr[-1] + 1
     try:
         native.network_forward(network, gradient, history, pinned, graph)
@@ -153,7 +158,7 @@ def test_native_network_checks_csr_offsets() -> None:
         assert "row offsets" in str(exc)
     else:
         raise AssertionError("Expected the native wrapper to reject unordered graph offsets")
-    print("[Native] Network wrapper rejects invalid CSR offsets")
+    print("[Native] Network wrapper rejects invalid CSR offsets and falls back on allocation failure")
 
 
 def test_native_large_vertex_grad_and_gemm() -> None:

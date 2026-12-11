@@ -253,14 +253,18 @@ class NativeBackend:
 
         if n == 0 or not self.supports_network(net):
             return net.forward(grad, history, pinned, graph)
-        rc = self.lib.network_forward(
-            n, net.width, net.depth, self._network_weights(net),
-            (
-                grad, history.last_gradient, history.last_update, history.log_scale,
-                pin_u8, graph.neighbors, graph.row_ptr, raw_grad, update, log_scale,
-            ),
-        )
+        try:
+            rc = self.lib.network_forward(
+                n, net.width, net.depth, self._network_weights(net),
+                (
+                    grad, history.last_gradient, history.last_update, history.log_scale,
+                    pin_u8, graph.neighbors, graph.row_ptr, raw_grad, update, log_scale,
+                ),
+            )
+        except MemoryError:
+            rc = -1
         if rc != 0:
+            del raw_grad, update, log_scale
             return net.forward(grad, history, pinned, graph)
         return update, History(raw_grad, update, log_scale)
 
