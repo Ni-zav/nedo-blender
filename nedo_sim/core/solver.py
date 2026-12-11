@@ -255,7 +255,7 @@ class NedoSolver:
 
     def _detect_contacts(self, reference: np.ndarray) -> ContactSnapshot:
         cfg = self.config
-        if not cfg.enable_self_collision or cfg.cloth_contact_stiffness <= 0.0:
+        if not cfg.enable_self_collision or (not cfg.enable_dat and cfg.cloth_contact_stiffness <= 0.0):
             return ContactSnapshot(reference.copy(), self._empty_pairs)
         native = self._native if cfg.use_native else None
         if native is not None:
@@ -743,6 +743,10 @@ class NedoSolver:
         ):
             candidate = self._step_joint_body(state, control, inertial, target, native)
         else:
+            if state.joint_body_dat is not None:
+                # Joint detection can filter out cloth pairs that this path needs.
+                state.joint_body_dat = None
+                state.collision_snapshot = None
             # Prepare collision snapshot and initial candidate
             if cfg.enable_dat and cfg.enable_self_collision:
                 if not cfg.reuse_contacts or state.collision_snapshot is None:
@@ -840,7 +844,7 @@ class NedoSolver:
         state.previous_velocity = state.velocity
         state.velocity = (candidate - state.positions) * inv_dt
         state.positions = candidate
-        if not cfg.reuse_contacts:
+        if not cfg.reuse_contacts or (not cfg.enable_self_collision and state.joint_body_dat is None):
             state.collision_snapshot = None
         state.frame += 1
 

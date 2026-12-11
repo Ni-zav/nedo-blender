@@ -722,6 +722,46 @@ def test_blender_joint_body_live_changes_if_available() -> None:
         nedo_sim.unregister()
 
 
+def test_blender_point_contacts_keep_first_collider_motion_if_available() -> None:
+    try:
+        import bpy
+    except ImportError:
+        return
+
+    import nedo_sim
+    from nedo_sim.bridge import get_session
+
+    nedo_sim.register()
+    try:
+        for role in ("CLOTH", "SOFTBODY"):
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            ctx = bpy.context
+            scene = ctx.scene
+            scene.nedo_scene.enable_self_collision = True
+            bpy.ops.mesh.primitive_plane_add(size=2)
+            collider = ctx.object
+            collider.nedo_obj.role = "COLLIDER"
+            if role == "CLOTH":
+                for height in (0.02, 0.04):
+                    bpy.ops.mesh.primitive_plane_add(size=0.2, location=(0, 0, height))
+                    ctx.object.nedo_obj.role = role
+            else:
+                bpy.ops.mesh.primitive_cube_add(size=0.2, location=(0, 0, 0.11))
+                ctx.object.nedo_obj.role = role
+                ctx.object.nedo_obj.tet_resolution = 2
+
+            session = get_session()
+            assert session.initialize(scene) == (2 if role == "CLOTH" else 1)
+            collider.location.x = 0.10
+            ctx.view_layer.update()
+            session.step_frame(ctx)
+            previous, current, _ = session.colliders.combined_mesh_substep(0, 1)
+            np.testing.assert_allclose(current[:, 0] - previous[:, 0], 0.10, rtol=0, atol=1e-7)
+        print("[Blender] Coupled cloth and soft body retain collider motion on the first step")
+    finally:
+        nedo_sim.unregister()
+
+
 def test_bvh_exact_contact_parity() -> None:
     native = get_native_backend()
     if native is None:
@@ -847,5 +887,6 @@ if __name__ == "__main__":
     test_blender_softbody_colliders_if_available()
     test_blender_cloth_collider_faces_if_available()
     test_blender_joint_body_live_changes_if_available()
+    test_blender_point_contacts_keep_first_collider_motion_if_available()
     test_multilayer_zero_interpenetration_if_available()
     print("\nALL ASYNC & DIAGNOSTICS TESTS PASSED!")

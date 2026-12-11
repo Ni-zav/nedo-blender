@@ -305,6 +305,38 @@ def test_joint_body_dat_prevents_tunneling() -> None:
     print("[DAT] Translating plane preserves both sides and respects its finite extent")
 
 
+def test_self_collision_refreshes_after_mode_change() -> None:
+    weights, network_config = load_weights()
+    weights["direction_head.2.weight"].fill(0)
+    weights["direction_head.2.bias"].fill(0)
+    network = LearnedOptimizer(weights, network_config)
+    triangle = np.array([[0, 0, 0], [0.04, 0, 0], [0, 0, 0.04]], dtype=np.float32)
+    rest = np.concatenate([triangle, triangle + np.array([0, 0.0025, 0], dtype=np.float32)])
+    faces = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int32)
+    model = build_cloth_model(rest, faces)
+    body = triangle + np.array([0, -3, 0], dtype=np.float32)
+    control = SimControl(body_mesh_verts=body, body_mesh_faces=faces[:1])
+    for use_native in (False, True):
+        for start_with_joint_dat in (False, True):
+            cfg = SimConfig(
+                enable_self_collision=False, enable_joint_body_dat=start_with_joint_dat,
+                use_native=use_native, initialization="inertial", gravity=0.0,
+                iterations=1, cloth_contact_stiffness=0.0,
+            )
+            solver = NedoSolver(model, network, cfg)
+            state = solver.create_state()
+            solver.step(state, control)
+            cfg.enable_joint_body_dat = False
+            cfg.enable_self_collision = True
+            # The layers would cross without DAT, within one contact snapshot's budget.
+            state.velocity[3:, 1] = -0.004 / cfg.dt
+            solver.step(state, control)
+            gap = state.positions[3:, 1].min() - state.positions[:3, 1].max()
+            assert gap > 0, (solver.backend_name, start_with_joint_dat, gap)
+            assert state.joint_body_dat is None
+    print("[DAT] Self-collision checks resume when the contact mode changes")
+
+
 def test_swept_broad_phase_matches_exhaustive_overlap() -> None:
     rng = np.random.default_rng(74)
     points = rng.uniform(-4.0, 4.0, (129, 3)).astype(np.float32)
@@ -525,6 +557,7 @@ if __name__ == "__main__":
     test_stitched_cloth_with_self_collision_and_dat()
     test_cloth_stretch_and_crease_plasticity()
     test_joint_body_dat_prevents_tunneling()
+    test_self_collision_refreshes_after_mode_change()
     test_swept_broad_phase_matches_exhaustive_overlap()
     test_joint_body_dat_preserves_swept_cloth_layers()
     test_coupled_heterogeneous_cloth_and_softbody()

@@ -322,10 +322,8 @@ class SimulationSession:
             self._coupled_group = None
 
         self.colliders.reset()
-        if self._coupled_group is None and any(
-            entry.solver.config.enable_joint_body_dat for entry in self.entries.values()
-        ):
-            # Seed collider motion at the rest frame, before the first animated step.
+        if colliders and self.entries:
+            # Point contacts and joint projection both use collider motion.
             self.colliders.begin_frame(colliders, depsgraph or bpy.context.evaluated_depsgraph_get())
         self.total_steps = 0
         return len(self.entries)
