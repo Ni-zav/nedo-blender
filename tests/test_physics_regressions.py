@@ -305,6 +305,45 @@ def test_joint_body_dat_prevents_tunneling() -> None:
     print("[DAT] Translating plane preserves both sides and respects its finite extent")
 
 
+def test_joint_body_dat_checks_prescribed_pin_sweeps() -> None:
+    weights, network_config = load_weights()
+    weights["direction_head.2.weight"].fill(0)
+    weights["direction_head.2.bias"].fill(0)
+    network = LearnedOptimizer(weights, network_config)
+    triangle = np.array([[0, 0, 0], [0.04, 0, 0], [0, 0, 0.04]], dtype=np.float32)
+    layer = triangle + np.array([0, 0.0025, 0], dtype=np.float32)
+    rest = np.concatenate([triangle, layer])
+    faces = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int32)
+    pinned = np.array([True, True, True, False, False, False])
+    model = build_cloth_model(rest, faces, pinned=pinned)
+    for use_native in (False, True):
+        cfg = SimConfig(
+            use_native=use_native, gravity=0, iterations=1,
+            enable_joint_body_dat=True, cloth_contact_stiffness=0.0,
+        )
+        solver = NedoSolver(model, network, cfg)
+        distant_body = triangle + np.array([0, -3, 0], dtype=np.float32)
+        blocked_target = triangle + np.array([0, 0.004, 0], dtype=np.float32)
+        clear_target = triangle + np.array([0, -0.1, 0], dtype=np.float32)
+        state = solver.create_state()
+        solver.step(state, SimControl(
+            pin_targets=blocked_target, body_mesh_verts=distant_body, body_mesh_faces=faces[:1],
+        ))
+        assert state.positions[3:, 1].min() > state.positions[:3, 1].max(), solver.backend_name
+        solver.step(state, SimControl(
+            pin_targets=clear_target, body_mesh_verts=distant_body, body_mesh_faces=faces[:1],
+        ))
+        np.testing.assert_array_equal(state.positions[pinned], clear_target)
+
+        cfg.enable_self_collision = False
+        state = solver.create_state()
+        solver.step(state, SimControl(
+            pin_targets=blocked_target, body_mesh_verts=layer, body_mesh_faces=faces[:1],
+        ))
+        assert state.positions[:3, 1].max() < layer[0, 1], solver.backend_name
+    print("[DAT] Pin sweeps preserve layer and collider separation and reach clear targets")
+
+
 def test_self_collision_refreshes_after_mode_change() -> None:
     weights, network_config = load_weights()
     weights["direction_head.2.weight"].fill(0)
@@ -557,6 +596,7 @@ if __name__ == "__main__":
     test_stitched_cloth_with_self_collision_and_dat()
     test_cloth_stretch_and_crease_plasticity()
     test_joint_body_dat_prevents_tunneling()
+    test_joint_body_dat_checks_prescribed_pin_sweeps()
     test_self_collision_refreshes_after_mode_change()
     test_swept_broad_phase_matches_exhaustive_overlap()
     test_joint_body_dat_preserves_swept_cloth_layers()

@@ -762,6 +762,39 @@ def test_blender_point_contacts_keep_first_collider_motion_if_available() -> Non
         nedo_sim.unregister()
 
 
+def test_blender_collider_bvh_refreshes_after_diagonal_change_if_available() -> None:
+    try:
+        import bpy
+    except ImportError:
+        return
+
+    from nedo_sim.bridge.blender_mesh import ColliderManager, blender_to_nedo
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    ctx = bpy.context
+    mesh = bpy.data.meshes.new("Nonplanar collider")
+    mesh.from_pydata([(-1, -1, 0), (1, -1, 1), (1, 1, 0), (-1, 1, -0.2)], [], [(0, 1, 2, 3)])
+    collider = bpy.data.objects.new("Nonplanar collider", mesh)
+    ctx.scene.collection.objects.link(collider)
+    modifier = collider.modifiers.new("Triangulate", "TRIANGULATE")
+    modifier.quad_method = "FIXED"
+    manager = ColliderManager()
+    manager.begin_frame([collider], ctx.evaluated_depsgraph_get())
+    probe = blender_to_nedo(np.array([[0, 0, 0.3]], dtype=np.float32))
+    original, _, _ = manager.query(probe, [collider], cull_radius=1.0)
+
+    modifier.quad_method = "FIXED_ALTERNATE"
+    depsgraph = ctx.evaluated_depsgraph_get()
+    manager.begin_frame([collider], depsgraph)
+    updated, _, _ = manager.query(probe, [collider], cull_radius=1.0)
+    fresh = ColliderManager()
+    fresh.begin_frame([collider], depsgraph)
+    expected, _, _ = fresh.query(probe, [collider], cull_radius=1.0)
+    assert not np.allclose(original, expected)
+    np.testing.assert_allclose(updated, expected, atol=1e-7, rtol=0)
+    print("[Blender] Point contacts use the changed collider triangles")
+
+
 def test_bvh_exact_contact_parity() -> None:
     native = get_native_backend()
     if native is None:
@@ -888,5 +921,6 @@ if __name__ == "__main__":
     test_blender_cloth_collider_faces_if_available()
     test_blender_joint_body_live_changes_if_available()
     test_blender_point_contacts_keep_first_collider_motion_if_available()
+    test_blender_collider_bvh_refreshes_after_diagonal_change_if_available()
     test_multilayer_zero_interpenetration_if_available()
     print("\nALL ASYNC & DIAGNOSTICS TESTS PASSED!")

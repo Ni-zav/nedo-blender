@@ -658,13 +658,6 @@ class NedoSolver:
             state.joint_body_dat = jdat
 
         candidate = state.positions.copy()
-        # Apply the prescribed pose before checking contacts for free vertices.
-        # The pin motion does not use the solver's per-projection budget.
-        pins_moved = False
-        if self.has_pins and control.pin_targets is not None:
-            pins_moved = not np.array_equal(candidate[self.pin_indices], target[self.pin_indices])
-            candidate[self.pin_indices] = target[self.pin_indices]
-
         # Blender commits collider animation independently of the cloth solver.
         # Advance translating surfaces before DAT so the contact solve uses the
         # prescribed pose instead of a truncated collider that won't be displayed.
@@ -673,7 +666,17 @@ class NedoSolver:
             enable_self_collision=cfg.enable_self_collision,
         )
         body_curr = body_target.copy() if advanced else body_prev.copy()
-        if pins_moved or advanced or jdat.snapshot is None or not cfg.reuse_contacts:
+        pins_moving = self.has_pins and control.pin_targets is not None and not np.array_equal(
+            candidate[self.pin_indices], target[self.pin_indices],
+        )
+        if pins_moving:
+            prescribed = candidate.copy()
+            prescribed[self.pin_indices] = target[self.pin_indices]
+            # A clear sweep can reach the full target. Let DAT limit any blocked motion.
+            if jdat.pin_sweep_is_clear(candidate, prescribed, body_curr):
+                candidate = prescribed
+
+        if pins_moving or advanced or jdat.snapshot is None or not cfg.reuse_contacts:
             jdat.detect(np.concatenate([candidate, body_curr], axis=0), native=native)
 
         for _ in range(8):

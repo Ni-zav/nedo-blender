@@ -1073,7 +1073,7 @@ class ColliderManager:
                 if (
                     cached is not None
                     and cached[0].shape == verts_y.shape
-                    and cached[1].shape == tris.shape
+                    and np.array_equal(cached[1], tris)
                     and bool(np.max(np.abs(cached[0] - verts_y)) < 1e-6)
                 ):
                     cached_bvh = cached[2]

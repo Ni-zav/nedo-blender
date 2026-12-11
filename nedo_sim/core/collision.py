@@ -862,22 +862,37 @@ def _swept_cloth_conflicts(
     current: np.ndarray, proposed: np.ndarray,
     faces: np.ndarray, edges: np.ndarray, vt_filter: np.ndarray, ee_filter: np.ndarray,
     margin: float,
+    *,
+    cross_only: tuple[int, int, int] | None = None,
 ) -> np.ndarray:
-    """Find vertices in cloth pairs that lose their original separating plane."""
+    """Find vertices in pairs that lose their separating plane during a sweep."""
     lo = np.minimum(current, proposed) - margin
     hi = np.maximum(current, proposed) + margin
     moved = np.any(current != proposed, axis=1)
     conflicts = []
 
     def check(left: np.ndarray, right: np.ndarray, filter_keys: np.ndarray, *, edge_pairs: bool = False) -> None:
-        a, b = _query_aabb_pairs(
-            lo[left].min(axis=1), hi[left].max(axis=1),
-            lo[right].min(axis=1), hi[right].max(axis=1),
+        left_lo, left_hi = lo[left].min(axis=1), hi[left].max(axis=1)
+        right_lo, right_hi = lo[right].min(axis=1), hi[right].max(axis=1)
+        moved_left = moved[left].any(axis=1)
+        left_moving = np.flatnonzero(moved_left)
+        left_static = np.flatnonzero(~moved_left)
+        right_moving = np.flatnonzero(moved[right].any(axis=1))
+
+        # Test moving primitives against all neighbors and test static primitives
+        # only against moving neighbors. Static pairs cannot block the sweep.
+        a, b = _query_aabb_pairs(left_lo[left_moving], left_hi[left_moving], right_lo, right_hi)
+        c, d = _query_aabb_pairs(
+            left_lo[left_static], left_hi[left_static], right_lo[right_moving], right_hi[right_moving],
         )
-        keep = moved[left[a]].any(axis=1) | moved[right[b]].any(axis=1)
+        a, b = np.concatenate([left_moving[a], left_static[c]]), np.concatenate([b, right_moving[d]])
         if edge_pairs:
-            keep &= a < b
-        a, b = a[keep], b[keep]
+            keep = a < b
+            a, b = a[keep], b[keep]
+        if cross_only is not None:
+            nv, nf, ne = cross_only
+            keep = ((a < ne) != (b < ne)) if edge_pairs else ((a < nv) != (b < nf))
+            a, b = a[keep], b[keep]
         keys = a.astype(np.int64) * len(right) + b
         keep = ~np.isin(keys, filter_keys)
         left_ids, right_ids = left[a[keep]], right[b[keep]]
@@ -1009,6 +1024,18 @@ class JointBodyDAT:
 
     def matches_body(self, vertices: np.ndarray, faces: np.ndarray) -> bool:
         return len(vertices) == self.nb and np.array_equal(faces, self.body_faces)
+
+    def pin_sweep_is_clear(self, current: np.ndarray, proposed: np.ndarray, body: np.ndarray) -> bool:
+        """Check the prescribed cloth motion against the current contact surfaces."""
+        cross_only = None if self.enable_self_collision else (self.nv, self.nf, self.ne)
+        conflicts = _swept_cloth_conflicts(
+            np.concatenate([current, body]), np.concatenate([proposed, body]),
+            self.faces_comb, self.edges_comb,
+            _remap_filter_keys(self.deform_vt_filter, self.nf, len(self.faces_comb)),
+            _remap_filter_keys(self.deform_ee_filter, self.ne, len(self.edges_comb)),
+            4.0 * _DAT_SEPARATION_EPS, cross_only=cross_only,
+        )
+        return len(conflicts) == 0
 
     def advance_translating_body(
         self, deform: np.ndarray, body_prev: np.ndarray, body_target: np.ndarray, pinned: np.ndarray,
