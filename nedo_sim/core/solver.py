@@ -643,7 +643,10 @@ class NedoSolver:
         if (
             jdat is None
             or jdat.enable_self_collision != cfg.enable_self_collision
-            or not jdat.matches_topology(len(self.model.rest), len(body_target), len(body_faces))
+            or jdat.query_radius != cfg.query_radius
+            or jdat.gamma != cfg.dat_gamma
+            or jdat.edge_eps != cfg.edge_eps
+            or not jdat.matches_body(body_target, body_faces)
         ):
             jdat = JointBodyDAT(
                 self.model.rest, self.model.faces, self.model.edges,
@@ -655,6 +658,13 @@ class NedoSolver:
             state.joint_body_dat = jdat
 
         candidate = state.positions.copy()
+        # Apply the prescribed pose before checking contacts for free vertices.
+        # The pin motion does not use the solver's per-projection budget.
+        pins_moved = False
+        if self.has_pins and control.pin_targets is not None:
+            pins_moved = not np.array_equal(candidate[self.pin_indices], target[self.pin_indices])
+            candidate[self.pin_indices] = target[self.pin_indices]
+
         # Blender commits collider animation independently of the cloth solver.
         # Advance translating surfaces before DAT so the contact solve uses the
         # prescribed pose instead of a truncated collider that won't be displayed.
@@ -663,7 +673,7 @@ class NedoSolver:
             enable_self_collision=cfg.enable_self_collision,
         )
         body_curr = body_target.copy() if advanced else body_prev.copy()
-        if advanced or jdat.snapshot is None or not cfg.reuse_contacts:
+        if pins_moved or advanced or jdat.snapshot is None or not cfg.reuse_contacts:
             jdat.detect(np.concatenate([candidate, body_curr], axis=0), native=native)
 
         for _ in range(8):

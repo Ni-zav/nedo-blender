@@ -853,18 +853,11 @@ def _collision_triangulation_group():
     return group
 
 
-def set_collision_triangulation(obj: bpy.types.Object) -> None:
-    """Use the rest mesh's quad diagonals in evaluated geometry during simulation."""
-    mesh = obj.data
+def collision_diagonals(mesh: bpy.types.Mesh) -> np.ndarray | None:
+    """Record the rest diagonal of each quad in mesh polygon order."""
     quads = {p.index: tuple(p.vertices) for p in mesh.polygons if p.loop_total == 4}
     if not quads:
-        remove_collision_triangulation(obj)
-        remove_collision_triangulation(obj, baked=True)
-        return
-
-    if mesh.users > 1:
-        obj.data = mesh.copy()
-        mesh = obj.data
+        return None
     mesh.calc_loop_triangles()
     diagonals = np.zeros(len(mesh.polygons), dtype=np.int32)
     for triangle in mesh.loop_triangles:
@@ -872,7 +865,22 @@ def set_collision_triangulation(obj: bpy.types.Object) -> None:
         if quad is not None:
             fixed = quad[0] in triangle.vertices and quad[2] in triangle.vertices
             diagonals[triangle.polygon_index] = 1 if fixed else 2
+    return diagonals
 
+
+def set_collision_triangulation(obj: bpy.types.Object, diagonals: np.ndarray | None = None) -> None:
+    """Use the rest mesh's quad diagonals in evaluated geometry during simulation."""
+    mesh = obj.data
+    if diagonals is None:
+        diagonals = collision_diagonals(mesh)
+    if diagonals is None:
+        remove_collision_triangulation(obj)
+        remove_collision_triangulation(obj, baked=True)
+        return
+
+    if mesh.users > 1:
+        obj.data = mesh.copy()
+        mesh = obj.data
     _face_attribute(mesh, _COLLISION_DIAGONAL_ATTR, "INT").data.foreach_set("value", diagonals)
     modifier = obj.modifiers.get(_COLLISION_TRIANGULATION)
     if modifier is None:

@@ -937,6 +937,7 @@ class JointBodyDAT:
         self.deform_ee_filter = deform_ee_filter
 
         body_faces_i32 = np.ascontiguousarray(body_faces, dtype=np.int32).reshape(-1, 3)
+        self.body_faces = body_faces_i32.copy()
         body_verts_f32 = np.ascontiguousarray(body_verts, dtype=np.float32).reshape(-1, 3)
         if len(body_faces_i32) > 0:
             body_edges_i32, _, _ = mesh_topology(body_faces_i32)
@@ -1006,8 +1007,8 @@ class JointBodyDAT:
         empty = np.empty(0, dtype=np.int32)
         self.cross_pairs = ContactPairs(empty, empty, empty, empty)
 
-    def matches_topology(self, nv: int, nb: int, n_bfaces: int) -> bool:
-        return self.nv == nv and self.nb == nb and (len(self.faces_comb) - self.nf) == n_bfaces
+    def matches_body(self, vertices: np.ndarray, faces: np.ndarray) -> bool:
+        return len(vertices) == self.nb and np.array_equal(faces, self.body_faces)
 
     def advance_translating_body(
         self, deform: np.ndarray, body_prev: np.ndarray, body_target: np.ndarray, pinned: np.ndarray,

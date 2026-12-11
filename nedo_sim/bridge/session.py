@@ -33,6 +33,7 @@ from .blender_mesh import (
     attach_baked_tear_mask,
     blender_to_nedo,
     clear_torn_faces_on_object,
+    collision_diagonals,
     extract_cloth_from_object,
     extract_cloth_pin_indices,
     extract_softbody_from_object,
@@ -61,6 +62,7 @@ class ObjectSimEntry:
     pin_binding: PinBinding
     pin_mode: str = "HARD"  # "HARD" | "ATTACH"
     tri_to_poly: np.ndarray | None = None
+    rest_diagonals: np.ndarray | None = None
     last_torn_count: int = 0
 
 
@@ -289,10 +291,11 @@ class SimulationSession:
                 )
                 tri_poly = None
 
+            rest_diagonals = collision_diagonals(obj.data) if o_props.role == "CLOTH" else None
             cfg = self._build_config(scene, obj, has_colliders=bool(colliders))
             if o_props.role == "CLOTH" and (self.is_baking or not self._is_baked(obj)):
                 if cfg.enable_dat and (cfg.enable_self_collision or cfg.enable_joint_body_dat):
-                    set_collision_triangulation(obj)
+                    set_collision_triangulation(obj, rest_diagonals)
                 else:
                     remove_collision_triangulation(obj)
                     remove_collision_triangulation(obj, baked=True)
@@ -309,6 +312,7 @@ class SimulationSession:
                 pin_binding=pin_binding,
                 pin_mode=o_props.pin_mode,
                 tri_to_poly=tri_poly,
+                rest_diagonals=rest_diagonals,
             )
             self.last_backend = solver.backend_name
 
@@ -396,6 +400,23 @@ class SimulationSession:
             finally:
                 self._seeking_timeline = False
         self._timeline_cursor = (*timeline, target)
+
+    def _update_entry_config(
+        self, scene: bpy.types.Scene, obj: bpy.types.Object, entry: ObjectSimEntry, *, has_colliders: bool,
+    ) -> None:
+        previous = entry.solver.config
+        current = self._build_config(scene, obj, has_colliders=has_colliders)
+        entry.solver.config = current
+        if entry.rest_diagonals is None or (not self.is_baking and self._is_baked(obj)):
+            return
+
+        was_active = previous.enable_dat and (previous.enable_self_collision or previous.enable_joint_body_dat)
+        is_active = current.enable_dat and (current.enable_self_collision or current.enable_joint_body_dat)
+        if is_active and not was_active:
+            set_collision_triangulation(obj, entry.rest_diagonals)
+        elif was_active and not is_active and not self.is_baking:
+            # A bake that used DAT needs its original diagonals for all samples.
+            remove_collision_triangulation(obj)
 
     def _build_substep_control(
         self,
@@ -502,7 +523,7 @@ class SimulationSession:
             obj = scene.objects.get(entry.obj_name)
             if obj is None or obj.type != "MESH":
                 continue
-            entry.solver.config = self._build_config(scene, obj, has_colliders=bool(colliders))
+            self._update_entry_config(scene, obj, entry, has_colliders=bool(colliders))
             entry.pin_binding.begin_frame(scene, depsgraph)
             active_items.append((entry, obj))
 
@@ -664,7 +685,7 @@ class SimulationSession:
             obj = scene.objects.get(entry.obj_name)
             if obj is None or obj.type != "MESH":
                 continue
-            entry.solver.config = self._build_config(scene, obj, has_colliders=bool(colliders))
+            self._update_entry_config(scene, obj, entry, has_colliders=bool(colliders))
             entry.pin_binding.begin_frame(scene, depsgraph)
             active_items.append((entry, obj))
 

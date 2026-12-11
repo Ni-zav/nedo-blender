@@ -620,6 +620,108 @@ def test_blender_cloth_collider_faces_if_available() -> None:
         nedo_sim.unregister()
 
 
+def test_blender_joint_body_live_changes_if_available() -> None:
+    try:
+        import bpy
+    except ImportError:
+        return
+
+    import nedo_sim
+    from nedo_sim.bridge import get_session
+
+    def triangles(mesh):
+        mesh.calc_loop_triangles()
+        return {tuple(sorted(tri.vertices)) for tri in mesh.loop_triangles}
+
+    nedo_sim.register()
+    try:
+        for backend in ("AUTO", "NUMPY"):
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            ctx = bpy.context
+            scene = ctx.scene
+            settings = scene.nedo_scene
+            settings.backend = backend
+            settings.substeps = 1
+            settings.iterations = 6
+
+            bpy.ops.mesh.primitive_plane_add(size=2, location=(0, 0, -3))
+            collider = ctx.object
+            collider.nedo_obj.role = "COLLIDER"
+            collider.hide_viewport = True
+            mesh = bpy.data.meshes.new("Pinned quad")
+            mesh.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], [], [(0, 1, 2, 3)])
+            cloth = bpy.data.objects.new("Pinned quad", mesh)
+            scene.collection.objects.link(cloth)
+            cloth.nedo_obj.role = "CLOTH"
+            pins = cloth.vertex_groups.new(name="Pins")
+            pins.add([0], 1.0, "REPLACE")
+            cloth.nedo_obj.pin_group = pins.name
+            rest_triangles = triangles(mesh)
+            attribute_name = "nedo_collision_diagonal"
+
+            session = get_session()
+            assert session.initialize(scene) == 1
+            entry = session.entries[cloth.name]
+            assert not entry.solver.config.enable_joint_body_dat
+            assert not settings.enable_self_collision
+            assert mesh.attributes.get(attribute_name) is None
+
+            # Blender chooses the alternate diagonal for this deformed quad.
+            mesh.vertices[3].co = (0.8, 0.25, 0)
+            mesh.update()
+            assert triangles(mesh) != rest_triangles
+
+            cloth.location.z = 0.1
+            collider.hide_viewport = False
+            ctx.view_layer.update()
+            if backend == "AUTO":
+                assert session.begin_frame_async(ctx)
+                deadline = time.monotonic() + 30
+                while True:
+                    status, _ = session.poll_frame_async(ctx)
+                    if status == "FRAME_DONE":
+                        break
+                    assert status in ("RUNNING", "SUBSTEP_DONE"), status
+                    assert time.monotonic() < deadline
+                    time.sleep(0.001)
+            else:
+                session.step_frame(ctx)
+            assert entry.solver.config.enable_joint_body_dat
+            np.testing.assert_allclose(entry.state.positions[0], (0.0, 0.1, 0.0), atol=1e-7, rtol=0)
+            graph = ctx.evaluated_depsgraph_get()
+            evaluated = cloth.evaluated_get(graph)
+            assert len(evaluated.data.polygons) == 2
+            assert triangles(evaluated.data) == rest_triangles
+            assert abs((evaluated.matrix_world @ evaluated.data.vertices[0].co).z - 0.1) < 1e-7
+
+            initial_dat = entry.state.joint_body_dat
+            assert initial_dat.snapshot is not None
+            settings.query_radius = 0.024
+            session.step_frame(ctx)
+            radius_dat = entry.state.joint_body_dat
+            assert radius_dat is not initial_dat and radius_dat.snapshot is not initial_dat.snapshot
+            assert radius_dat.query_radius == settings.query_radius
+            settings.dat_gamma = 0.60
+            session.step_frame(ctx)
+            assert entry.state.joint_body_dat is not radius_dat
+            assert entry.state.joint_body_dat.gamma == settings.dat_gamma
+
+            collider.hide_viewport = True
+            ctx.view_layer.update()
+            session.step_frame(ctx)
+            assert cloth.data.attributes.get(attribute_name) is None
+            collider.hide_viewport = False
+            ctx.view_layer.update()
+            session.step_frame(ctx)
+            assert cloth.data.attributes.get(attribute_name) is not None
+            settings.enable_dat = False
+            session.step_frame(ctx)
+            assert cloth.data.attributes.get(attribute_name) is None
+            print(f"[Blender] {backend}: hard pin, collider visibility, and DAT settings passed")
+    finally:
+        nedo_sim.unregister()
+
+
 def test_bvh_exact_contact_parity() -> None:
     native = get_native_backend()
     if native is None:
@@ -744,5 +846,6 @@ if __name__ == "__main__":
     test_blender_baked_tearing_if_available()
     test_blender_softbody_colliders_if_available()
     test_blender_cloth_collider_faces_if_available()
+    test_blender_joint_body_live_changes_if_available()
     test_multilayer_zero_interpenetration_if_available()
     print("\nALL ASYNC & DIAGNOSTICS TESTS PASSED!")
