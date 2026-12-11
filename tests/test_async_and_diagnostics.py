@@ -93,6 +93,22 @@ def test_native_loader_recovers_after_unavailable_wheel() -> None:
     print("[Diag] Missing and incompatible accelerator modules fall back and retry")
 
 
+def test_native_loader_handles_initial_allocation_failure() -> None:
+    from nedo_sim.core import native_bridge
+
+    native = get_native_backend()
+    if native is None:
+        return
+    with (
+        patch.multiple(native_bridge, _CACHED_BACKEND=None, _RETRY_LOAD_AT=0.0, _LAST_LOAD_ERROR=""),
+        patch.object(np, "empty", side_effect=MemoryError),
+    ):
+        label, is_native, _ = get_active_backend_status()
+        assert not is_native and label.startswith("NumPy")
+        assert "memory" in get_native_load_error().lower()
+    print("[Diag] Allocation failure during native startup falls back to NumPy")
+
+
 def test_native_contact_buffers_survive_allocation_failure() -> None:
     native = get_native_backend()
     if native is None:
@@ -1119,6 +1135,7 @@ def test_multilayer_zero_interpenetration_if_available() -> None:
 if __name__ == "__main__":
     test_diagnostics_and_blas_detection()
     test_native_loader_recovers_after_unavailable_wheel()
+    test_native_loader_handles_initial_allocation_failure()
     test_native_contact_buffers_survive_allocation_failure()
     test_native_network_checks_csr_offsets()
     test_native_large_vertex_grad_and_gemm()

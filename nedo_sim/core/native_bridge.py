@@ -332,6 +332,8 @@ def get_native_backend() -> NativeBackend | None:
             _LAST_LOAD_ERROR = f"Could not import the NeDO accelerator: {exc}"
         except AttributeError as exc:
             _LAST_LOAD_ERROR = f"NeDO accelerator is incompatible: {exc}"
+        except MemoryError:
+            _LAST_LOAD_ERROR = "Not enough memory to initialize the NeDO accelerator."
         else:
             _LAST_LOAD_ERROR = ""
             return _CACHED_BACKEND
