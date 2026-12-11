@@ -73,7 +73,7 @@ In **Blender 5.2.5 LTS** headless integration tests on Windows (official Blender
 
 ## Installation (Blender 4.2+ / Tested on Blender 4.2, 4.5, 5.2 LTS & 5.3)
 
-1. Download the latest extension ZIP from [GitHub Releases](https://github.com/Ni-zav/nedo-blender/releases) and verify its SHA-256 against `SHA256SUMS.txt`. Choose the universal ZIP or the ZIP for your platform (Windows x64, macOS ARM64, or Linux x64).
+1. Download the latest extension ZIP from [GitHub Releases](https://github.com/Ni-zav/nedo-blender/releases) and verify its SHA-256 against `SHA256SUMS.txt`. Choose the ZIP for your platform (Windows x64, macOS ARM64, or Linux x64), or the ZIP that includes all three wheels. On other platforms, use the `-numpy.zip` build.
 2. In Blender, open **Edit → Preferences → Get Extensions**, choose **Install from Disk** from the menu, and select the downloaded ZIP.
 3. Enable **NeDO Neural Physics** and open **3D Viewport → Sidebar (`N`) → NeDO**.
 

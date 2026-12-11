@@ -12,7 +12,21 @@ from .network import History, LearnedOptimizer, MeshGraph
 
 
 class NativeBackend:
+    _REQUIRED_KERNELS = (
+        "nedo_backend_info",
+        "nedo_vertex_grad",
+        "nedo_cloth_elasticity_grad_ex",
+        "nedo_tet_elasticity_grad_ex",
+        "nedo_detect_self_contacts",
+        "nedo_cloth_contact_grad",
+        "nedo_dat_project",
+        "network_forward",
+    )
+
     def __init__(self, module: ModuleType):
+        for kernel in self._REQUIRED_KERNELS:
+            if not callable(getattr(module, kernel, None)):
+                raise AttributeError(f"Missing callable kernel {kernel}")
         self.lib = module
         self.name = module.nedo_backend_info()
         self._contact_lock = Lock()
@@ -117,11 +131,10 @@ class NativeBackend:
         )
 
     def _grow_contact_buffers(self, new_cap: int) -> None:
-        self._max_pairs = min(new_cap, self._hard_cap_pairs)
-        self._vt_v_buf = np.empty(self._max_pairs, dtype=np.int32)
-        self._vt_f_buf = np.empty(self._max_pairs, dtype=np.int32)
-        self._ee_a_buf = np.empty(self._max_pairs, dtype=np.int32)
-        self._ee_b_buf = np.empty(self._max_pairs, dtype=np.int32)
+        capacity = min(new_cap, self._hard_cap_pairs)
+        buffers = tuple(np.empty(capacity, dtype=np.int32) for _ in range(4))
+        self._vt_v_buf, self._vt_f_buf, self._ee_a_buf, self._ee_b_buf = buffers
+        self._max_pairs = capacity
 
     def detect_self_contacts(
         self,

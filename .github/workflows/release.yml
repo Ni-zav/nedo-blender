@@ -25,7 +25,7 @@ jobs:
           python scripts/download_release_wheels.py "$VERSION" wheelhouse
       - name: Package universal and platform-specific extensions
         run: |
-          python scripts/package_addon.py --platform all macos-arm64 windows-x64 linux-x64
+          python scripts/package_addon.py --platform all macos-arm64 windows-x64 linux-x64 numpy
           cd dist && sha256sum -c SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:

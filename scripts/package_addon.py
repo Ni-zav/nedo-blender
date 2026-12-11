@@ -46,11 +46,12 @@ def build_zip(
     manifest = (SOURCE / "blender_manifest.toml").read_text(encoding="utf-8")
     version = tomllib.loads(manifest)["version"]
     wheels = find_wheels(wheel_dir, version, platforms)
-    paths = ", ".join(f'"./wheels/{wheel.name}"' for wheel in wheels)
-    platform_list = ", ".join(f'"{platform}"' for platform in platforms)
-    manifest = manifest.replace(
-        "[permissions]", f"platforms = [{platform_list}]\nwheels = [{paths}]\n\n[permissions]", 1
-    )
+    if platforms:
+        paths = ", ".join(f'"./wheels/{wheel.name}"' for wheel in wheels)
+        platform_list = ", ".join(f'"{platform}"' for platform in platforms)
+        manifest = manifest.replace(
+            "[permissions]", f"platforms = [{platform_list}]\nwheels = [{paths}]\n\n[permissions]", 1
+        )
 
     identity = f"NeDO Neural Physics v{version} ({name})"
     try:
@@ -84,7 +85,7 @@ def build_zip(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--platform", nargs="+", choices=["all", *PLATFORMS], default=["all"])
+    parser.add_argument("--platform", nargs="+", choices=["all", "numpy", *PLATFORMS], default=["all"])
     parser.add_argument("--wheel-dir", type=Path, default=ROOT / "wheelhouse")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
@@ -92,7 +93,7 @@ def main() -> None:
     inventories = []
 
     for name in args.platform:
-        platforms = list(PLATFORMS) if name == "all" else [name]
+        platforms = list(PLATFORMS) if name == "all" else ([] if name == "numpy" else [name])
         archive, inventory = build_zip(name, platforms, args.wheel_dir, args.output_dir)
         checksum = sha256(archive.read_bytes())
         print(f"Built {archive} ({checksum})")

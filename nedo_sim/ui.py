@@ -112,7 +112,7 @@ class VIEW3D_PT_nedo_main(bpy.types.Panel):
         if not is_native and not numpy_has_blas():
             warn_box = layout.box()
             warn_box.label(text="Native accelerator missing (NumPy has no BLAS)", icon="ERROR")
-            warn_box.label(text="Install GitHub Release ZIP (nedo_sim-*.zip) or Compile in Advanced")
+            warn_box.label(text="Install the GitHub release ZIP for your platform")
         if session.last_frame_ms > 1500.0:
             layout.label(text="Tip: Use Bake Timeline (.pc2) for heavy scenes", icon="INFO")
 
@@ -263,7 +263,8 @@ class VIEW3D_PT_nedo_main(bpy.types.Panel):
         )
         if s_props.adv_diagnostics:
             col = d_box.column(align=True)
-            col.label(text=f"Engine: {active_label}")
+            engine_label = session.last_backend if session.entries else active_label
+            col.label(text=f"Engine: {engine_label}")
             if session.entries:
                 col.label(text=f"Session: Active ({len(session.entries)} obj)")
             else:

@@ -456,15 +456,11 @@ static PyObject *py_network_forward(PyObject *self, PyObject *args)
     const float *parameters[NETWORK_ARRAY_COUNT] = {0};
     const float *blocks[BLOCK_ARRAY_COUNT][MAX_NETWORK_DEPTH];
     PyObject *result = NULL;
+    int32_t *row_ptr = NULL;
     size_t buffer_index = 0;
     for (int index = 0; index < NETWORK_IO_COUNT; ++index) {
         if (!read_buffer(&io[index], PyTuple_GetItem(inputs, index), io_formats[index],
                          io_sizes[index], index >= 7, false, "network input/output")) goto done;
-    }
-    const int32_t *row_ptr = io[6].data;
-    if (row_ptr[n] < 0 || (size_t)row_ptr[n] > (size_t)io[5].view.len / sizeof(int32_t)) {
-        PyErr_SetString(PyExc_ValueError, "Invalid NeDO network neighbor count");
-        goto done;
     }
     for (int index = 0; index < NETWORK_ARRAY_COUNT; ++index) {
         PyObject *weight = PyTuple_GetItem(weights, index);
@@ -487,11 +483,35 @@ static PyObject *py_network_forward(PyObject *self, PyObject *args)
         }
     }
 
+    /* Use the validated offsets even if the caller edits its buffer
+       while the native kernel runs without the GIL. */
+    const size_t row_bytes = (n + 1u) * sizeof(*row_ptr);
+    row_ptr = PyMem_Malloc(row_bytes);
+    if (!row_ptr) {
+        PyErr_NoMemory();
+        goto done;
+    }
+    memcpy(row_ptr, io[6].data, row_bytes);
+    if (row_ptr[n] < 0 || (size_t)row_ptr[n] > (size_t)io[5].view.len / sizeof(int32_t)) {
+        PyErr_SetString(PyExc_ValueError, "Invalid NeDO network neighbor count");
+        goto done;
+    }
+    if (row_ptr[0] != 0) {
+        PyErr_SetString(PyExc_ValueError, "Invalid NeDO network row offsets");
+        goto done;
+    }
+    for (int i = 0; i < n; ++i) {
+        if (row_ptr[i] > row_ptr[i + 1]) {
+            PyErr_SetString(PyExc_ValueError, "Invalid NeDO network row offsets");
+            goto done;
+        }
+    }
+
     int status;
     Py_BEGIN_ALLOW_THREADS
     status = nedo_network_forward_dn(
         n, width, depth, io[0].data, io[1].data, io[2].data, io[3].data,
-        io[4].data, io[5].data, io[6].data,
+        io[4].data, io[5].data, row_ptr,
         parameters[0], parameters[1], parameters[2], parameters[3],
         blocks[0], blocks[1], blocks[2], blocks[3], blocks[4],
         blocks[5], blocks[6], blocks[7], blocks[8], blocks[9],
@@ -502,6 +522,7 @@ static PyObject *py_network_forward(PyObject *self, PyObject *args)
     result = PyLong_FromLong(status);
 
 done:
+    PyMem_Free(row_ptr);
     release_buffers(weight_buffers, buffer_index);
     release_buffers(io, NETWORK_IO_COUNT);
     return result;

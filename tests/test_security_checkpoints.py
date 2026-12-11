@@ -190,9 +190,27 @@ def test_release_requires_wheels_verified_by_this_download() -> None:
     print("[SEC] Release packaging rejects wheels that this download did not verify")
 
 
+def test_numpy_release_zip_requires_no_native_wheel() -> None:
+    import tomllib
+
+    from package_addon import build_zip
+
+    with tempfile.TemporaryDirectory() as temp:
+        directory = Path(temp)
+        archive, _ = build_zip("numpy", [], directory / "missing-wheels", directory)
+        assert archive.name.endswith("-numpy.zip")
+        with zipfile.ZipFile(archive) as bundle:
+            manifest = tomllib.loads(bundle.read("blender_manifest.toml").decode())
+            assert "platforms" not in manifest
+            assert "wheels" not in manifest
+            assert not any(name.endswith(".whl") for name in bundle.namelist())
+    print("[SEC] NumPy package includes no platform or wheel restrictions")
+
+
 if __name__ == "__main__":
     test_bundled_weights_integrity()
     test_release_requires_wheels_verified_by_this_download()
+    test_numpy_release_zip_requires_no_native_wheel()
     test_runtime_rejects_pt_files()
     test_runtime_rejects_pickled_or_malformed_npz()
     test_converter_blocks_builtins_and_unknown_globals()

@@ -54,7 +54,7 @@ jobs:
           pattern: native-wheel-*
           merge-multiple: true
           path: wheelhouse
-      - run: python scripts/package_addon.py --platform all macos-arm64 windows-x64 linux-x64
+      - run: python scripts/package_addon.py --platform all macos-arm64 windows-x64 linux-x64 numpy
       - run: cd dist && sha256sum -c SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
