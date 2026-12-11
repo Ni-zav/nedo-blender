@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from threading import Lock
+from time import monotonic
 from types import ModuleType
 
 import numpy as np
@@ -252,7 +253,8 @@ class NativeBackend:
 
 
 _CACHED_BACKEND: NativeBackend | None = None
-_TRIED_LOAD = False
+_LOAD_LOCK = Lock()
+_RETRY_LOAD_AT = 0.0
 _LAST_LOAD_ERROR: str = ""
 _NUMPY_HAS_BLAS: bool | None = None
 
@@ -301,19 +303,28 @@ def numpy_backend_label() -> str:
 
 
 def get_native_backend() -> NativeBackend | None:
-    global _CACHED_BACKEND, _TRIED_LOAD, _LAST_LOAD_ERROR
-    if _TRIED_LOAD:
+    global _CACHED_BACKEND, _RETRY_LOAD_AT, _LAST_LOAD_ERROR
+    if _CACHED_BACKEND is not None:
         return _CACHED_BACKEND
-    try:
-        import _nedo_blender_native
+    with _LOAD_LOCK:
+        if _CACHED_BACKEND is not None or monotonic() < _RETRY_LOAD_AT:
+            return _CACHED_BACKEND
+        try:
+            import _nedo_blender_native
 
-        _CACHED_BACKEND = NativeBackend(_nedo_blender_native)
-    except ModuleNotFoundError:
-        _LAST_LOAD_ERROR = "NeDO accelerator wheel is unavailable. Install the extension ZIP for your platform."
-    except ImportError as exc:
-        _LAST_LOAD_ERROR = f"Could not import the NeDO accelerator: {exc}"
-    _TRIED_LOAD = True
-    return _CACHED_BACKEND
+            _CACHED_BACKEND = NativeBackend(_nedo_blender_native)
+        except ModuleNotFoundError:
+            _LAST_LOAD_ERROR = "NeDO accelerator wheel is unavailable. Install the extension ZIP for your platform."
+        except ImportError as exc:
+            _LAST_LOAD_ERROR = f"Could not import the NeDO accelerator: {exc}"
+        except AttributeError as exc:
+            _LAST_LOAD_ERROR = f"NeDO accelerator is incompatible: {exc}"
+        else:
+            _LAST_LOAD_ERROR = ""
+            return _CACHED_BACKEND
+        # Blender can install the wheel while the add-on is still loaded.
+        _RETRY_LOAD_AT = monotonic() + 5.0
+    return None
 
 
 def get_active_backend_status(use_native: bool = True) -> tuple[str, bool, str]:

@@ -64,6 +64,31 @@ def test_diagnostics_and_blas_detection() -> None:
     )
 
 
+def test_native_loader_recovers_after_unavailable_wheel() -> None:
+    from types import SimpleNamespace
+
+    from nedo_sim.core import native_bridge
+
+    name = "_nedo_blender_native"
+    working = SimpleNamespace(nedo_backend_info=lambda: "Native test backend")
+    for unavailable, expected in ((None, "unavailable"), (SimpleNamespace(), "incompatible")):
+        with (
+            patch.dict(sys.modules, {name: unavailable}),
+            patch.multiple(native_bridge, _CACHED_BACKEND=None, _RETRY_LOAD_AT=0.0, _LAST_LOAD_ERROR=""),
+            patch.object(native_bridge, "monotonic", return_value=0.0) as clock,
+        ):
+            assert native_bridge.get_native_backend() is None
+            assert expected in native_bridge.get_native_load_error()
+            sys.modules[name] = working
+            assert native_bridge.get_native_backend() is None
+            clock.return_value = 6.0
+            backend = native_bridge.get_native_backend()
+            assert backend is not None and backend.name == "Native test backend"
+            assert native_bridge.get_native_load_error() == ""
+            assert native_bridge.get_native_backend() is backend
+    print("[Diag] Missing and incompatible accelerator modules fall back and retry")
+
+
 def test_native_large_vertex_grad_and_gemm() -> None:
     native = get_native_backend()
     if native is None:
@@ -667,6 +692,7 @@ def test_multilayer_zero_interpenetration_if_available() -> None:
 
 if __name__ == "__main__":
     test_diagnostics_and_blas_detection()
+    test_native_loader_recovers_after_unavailable_wheel()
     test_native_large_vertex_grad_and_gemm()
     test_bvh_exact_contact_parity()
     test_blender_async_session_if_available()

@@ -15,6 +15,7 @@ def download_wheels(version: str, directory: Path) -> None:
     with urlopen(index, timeout=30) as response:
         metadata = json.load(response)
     directory.mkdir(parents=True, exist_ok=True)
+    verified: set[Path] = set()
     for entry in metadata["urls"]:
         if entry["packagetype"] != "bdist_wheel" or entry["yanked"]:
             continue
@@ -25,8 +26,12 @@ def download_wheels(version: str, directory: Path) -> None:
             data = response.read()
         if sha256(data) != entry["digests"]["sha256"]:
             raise ValueError(f"PyPI checksum mismatch for {filename}")
-        (directory / filename).write_bytes(data)
-    find_wheels(directory, version, list(PLATFORMS))
+        wheel = directory / filename
+        wheel.write_bytes(data)
+        verified.add(wheel)
+    for wheel in find_wheels(directory, version, list(PLATFORMS)):
+        if wheel not in verified:
+            raise ValueError(f"PyPI did not provide a verified wheel for {wheel.name}")
 
 
 if __name__ == "__main__":

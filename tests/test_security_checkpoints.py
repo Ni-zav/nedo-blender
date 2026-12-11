@@ -153,8 +153,46 @@ def test_converter_blocks_oob_strides_and_offsets() -> None:
     print("[SEC] Offline converter blocks OOB strides/offsets OK")
 
 
+def test_release_requires_wheels_verified_by_this_download() -> None:
+    import json
+    from unittest.mock import patch
+
+    from download_release_wheels import download_wheels
+    from package_addon import sha256
+
+    wheels = [
+        f"nedo_blender_native-1.6.2-cp311-abi3-{platform}.whl"
+        for platform in ("macosx_11_0_arm64", "win_amd64", "manylinux_2_28_x86_64")
+    ]
+    archive = b"mock wheel data"
+    metadata = {"urls": [
+        {
+            "filename": filename, "packagetype": "bdist_wheel", "yanked": False,
+            "url": f"https://files.example.invalid/{filename}", "digests": {"sha256": sha256(archive)},
+        }
+        for filename in wheels
+    ]}
+
+    def response(url, timeout):
+        return io.BytesIO(json.dumps(metadata).encode() if url.endswith("/json") else archive)
+
+    with tempfile.TemporaryDirectory() as temp, patch("download_release_wheels.urlopen", side_effect=response):
+        directory = Path(temp)
+        download_wheels("1.6.2", directory)
+        assert all((directory / filename).read_bytes() == archive for filename in wheels)
+        metadata["urls"][-1]["yanked"] = True
+        try:
+            download_wheels("1.6.2", directory)
+        except ValueError as exc:
+            assert "verified wheel" in str(exc)
+        else:
+            raise AssertionError("An existing yanked wheel must not satisfy release downloads")
+    print("[SEC] Release packaging rejects wheels that this download did not verify")
+
+
 if __name__ == "__main__":
     test_bundled_weights_integrity()
+    test_release_requires_wheels_verified_by_this_download()
     test_runtime_rejects_pt_files()
     test_runtime_rejects_pickled_or_malformed_npz()
     test_converter_blocks_builtins_and_unknown_globals()
