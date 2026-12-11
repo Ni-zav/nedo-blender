@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.6.2] — Blender extension packaging
+
+- Bundle the prebuilt NeDO accelerator as an importable Python wheel for macOS ARM64, Linux x64, and Windows x64.
+- Remove the runtime compiler and direct shared-library loader. The solver retains its NumPy backend.
+
 ## [1.6.1] — Bake recovery and simulation playback
 
 - Give each object a distinct point cache filename.

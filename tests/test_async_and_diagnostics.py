@@ -64,6 +64,110 @@ def test_diagnostics_and_blas_detection() -> None:
     )
 
 
+def test_native_loader_recovers_after_unavailable_wheel() -> None:
+    from types import SimpleNamespace
+
+    from nedo_sim.core import native_bridge
+
+    name = "_nedo_blender_native"
+    working = SimpleNamespace(
+        **{kernel: lambda: None for kernel in native_bridge.NativeBackend._REQUIRED_KERNELS},
+    )
+    working.nedo_backend_info = lambda: "Native test backend"
+    partial = SimpleNamespace(nedo_backend_info=working.nedo_backend_info)
+    broken = SimpleNamespace(**vars(working))
+    def fail_startup():
+        raise RuntimeError("startup failed")
+
+    broken.nedo_backend_info = fail_startup
+    for unavailable, expected in (
+        (None, "unavailable"), (partial, "incompatible"), (broken, "startup failed"),
+    ):
+        with (
+            patch.dict(sys.modules, {name: unavailable}),
+            patch.multiple(native_bridge, _CACHED_BACKEND=None, _RETRY_LOAD_AT=0.0, _LAST_LOAD_ERROR=""),
+            patch.object(native_bridge, "monotonic", return_value=0.0) as clock,
+        ):
+            assert native_bridge.get_native_backend() is None
+            assert expected in native_bridge.get_native_load_error()
+            sys.modules[name] = working
+            assert native_bridge.get_native_backend() is None
+            clock.return_value = 6.0
+            backend = native_bridge.get_native_backend()
+            assert backend is not None and backend.name == "Native test backend"
+            assert native_bridge.get_native_load_error() == ""
+            assert native_bridge.get_native_backend() is backend
+    print("[Diag] Missing and incompatible accelerator modules fall back and retry")
+
+
+def test_native_loader_handles_initial_allocation_failure() -> None:
+    from nedo_sim.core import native_bridge
+
+    native = get_native_backend()
+    if native is None:
+        return
+    with (
+        patch.multiple(native_bridge, _CACHED_BACKEND=None, _RETRY_LOAD_AT=0.0, _LAST_LOAD_ERROR=""),
+        patch.object(np, "empty", side_effect=MemoryError),
+    ):
+        label, is_native, _ = get_active_backend_status()
+        assert not is_native and label.startswith("NumPy")
+        assert "memory" in get_native_load_error().lower()
+    print("[Diag] Allocation failure during native startup falls back to NumPy")
+
+
+def test_native_contact_buffers_survive_allocation_failure() -> None:
+    native = get_native_backend()
+    if native is None:
+        return
+
+    backend = type(native)(native.lib)
+    capacity = backend._max_pairs
+    names = ("_vt_v_buf", "_vt_f_buf", "_ee_a_buf", "_ee_b_buf")
+    old_buffers = [getattr(backend, name) for name in names]
+    first_allocation = np.empty(capacity * 2, dtype=np.int32)
+    with patch.object(np, "empty", side_effect=[first_allocation, MemoryError]):
+        try:
+            backend._grow_contact_buffers(capacity * 2)
+        except MemoryError:
+            pass
+        else:
+            raise AssertionError("Expected the injected allocation failure")
+    assert backend._max_pairs == capacity
+    assert all(getattr(backend, name) is original for name, original in zip(names, old_buffers))
+    positions = np.array([[0, 0, 0], [0.04, 0, 0], [0, 0.04, 0]], dtype=np.float32)
+    model = build_cloth_model(positions, np.array([[0, 1, 2]], dtype=np.int32), filter_rings=1)
+    backend.detect_self_contacts(model.rest, model.faces, model.edges, model.vt_filter, model.ee_filter, 0.01)
+    print("[Native] Contact buffers remain usable after a failed allocation")
+
+
+def test_native_network_checks_csr_offsets() -> None:
+    native = get_native_backend()
+    if native is None:
+        return
+
+    network = LearnedOptimizer(*load_weights())
+    graph = MeshGraph.build(np.array([[0, 1], [1, 2]], dtype=np.int32), 3)
+    gradient = np.zeros((3, 3), dtype=np.float32)
+    history = network.initial_history(3)
+    pinned = np.zeros(3, dtype=bool)
+    update, _ = native.network_forward(network, gradient, history, pinned, graph)
+    assert np.isfinite(update).all()
+    expected_update, expected_history = network.forward(gradient, history, pinned, graph)
+    with patch.object(native.lib, "network_forward", side_effect=MemoryError):
+        fallback_update, fallback_history = native.network_forward(network, gradient, history, pinned, graph)
+    np.testing.assert_array_equal(fallback_update, expected_update)
+    np.testing.assert_array_equal(fallback_history.log_scale, expected_history.log_scale)
+    graph.row_ptr[1] = graph.row_ptr[-1] + 1
+    try:
+        native.network_forward(network, gradient, history, pinned, graph)
+    except ValueError as exc:
+        assert "row offsets" in str(exc)
+    else:
+        raise AssertionError("Expected the native wrapper to reject unordered graph offsets")
+    print("[Native] Network wrapper rejects invalid CSR offsets and falls back on allocation failure")
+
+
 def test_native_large_vertex_grad_and_gemm() -> None:
     native = get_native_backend()
     if native is None:
@@ -1042,6 +1146,10 @@ def test_multilayer_zero_interpenetration_if_available() -> None:
 
 if __name__ == "__main__":
     test_diagnostics_and_blas_detection()
+    test_native_loader_recovers_after_unavailable_wheel()
+    test_native_loader_handles_initial_allocation_failure()
+    test_native_contact_buffers_survive_allocation_failure()
+    test_native_network_checks_csr_offsets()
     test_native_large_vertex_grad_and_gemm()
     test_bvh_exact_contact_parity()
     test_blender_async_session_if_available()

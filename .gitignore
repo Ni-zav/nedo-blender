@@ -5,3 +5,7 @@ __pycache__/
 *.swp
 reference_nedo/
 dist/
+
+/build/
+/*.egg-info/
+/wheelhouse/

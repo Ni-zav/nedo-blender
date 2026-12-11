@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nedo-blender-native"
+dynamic = ["version"]
+description = "Native NeDO simulation kernels for the NeDO Neural Physics Blender extension"
+requires-python = ">=3.11"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+
+[project.urls]
+Repository = "https://github.com/Ni-zav/nedo-blender"
+
+[tool.setuptools]
+packages = []
+py-modules = []
+include-package-data = false
+
+[tool.cibuildwheel]
+build = "cp311-*"
+test-requires = ["numpy", "pytest"]
+test-command = [
+    "python -c \"import _nedo_blender_native as native; print(native.nedo_backend_info())\"",
+    "python -m pytest -q {project}/tests",
+]
+
+[tool.cibuildwheel.linux]
+manylinux-x86_64-image = "manylinux_2_28"

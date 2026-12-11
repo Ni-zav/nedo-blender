@@ -73,8 +73,8 @@ In **Blender 5.2.5 LTS** headless integration tests on Windows (official Blender
 
 ## Installation (Blender 4.2+ / Tested on Blender 4.2, 4.5, 5.2 LTS & 5.3)
 
-1. Download **`nedo_sim-1.6.1.zip`** (one universal ZIP containing prebuilt native libraries for **Windows x64, macOS arm64, and Linux x64** together; platform-specific zips are also attached for Blender Extensions store workflows) from [GitHub Releases](https://github.com/Ni-zav/nedo-blender/releases) and verify its SHA-256 against `SHA256SUMS.txt`. **Do not use GitHub's "Code → Download ZIP"**—source snapshots do not include the prebuilt Windows/Linux native libraries.
-2. In Blender: **Edit → Preferences → Get Extensions** (or **Add-ons**) → `▾` → **Install from Disk...** → select `nedo_sim-1.6.1.zip`.
+1. Download the latest extension ZIP from [GitHub Releases](https://github.com/Ni-zav/nedo-blender/releases) and verify its SHA-256 against `SHA256SUMS.txt`. Choose the ZIP for your platform (Windows x64, macOS ARM64, or Linux x64), or the ZIP that includes all three wheels. On other platforms, use the `-numpy.zip` build.
+2. In Blender, open **Edit → Preferences → Get Extensions**, choose **Install from Disk** from the menu, and select the downloaded ZIP.
 3. Enable **NeDO Neural Physics** and open **3D Viewport → Sidebar (`N`) → NeDO**.
 
 ---
@@ -83,7 +83,7 @@ In **Blender 5.2.5 LTS** headless integration tests on Windows (official Blender
 
 - **No `.pt` pickle execution inside Blender**: The runtime loader strictly accepts non-executable `.npz` files with `allow_pickle=False` and verifies the bundled weights against their SHA-256 checksum.
 - **No network access**: The add-on performs zero network requests.
-- **Explicit native compilation**: Pre-built native libraries are optional; local compilation only runs if the user explicitly clicks *Compile Native Accelerator*.
+- **Native acceleration**: Starting with 1.6.2, Blender installs the prebuilt accelerator from a bundled Python wheel. NeDO imports the module during use and falls back to NumPy if the accelerator is unavailable.
 - To convert a new upstream `.pt` checkpoint offline: `python3 scripts/convert_weights.py path/to/checkpoint.pt path/to/output.npz`.
 - See [SECURITY.md](SECURITY.md) for full security architecture and vulnerability reporting.
 

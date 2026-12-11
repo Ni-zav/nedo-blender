@@ -19,12 +19,12 @@ Please report security issues privately via GitHub Security Advisories on https:
    - Bundled weights (`nedo_sim/weights/nedo_2026_12_05.npz`) are verified on load against SHA-256 `6665e3b9d8669491e8de8759cb71a579cd96b47b0b83cbb63806e889453727c1`.
 2. **Expected Filesystem & Network Behavior**:
    - **Network**: None. The add-on never makes network requests.
-   - **Filesystem**: Reads only the bundled or user-selected `.npz` weight file and optionally loads the compiled `libnedo_core_<arch>.{dylib,so,dll}` from inside the add-on's own `core/native/` directory.
-   - **Subprocesses**: Never runs automatically on install/register. Only invokes the local C compiler (`clang`/`cc`) if the user explicitly clicks **Compile Native Accelerator**.
+   - **Filesystem**: Loads bundled or user-selected `.npz` weights, imports the optional wheel installed by Blender, and writes point caches when selected for a bake.
+   - **Subprocesses**: The extension does not launch subprocesses. CI builds the native module before distribution.
 3. **Native Binary Provenance & Release Integrity**:
-   - Every release ZIP includes `SHA256SUMS.txt` and `MANIFEST_INVENTORY.txt`.
+   - Each release provides `SHA256SUMS.txt` and `MANIFEST_INVENTORY.txt` alongside the ZIPs.
    - Users can verify the ZIP before installing:
      ```bash
      shasum -a 256 -c SHA256SUMS.txt
      ```
-   - Users who prefer pure Python without any prebuilt binary can delete `nedo_sim/core/native/libnedo_core_*.dylib` (or select `Pure NumPy` in Advanced); the add-on falls back to NumPy automatically.
+   - Select **Pure NumPy** in the advanced solver settings to use the NumPy backend.

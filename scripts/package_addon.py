@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic, reproducible packager for NeDO Neural Physics (Blender 4.2+ / 5.2+ LTS).
-
-Produces:
-  - dist/nedo_sim-<version>.zip (or dist/nedo_sim-<version>-<platform>.zip)
-  - dist/SHA256SUMS.txt         (SHA-256 of packaged release zips)
-  - dist/MANIFEST_INVENTORY.txt (file inventory, sizes, SHA-256s, and git commit)
-"""
+"""Build deterministic Blender extension ZIPs with manifest-declared accelerator wheels."""
 from __future__ import annotations
 
 import argparse
@@ -13,139 +7,101 @@ import hashlib
 from pathlib import Path
 import re
 import subprocess
+import tomllib
 import zipfile
 
-EXCLUDE_PARTS = {"__pycache__", ".DS_Store", ".git"}
-EXCLUDE_SUFFIXES = {".pyc", ".pyo", ".lib", ".exp", ".obj", ".pdb"}
-NATIVE_SUFFIXES = {".dylib", ".so", ".dll"}
-PLATFORM_NATIVE_EXT = {
-    "macos-arm64": ".dylib",
-    "windows-x64": ".dll",
-    "linux-x64": ".so",
+
+ROOT = Path(__file__).resolve().parent.parent
+SOURCE = ROOT / "nedo_sim"
+PLATFORMS = {
+    "macos-arm64": r"macosx_\d+_\d+_arm64",
+    "windows-x64": r"win_amd64",
+    "linux-x64": r"manylinux[^.]*_x86_64(?:\.manylinux[^.]*_x86_64)*",
 }
 FIXED_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
+EXCLUDE_PARTS = {"__pycache__", ".DS_Store", ".git", "wheels"}
+RELEASE_SUFFIXES = {".py", ".toml", ".md", ".npz"}
 
 
-def _sha256_bytes(data: bytes) -> str:
+def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _read_manifest_version(manifest: Path) -> str:
-    m = re.search(r'^version\s*=\s*"([^"]+)"', manifest.read_text(), re.MULTILINE)
-    if not m:
-        raise ValueError(f"Could not parse version from {manifest}")
-    return m.group(1)
-
-
-def _git_head(root: Path) -> str:
-    try:
-        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
-    except Exception:
-        return "unknown"
-
-
-def _manifest_for_platform(raw_text: str, platform_tag: str) -> bytes:
-    if platform_tag == "all":
-        return raw_text.encode("utf-8")
-    if re.search(r"^platforms\s*=", raw_text, re.MULTILINE):
-        patched = re.sub(
-            r"^platforms\s*=.*$",
-            f'platforms = ["{platform_tag}"]',
-            raw_text,
-            flags=re.MULTILINE,
+def find_wheels(directory: Path, version: str, platforms: list[str]) -> list[Path]:
+    selected = []
+    for platform in platforms:
+        pattern = re.compile(
+            rf"nedo_blender_native-{re.escape(version)}-cp311-abi3-{PLATFORMS[platform]}\.whl"
         )
-    else:
-        lines = raw_text.splitlines()
-        out: list[str] = []
-        inserted = False
-        for line in lines:
-            out.append(line)
-            if not inserted and line.startswith("blender_version_min"):
-                out.append(f'platforms = ["{platform_tag}"]')
-                inserted = True
-        if not inserted:
-            out.append(f'platforms = ["{platform_tag}"]')
-        patched = "\n".join(out) + ("\n" if raw_text.endswith("\n") else "")
-    return patched.encode("utf-8")
+        matches = [wheel for wheel in directory.glob("*.whl") if pattern.fullmatch(wheel.name)]
+        if len(matches) != 1:
+            raise ValueError(f"Expected one NeDO {version} stable ABI wheel for {platform} in {directory}")
+        selected.append(matches[0])
+    return selected
 
 
-def package_addon(platform_tag: str = "all") -> tuple[Path, list[str]]:
-    root = Path(__file__).resolve().parent.parent
-    src_dir = root / "nedo_sim"
-    version = _read_manifest_version(src_dir / "blender_manifest.toml")
-    dist_dir = root / "dist"
-    dist_dir.mkdir(parents=True, exist_ok=True)
-    suffix = "" if platform_tag == "all" else f"-{platform_tag}"
-    out_zip = dist_dir / f"nedo_sim-{version}{suffix}.zip"
-    allowed_native_ext = PLATFORM_NATIVE_EXT.get(platform_tag)
+def build_zip(
+    name: str, platforms: list[str], wheel_dir: Path, output_dir: Path
+) -> tuple[Path, list[str]]:
+    manifest = (SOURCE / "blender_manifest.toml").read_text(encoding="utf-8")
+    version = tomllib.loads(manifest)["version"]
+    wheels = find_wheels(wheel_dir, version, platforms)
+    if platforms:
+        paths = ", ".join(f'"./wheels/{wheel.name}"' for wheel in wheels)
+        platform_list = ", ".join(f'"{platform}"' for platform in platforms)
+        manifest = manifest.replace(
+            "[permissions]", f"platforms = [{platform_list}]\nwheels = [{paths}]\n\n[permissions]", 1
+        )
 
-    inventory_lines = [
-        f"NeDO Neural Physics v{version} ({platform_tag}) — Release Inventory",
-        f"Source Commit: {_git_head(root)}",
-        "",
-        "SHA-256                                                          Bytes  Path",
-        "---------------------------------------------------------------- ------ ----",
-    ]
+    identity = f"NeDO Neural Physics v{version} ({name})"
+    try:
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    except (OSError, subprocess.CalledProcessError):
+        commit = "unknown"
+    inventory = [identity, f"Source Commit: {commit}", "", "SHA-256  Bytes  Path"]
+    suffix = "" if name == "all" else f"-{name}"
+    archive = output_dir / f"nedo_sim-{version}{suffix}.zip"
+    files = {
+        file.relative_to(SOURCE).as_posix(): file
+        for file in SOURCE.rglob("*")
+        if file.is_file()
+        and not EXCLUDE_PARTS.intersection(file.relative_to(SOURCE).parts)
+        and (file.name == "LICENSE" or file.suffix in RELEASE_SUFFIXES)
+    }
+    files.update({f"wheels/{wheel.name}": wheel for wheel in wheels})
 
-    count = 0
-    with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        for path in sorted(src_dir.rglob("*")):
-            if not path.is_file():
-                continue
-            rel = path.relative_to(root)
-            if any(part in EXCLUDE_PARTS for part in rel.parts):
-                continue
-            if path.suffix in EXCLUDE_SUFFIXES:
-                continue
-            if allowed_native_ext is not None and path.suffix in NATIVE_SUFFIXES:
-                if path.suffix != allowed_native_ext:
-                    continue
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zipped:
+        for relative, file in sorted(files.items()):
+            data = manifest.encode("utf-8") if relative == "blender_manifest.toml" else file.read_bytes()
+            info = zipfile.ZipInfo(filename=relative, date_time=FIXED_ZIP_TIME)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            zipped.writestr(info, data, compresslevel=9)
+            inventory.append(f"{sha256(data)} {len(data):6d} {relative}")
 
-            if path.name == "blender_manifest.toml" and platform_tag != "all":
-                data = _manifest_for_platform(path.read_text(encoding="utf-8"), platform_tag)
-            else:
-                data = path.read_bytes()
-
-            zi = zipfile.ZipInfo(filename=rel.as_posix(), date_time=FIXED_ZIP_TIME)
-            zi.compress_type = zipfile.ZIP_DEFLATED
-            zi.external_attr = (0o755 if path.suffix in NATIVE_SUFFIXES else 0o644) << 16
-            zf.writestr(zi, data)
-            inventory_lines.append(f"{_sha256_bytes(data)} {len(data):6d} {rel.as_posix()}")
-            count += 1
-
-    zip_sha = _sha256_bytes(out_zip.read_bytes())
-    size_kb = out_zip.stat().st_size / 1024.0
-    print(f"Packaged {count} files -> {out_zip} ({size_kb:.1f} KB)")
-    print(f"SHA-256: {zip_sha}")
-    return out_zip, inventory_lines
+    return archive, inventory
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Package NeDO Neural Physics Blender add-on")
-    parser.add_argument(
-        "--platform",
-        nargs="+",
-        choices=["all", "macos-arm64", "windows-x64", "linux-x64"],
-        default=["all"],
-        help="Target platform(s) to package",
-    )
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--platform", nargs="+", choices=["all", "numpy", *PLATFORMS], default=["all"])
+    parser.add_argument("--wheel-dir", type=Path, default=ROOT / "wheelhouse")
+    parser.add_argument("--output-dir", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
+    checksums = []
+    inventories = []
 
-    root = Path(__file__).resolve().parent.parent
-    dist_dir = root / "dist"
-    sha_lines: list[str] = []
-    all_inventory: list[str] = []
+    for name in args.platform:
+        platforms = list(PLATFORMS) if name == "all" else ([] if name == "numpy" else [name])
+        archive, inventory = build_zip(name, platforms, args.wheel_dir, args.output_dir)
+        checksum = sha256(archive.read_bytes())
+        print(f"Built {archive} ({checksum})")
+        checksums.append(f"{checksum}  {archive.name}")
+        inventories.append("\n".join(inventory))
 
-    for plat in args.platform:
-        out_zip, inv_lines = package_addon(plat)
-        zip_sha = _sha256_bytes(out_zip.read_bytes())
-        sha_lines.append(f"{zip_sha}  {out_zip.name}")
-        if all_inventory:
-            all_inventory.append("")
-        all_inventory.extend(inv_lines)
-
-    (dist_dir / "SHA256SUMS.txt").write_text("\n".join(sha_lines) + "\n")
-    (dist_dir / "MANIFEST_INVENTORY.txt").write_text("\n".join(all_inventory) + "\n")
+    (args.output_dir / "SHA256SUMS.txt").write_text("\n".join(checksums) + "\n")
+    (args.output_dir / "MANIFEST_INVENTORY.txt").write_text("\n\n".join(inventories) + "\n")
 
 
 if __name__ == "__main__":

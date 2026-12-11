@@ -1,0 +1,91 @@
+name: NeDO Native Wheels
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the verified wheels to PyPI
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            platform: macos-arm64
+            arch: arm64
+          - runner: ubuntu-latest
+            platform: linux-x64
+            arch: x86_64
+          - runner: windows-latest
+            platform: windows-x64
+            arch: AMD64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pypa/cibuildwheel@v3.3.0
+        env:
+          CIBW_ARCHS: ${{ matrix.arch }}
+          CIBW_ENVIRONMENT_MACOS: MACOSX_DEPLOYMENT_TARGET=11.0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Test the built stable ABI wheel on Python 3.13
+        shell: bash
+        run: |
+          python -m pip install numpy
+          python -m pip install --no-index --find-links wheelhouse --no-deps --force-reinstall nedo-blender-native
+          python -c "from nedo_sim.core.native_bridge import get_native_backend; assert get_native_backend() is not None"
+          python tests/test_core_parity.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-wheel-${{ matrix.platform }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+
+  preview:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-wheel-*
+          merge-multiple: true
+          path: wheelhouse
+      - run: python scripts/package_addon.py --platform all macos-arm64 windows-x64 linux-x64 numpy
+      - run: cd dist && sha256sum -c SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blender-extension-preview
+          path: dist/
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    needs: preview
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/nedo-blender-native/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-wheel-*
+          merge-multiple: true
+          path: wheelhouse
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: wheelhouse/

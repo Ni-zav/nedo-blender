@@ -7,7 +7,6 @@ from bpy.props import EnumProperty
 from .bridge import get_session
 from .bridge.blender_mesh import remove_baked_tear_mask, remove_collision_triangulation
 from .bridge.point_cache import remove_mesh_cache_modifier
-from .core.native_bridge import compile_native_library, get_native_backend
 
 
 def _tag_view3d_redraw(ctx) -> None:
@@ -397,22 +396,6 @@ class NEDO_OT_create_demo(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class NEDO_OT_build_native(bpy.types.Operator):
-    bl_idname = "nedo.build_native"
-    bl_label = "Compile Native Accelerator"
-    bl_description = "Compile the C99 / Apple Accelerate native kernel for 3-10x faster simulation"
-
-    def execute(self, context):
-        ok, msg = compile_native_library()
-        if ok:
-            backend = get_native_backend(force_reload=True)
-            get_session().reset(context.scene, restore_meshes=False)
-            self.report({"INFO"}, f"Success: {msg} ({backend.name if backend else 'loaded'})")
-            return {"FINISHED"}
-        self.report({"WARNING"}, msg)
-        return {"CANCELLED"}
-
-
 CLASSES = (
     NEDO_OT_set_role,
     NEDO_OT_play_live,
@@ -421,5 +404,4 @@ CLASSES = (
     NEDO_OT_bake_timeline,
     NEDO_OT_clear_bake,
     NEDO_OT_create_demo,
-    NEDO_OT_build_native,
 )

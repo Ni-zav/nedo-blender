@@ -21,7 +21,6 @@
 
 #ifdef __APPLE__
 #ifndef NEDO_FORCE_PORTABLE_BACKEND
-#define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
 #include <dispatch/dispatch.h>
 #define NEDO_USE_ACCELERATE 1

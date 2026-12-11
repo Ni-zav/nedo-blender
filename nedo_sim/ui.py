@@ -25,6 +25,7 @@ class VIEW3D_PT_nedo_main(bpy.types.Panel):
         s_props = scene.nedo_scene
         obj = context.active_object
         session = get_session()
+        session_active = session.has_active_scene(scene)
 
         # =====================================================================
         # EASY MODE: 1-Click Role Setup
@@ -98,22 +99,23 @@ class VIEW3D_PT_nedo_main(bpy.types.Panel):
         active_label, is_native, _warn = get_active_backend_status(use_native=(s_props.backend == "AUTO"))
 
         # Status pill & missing-BLAS safeguard
-        if session.is_async_busy:
+        if session_active and session.is_async_busy:
             layout.label(
                 text=f"Simulating ({session.async_status or 'working'})...",
                 icon="SORTTIME",
             )
-        elif session.last_frame_ms > 0.0:
+        elif session_active and session.last_frame_ms > 0.0:
             fps_eff = 1000.0 / max(session.last_frame_ms, 1e-3)
             layout.label(
                 text=f"{session.last_frame_ms:.1f} ms/frame ({fps_eff:.0f} fps) · {session.last_backend}",
                 icon="TIME",
             )
-        if not is_native and not numpy_has_blas():
+        if s_props.backend == "AUTO" and not is_native and not numpy_has_blas():
             warn_box = layout.box()
-            warn_box.label(text="Native accelerator missing (NumPy has no BLAS)", icon="ERROR")
-            warn_box.label(text="Install GitHub Release ZIP (nedo_sim-*.zip) or Compile in Advanced")
-        if session.last_frame_ms > 1500.0:
+            warn_box.label(text="Blender NumPy has no BLAS", icon="INFO")
+            warn_box.label(text="Use a native ZIP if available for your platform")
+            warn_box.label(text="Otherwise, use the -numpy.zip build")
+        if session_active and session.last_frame_ms > 1500.0:
             layout.label(text="Tip: Use Bake Timeline (.pc2) for heavy scenes", icon="INFO")
 
         # =====================================================================
@@ -257,8 +259,7 @@ class VIEW3D_PT_nedo_main(bpy.types.Panel):
             col.prop(s_props, "weights_path")
             native = get_native_backend()
             if native is None:
-                col.separator()
-                col.operator("nedo.build_native", icon="PREFERENCES")
+                col.label(text="Native accelerator unavailable", icon="INFO")
             else:
                 col.label(text=f"Native: {native.name}", icon="CHECKMARK")
 
@@ -271,8 +272,9 @@ class VIEW3D_PT_nedo_main(bpy.types.Panel):
         )
         if s_props.adv_diagnostics:
             col = d_box.column(align=True)
-            col.label(text=f"Engine: {active_label}")
-            if session.entries:
+            engine_label = session.last_backend if session_active else active_label
+            col.label(text=f"Engine: {engine_label}")
+            if session_active:
                 col.label(text=f"Session: Active ({len(session.entries)} obj)")
             else:
                 configured_count = sum(
@@ -280,10 +282,12 @@ class VIEW3D_PT_nedo_main(bpy.types.Panel):
                     if o.type == "MESH" and o.nedo_obj.role in ("CLOTH", "SOFTBODY")
                 )
                 col.label(text=f"Session: Ready ({configured_count} assigned — click Play Live)")
-            if not is_native:
+            if s_props.backend == "AUTO" and not is_native:
                 err = get_native_load_error()
                 if err:
                     col.label(text=f"Load info: {err}")
+            if not session_active:
+                return
             for name, entry in session.entries.items():
                 n_v = len(entry.model.rest)
                 n_e = len(entry.model.tets) if entry.model.is_volumetric else len(entry.model.faces)
