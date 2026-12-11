@@ -30,7 +30,7 @@ uv build --python 3.11 --wheel --out-dir wheelhouse
 uv run --no-project python scripts/package_addon.py --platform macos-arm64
 ```
 
-For the first production release, register a [PyPI pending Trusted Publisher](https://pypi.org/manage/account/publishing/) for project `nedo-blender-native`, owner `Ni-zav`, repository `nedo-blender`, workflow `native-wheels.yml`, and GitHub environment `pypi`. Run **NeDO Native Wheels** on `main` with **Publish the verified wheels to PyPI** selected. Once the wheels are published, tag the same commit with the manifest version. The tag workflow verifies the wheel checksums from PyPI and bundles the published files into the GitHub release ZIPs. Use those ZIPs for the Blender Extensions submission.
+For the first production release, register a [PyPI pending Trusted Publisher](https://pypi.org/manage/account/publishing/) for project `nedo-blender-native`, owner `Ni-zav`, repository `nedo-blender`, workflow `native-wheels.yml`, and GitHub environment `pypi`. Run **NeDO Native Wheels** on `main` with **Publish the verified wheels to PyPI** selected. After PyPI publishes the wheels, tag the same commit with a lowercase `v` followed by the manifest version. For example, use `v1.6.2` for manifest version `1.6.2`. The tag workflow verifies the wheel checksums from PyPI and bundles the published files into the GitHub release ZIPs. Use those ZIPs for the Blender Extensions submission.
 
 ## Guidelines
 
