@@ -551,6 +551,75 @@ def test_blender_softbody_colliders_if_available() -> None:
         nedo_sim.unregister()
 
 
+def test_blender_cloth_collider_faces_if_available() -> None:
+    try:
+        import bpy
+        from mathutils.bvhtree import BVHTree
+    except ImportError:
+        print("[Blender] bpy not present; skipping cloth collider face test")
+        return
+
+    import nedo_sim
+    from nedo_sim.bridge import get_session
+
+    def evaluated_tree(obj, depsgraph):
+        evaluated = obj.evaluated_get(depsgraph)
+        mesh = evaluated.data
+        mesh.calc_loop_triangles()
+        return BVHTree.FromPolygons(
+            [evaluated.matrix_world @ vertex.co for vertex in mesh.vertices],
+            [tuple(triangle.vertices) for triangle in mesh.loop_triangles],
+            all_triangles=True,
+        )
+
+    nedo_sim.register()
+    try:
+        for backend, asynchronous in (("AUTO", True), ("NUMPY", False)):
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            ctx = bpy.context
+            scene = ctx.scene
+            scene.nedo_scene.backend = backend
+            bpy.ops.mesh.primitive_uv_sphere_add(radius=0.35, location=(0, 0, 0.35))
+            sphere = ctx.object
+            sphere.nedo_obj.role = "COLLIDER"
+            bpy.ops.mesh.primitive_grid_add(
+                x_subdivisions=16, y_subdivisions=16, size=1.1, location=(0, 0, 0.85)
+            )
+            cloth = ctx.object
+            cloth.nedo_obj.role = "CLOTH"
+
+            session = get_session()
+            assert session.initialize(scene) == 1
+            entry = session.entries[cloth.name]
+            assert entry.solver.config.enable_joint_body_dat
+            assert not entry.solver.config.enable_self_collision
+            collider = evaluated_tree(sphere, ctx.evaluated_depsgraph_get())
+
+            for frame in range(1, 17):
+                if asynchronous:
+                    assert session.begin_frame_async(ctx)
+                    deadline = time.monotonic() + 30
+                    while True:
+                        status, _ = session.poll_frame_async(ctx)
+                        if status == "FRAME_DONE":
+                            break
+                        assert status in ("RUNNING", "SUBSTEP_DONE"), status
+                        assert time.monotonic() < deadline, (backend, frame)
+                        time.sleep(0.001)
+                else:
+                    session.step_frame(ctx)
+                ctx.view_layer.update()
+                overlaps = evaluated_tree(cloth, ctx.evaluated_depsgraph_get()).overlap(collider)
+                assert not overlaps, (backend, frame, len(overlaps))
+
+            assert entry.state.positions[:, 1].min() < 0.25, "Cloth did not drape around the sphere"
+            pairs = entry.state.joint_body_dat.cloth_snapshot.contacts
+            assert len(pairs.vertex_ids) == len(pairs.edge_a) == 0
+            print(f"[Blender] {backend}: default cloth-collider DAT prevents sphere intersections")
+    finally:
+        nedo_sim.unregister()
+
+
 def test_bvh_exact_contact_parity() -> None:
     native = get_native_backend()
     if native is None:
@@ -674,5 +743,6 @@ if __name__ == "__main__":
     test_blender_timeline_and_bake_recovery_if_available()
     test_blender_baked_tearing_if_available()
     test_blender_softbody_colliders_if_available()
+    test_blender_cloth_collider_faces_if_available()
     test_multilayer_zero_interpenetration_if_available()
     print("\nALL ASYNC & DIAGNOSTICS TESTS PASSED!")

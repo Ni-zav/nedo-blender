@@ -44,7 +44,7 @@ Click **`▸ Advanced`** to unlock full solver control:
 - **Body Contact Thickness & Stiffness**: Distance margin and penalty stiffness against Collider meshes.
 - **Self-Collision**: Enables spatial-hash Vertex-Triangle (VT) and Edge-Edge (EE) collision across Cloth↔Cloth, SoftBody↔SoftBody, and Cloth↔SoftBody meshes while preserving each object's own material settings.
 - **Penetration-Free DAT**: Enables Divide-and-Truncate (DAT) step truncation to prevent layers from passing through each other.
-- **Joint Body DAT**: Sweeps translating colliders to their animated poses and carries contacted cloth vertices on the side they occupied before contact. Joint projection and cross-contact forces handle the resulting cloth motion.
+- **Joint Body DAT**: Enabled by default. With Penetration-Free DAT, it checks cloth faces and edges against colliders when NeDO solves the cloth object individually. It also handles translating colliders. Dense colliders can take longer to solve. The coupled solver for multiple objects uses point contacts against colliders.
 - **Broad-Phase Radius / DAT Gamma / Filter Rings / Reuse Contacts**: Fine-tune contact query radius, truncation safety factor (`0.85`), topological k-ring exclusion (`2`), and snapshot reuse.
 - **Cache Folder**: Optional output directory when `Bake Mode` is `Point Cache (.pc2)`.
 

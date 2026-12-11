@@ -152,7 +152,9 @@ class SimulationSession:
         self._network_cache = (key, net)
         return net
 
-    def _build_config(self, scene: bpy.types.Scene, obj: bpy.types.Object) -> SimConfig:
+    def _build_config(
+        self, scene: bpy.types.Scene, obj: bpy.types.Object, *, has_colliders: bool
+    ) -> SimConfig:
         s_props = scene.nedo_scene
         o_props = obj.nedo_obj
         fps = max(float(scene.render.fps) / max(float(scene.render.fps_base), 1e-4), 1.0)
@@ -194,7 +196,9 @@ class SimulationSession:
             tear_threshold=o_props.tear_threshold,
             iterations=s_props.iterations,
             enable_dat=s_props.enable_dat,
-            enable_joint_body_dat=s_props.enable_joint_body_dat,
+            enable_joint_body_dat=(
+                has_colliders and o_props.role == "CLOTH" and s_props.enable_dat and s_props.enable_joint_body_dat
+            ),
             query_radius=s_props.query_radius,
             dat_gamma=s_props.dat_gamma,
             reuse_contacts=s_props.reuse_contacts,
@@ -238,6 +242,7 @@ class SimulationSession:
         s_props = scene.nedo_scene
         net = self._get_network(s_props.weights_path)
         sim_objs = self._active_sim_objects(scene)
+        colliders = self._active_colliders(scene)
 
         for obj in sim_objs:
             if unbaked_only and self._is_baked(obj):
@@ -284,7 +289,7 @@ class SimulationSession:
                 )
                 tri_poly = None
 
-            cfg = self._build_config(scene, obj)
+            cfg = self._build_config(scene, obj, has_colliders=bool(colliders))
             if o_props.role == "CLOTH" and (self.is_baking or not self._is_baked(obj)):
                 if cfg.enable_dat and (cfg.enable_self_collision or cfg.enable_joint_body_dat):
                     set_collision_triangulation(obj)
@@ -313,11 +318,11 @@ class SimulationSession:
             self._coupled_group = None
 
         self.colliders.reset()
-        if s_props.enable_dat and s_props.enable_joint_body_dat and self.entries:
+        if self._coupled_group is None and any(
+            entry.solver.config.enable_joint_body_dat for entry in self.entries.values()
+        ):
             # Seed collider motion at the rest frame, before the first animated step.
-            self.colliders.begin_frame(
-                self._active_colliders(scene), depsgraph or bpy.context.evaluated_depsgraph_get()
-            )
+            self.colliders.begin_frame(colliders, depsgraph or bpy.context.evaluated_depsgraph_get())
         self.total_steps = 0
         return len(self.entries)
 
@@ -497,7 +502,7 @@ class SimulationSession:
             obj = scene.objects.get(entry.obj_name)
             if obj is None or obj.type != "MESH":
                 continue
-            entry.solver.config = self._build_config(scene, obj)
+            entry.solver.config = self._build_config(scene, obj, has_colliders=bool(colliders))
             entry.pin_binding.begin_frame(scene, depsgraph)
             active_items.append((entry, obj))
 
@@ -510,7 +515,7 @@ class SimulationSession:
             and len(active_items) == len(self._coupled_group.solvers)
             and len(active_items) >= 2
         )
-        scene_cfg = self._build_config(scene, active_items[0][1]) if use_coupled else None
+        scene_cfg = active_items[0][0].solver.config if use_coupled else None
         self._frame_plan = AsyncFramePlan(
             active_names=[entry.obj_name for entry, _ in active_items],
             collider_names=[c.name for c in colliders],
@@ -575,7 +580,7 @@ class SimulationSession:
             for entry, obj in items:
                 body_mesh = (
                     self.colliders.combined_mesh_substep(prev_alpha, alpha)
-                    if (entry.solver.config.enable_joint_body_dat and entry.role == "CLOTH")
+                    if entry.solver.config.enable_joint_body_dat
                     else None
                 )
                 ctrl = self._build_substep_control(
@@ -659,7 +664,7 @@ class SimulationSession:
             obj = scene.objects.get(entry.obj_name)
             if obj is None or obj.type != "MESH":
                 continue
-            entry.solver.config = self._build_config(scene, obj)
+            entry.solver.config = self._build_config(scene, obj, has_colliders=bool(colliders))
             entry.pin_binding.begin_frame(scene, depsgraph)
             active_items.append((entry, obj))
 
@@ -674,7 +679,7 @@ class SimulationSession:
         )
 
         if use_coupled:
-            scene_cfg = self._build_config(scene, active_items[0][1])
+            scene_cfg = active_items[0][0].solver.config
             states = [entry.state for entry, _ in active_items]
             for s in range(substeps):
                 alpha = (s + 1) * inv_substeps
@@ -690,7 +695,7 @@ class SimulationSession:
                     alpha = (s + 1) * inv_substeps
                     body_mesh = (
                         self.colliders.combined_mesh_substep(prev_alpha, alpha)
-                        if (entry.solver.config.enable_joint_body_dat and entry.role == "CLOTH")
+                        if entry.solver.config.enable_joint_body_dat
                         else None
                     )
                     ctrl = self._build_substep_control(

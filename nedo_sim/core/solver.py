@@ -640,12 +640,17 @@ class NedoSolver:
         )
 
         jdat = state.joint_body_dat
-        if jdat is None or not jdat.matches_topology(len(self.model.rest), len(body_target), len(body_faces)):
+        if (
+            jdat is None
+            or jdat.enable_self_collision != cfg.enable_self_collision
+            or not jdat.matches_topology(len(self.model.rest), len(body_target), len(body_faces))
+        ):
             jdat = JointBodyDAT(
                 self.model.rest, self.model.faces, self.model.edges,
                 self.model.vt_filter, self.model.ee_filter,
                 body_target, body_faces,
                 query_radius=cfg.query_radius, gamma=cfg.dat_gamma, edge_eps=cfg.edge_eps,
+                enable_self_collision=cfg.enable_self_collision,
             )
             state.joint_body_dat = jdat
 

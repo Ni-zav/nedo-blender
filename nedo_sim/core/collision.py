@@ -922,6 +922,8 @@ class JointBodyDAT:
         gamma: float = 0.85,
         filter_rings: int = 2,
         edge_eps: float = 1e-5,
+        *,
+        enable_self_collision: bool = True,
     ) -> None:
         self.nv = len(deform_rest)
         self.nf = len(deform_faces)
@@ -930,6 +932,7 @@ class JointBodyDAT:
         self.query_radius = float(query_radius)
         self.gamma = float(gamma)
         self.edge_eps = float(edge_eps)
+        self.enable_self_collision = enable_self_collision
         self.deform_vt_filter = deform_vt_filter
         self.deform_ee_filter = deform_ee_filter
 
@@ -1098,9 +1101,17 @@ class JointBodyDAT:
                 ref, self.det_faces, self.det_edges, self.det_vt_filter, self.det_ee_filter, self.query_radius
             )
 
-        keep_vt = self.surface_vertices[pairs.vertex_ids] if len(pairs.vertex_ids) else np.empty(0, dtype=bool)
-        keep_vt = keep_vt & ((pairs.vertex_ids < self.nv) | (pairs.face_ids < self.nf)) if len(pairs.vertex_ids) else keep_vt
-        keep_ee = ((pairs.edge_a < self.ne) | (pairs.edge_b < self.ne)) if len(pairs.edge_a) else np.empty(0, dtype=bool)
+        cloth_vertex = pairs.vertex_ids < self.nv
+        cloth_face = pairs.face_ids < self.nf
+        cloth_edge_a = pairs.edge_a < self.ne
+        cloth_edge_b = pairs.edge_b < self.ne
+        if self.enable_self_collision:
+            keep_vt = cloth_vertex | cloth_face
+            keep_ee = cloth_edge_a | cloth_edge_b
+        else:
+            keep_vt = cloth_vertex ^ cloth_face
+            keep_ee = cloth_edge_a ^ cloth_edge_b
+        keep_vt &= self.surface_vertices[pairs.vertex_ids]
 
         vt_v = pairs.vertex_ids[keep_vt]
         vt_f = pairs.face_ids[keep_vt]
