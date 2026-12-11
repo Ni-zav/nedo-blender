@@ -551,6 +551,381 @@ def test_blender_softbody_colliders_if_available() -> None:
         nedo_sim.unregister()
 
 
+def test_blender_cloth_collider_faces_if_available() -> None:
+    try:
+        import bpy
+        from mathutils.bvhtree import BVHTree
+    except ImportError:
+        print("[Blender] bpy not present; skipping cloth collider face test")
+        return
+
+    import nedo_sim
+    from nedo_sim.bridge import get_session
+
+    def evaluated_tree(obj, depsgraph):
+        evaluated = obj.evaluated_get(depsgraph)
+        mesh = evaluated.data
+        mesh.calc_loop_triangles()
+        return BVHTree.FromPolygons(
+            [evaluated.matrix_world @ vertex.co for vertex in mesh.vertices],
+            [tuple(triangle.vertices) for triangle in mesh.loop_triangles],
+            all_triangles=True,
+        )
+
+    nedo_sim.register()
+    try:
+        for backend, asynchronous in (("AUTO", True), ("NUMPY", False)):
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            ctx = bpy.context
+            scene = ctx.scene
+            scene.nedo_scene.backend = backend
+            bpy.ops.mesh.primitive_uv_sphere_add(radius=0.35, location=(0, 0, 0.35))
+            sphere = ctx.object
+            sphere.nedo_obj.role = "COLLIDER"
+            bpy.ops.mesh.primitive_grid_add(
+                x_subdivisions=16, y_subdivisions=16, size=1.1, location=(0, 0, 0.85)
+            )
+            cloth = ctx.object
+            cloth.nedo_obj.role = "CLOTH"
+
+            session = get_session()
+            assert session.initialize(scene) == 1
+            entry = session.entries[cloth.name]
+            assert entry.solver.config.enable_joint_body_dat
+            assert not entry.solver.config.enable_self_collision
+            collider = evaluated_tree(sphere, ctx.evaluated_depsgraph_get())
+
+            for frame in range(1, 17):
+                if asynchronous:
+                    assert session.begin_frame_async(ctx)
+                    deadline = time.monotonic() + 30
+                    while True:
+                        status, _ = session.poll_frame_async(ctx)
+                        if status == "FRAME_DONE":
+                            break
+                        assert status in ("RUNNING", "SUBSTEP_DONE"), status
+                        assert time.monotonic() < deadline, (backend, frame)
+                        time.sleep(0.001)
+                else:
+                    session.step_frame(ctx)
+                ctx.view_layer.update()
+                overlaps = evaluated_tree(cloth, ctx.evaluated_depsgraph_get()).overlap(collider)
+                assert not overlaps, (backend, frame, len(overlaps))
+
+            assert entry.state.positions[:, 1].min() < 0.25, "Cloth did not drape around the sphere"
+            pairs = entry.state.joint_body_dat.cloth_snapshot.contacts
+            assert len(pairs.vertex_ids) == len(pairs.edge_a) == 0
+            print(f"[Blender] {backend}: default cloth-collider DAT prevents sphere intersections")
+    finally:
+        nedo_sim.unregister()
+
+
+def test_blender_joint_body_live_changes_if_available() -> None:
+    try:
+        import bpy
+    except ImportError:
+        return
+
+    import nedo_sim
+    from nedo_sim.bridge import get_session
+
+    def triangles(mesh):
+        mesh.calc_loop_triangles()
+        return {tuple(sorted(tri.vertices)) for tri in mesh.loop_triangles}
+
+    nedo_sim.register()
+    try:
+        for backend in ("AUTO", "NUMPY"):
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            ctx = bpy.context
+            scene = ctx.scene
+            settings = scene.nedo_scene
+            settings.backend = backend
+            settings.substeps = 1
+            settings.iterations = 6
+
+            bpy.ops.mesh.primitive_plane_add(size=2, location=(0, 0, -3))
+            collider = ctx.object
+            collider.nedo_obj.role = "COLLIDER"
+            collider.hide_viewport = True
+            mesh = bpy.data.meshes.new("Pinned quad")
+            mesh.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], [], [(0, 1, 2, 3)])
+            cloth = bpy.data.objects.new("Pinned quad", mesh)
+            scene.collection.objects.link(cloth)
+            cloth.nedo_obj.role = "CLOTH"
+            pins = cloth.vertex_groups.new(name="Pins")
+            pins.add([0], 1.0, "REPLACE")
+            cloth.nedo_obj.pin_group = pins.name
+            rest_triangles = triangles(mesh)
+            attribute_name = "nedo_collision_diagonal"
+
+            session = get_session()
+            assert session.initialize(scene) == 1
+            entry = session.entries[cloth.name]
+            assert not entry.solver.config.enable_joint_body_dat
+            assert not settings.enable_self_collision
+            assert mesh.attributes.get(attribute_name) is None
+
+            # Blender chooses the alternate diagonal for this deformed quad.
+            mesh.vertices[3].co = (0.8, 0.25, 0)
+            mesh.update()
+            assert triangles(mesh) != rest_triangles
+
+            cloth.location.z = 0.1
+            collider.hide_viewport = False
+            ctx.view_layer.update()
+            if backend == "AUTO":
+                assert session.begin_frame_async(ctx)
+                deadline = time.monotonic() + 30
+                while True:
+                    status, _ = session.poll_frame_async(ctx)
+                    if status == "FRAME_DONE":
+                        break
+                    assert status in ("RUNNING", "SUBSTEP_DONE"), status
+                    assert time.monotonic() < deadline
+                    time.sleep(0.001)
+            else:
+                session.step_frame(ctx)
+            assert entry.solver.config.enable_joint_body_dat
+            np.testing.assert_allclose(entry.state.positions[0], (0.0, 0.1, 0.0), atol=1e-7, rtol=0)
+            graph = ctx.evaluated_depsgraph_get()
+            evaluated = cloth.evaluated_get(graph)
+            assert len(evaluated.data.polygons) == 2
+            assert triangles(evaluated.data) == rest_triangles
+            assert abs((evaluated.matrix_world @ evaluated.data.vertices[0].co).z - 0.1) < 1e-7
+
+            initial_dat = entry.state.joint_body_dat
+            assert initial_dat.snapshot is not None
+            settings.query_radius = 0.024
+            session.step_frame(ctx)
+            radius_dat = entry.state.joint_body_dat
+            assert radius_dat is not initial_dat and radius_dat.snapshot is not initial_dat.snapshot
+            assert radius_dat.query_radius == settings.query_radius
+            settings.dat_gamma = 0.60
+            session.step_frame(ctx)
+            assert entry.state.joint_body_dat is not radius_dat
+            assert entry.state.joint_body_dat.gamma == settings.dat_gamma
+
+            collider.hide_viewport = True
+            ctx.view_layer.update()
+            session.step_frame(ctx)
+            assert cloth.data.attributes.get(attribute_name) is None
+            collider.hide_viewport = False
+            ctx.view_layer.update()
+            session.step_frame(ctx)
+            assert cloth.data.attributes.get(attribute_name) is not None
+            settings.enable_dat = False
+            session.step_frame(ctx)
+            assert cloth.data.attributes.get(attribute_name) is None
+            print(f"[Blender] {backend}: hard pin, collider visibility, and DAT settings passed")
+    finally:
+        nedo_sim.unregister()
+
+
+def test_blender_point_contacts_keep_first_collider_motion_if_available() -> None:
+    try:
+        import bpy
+    except ImportError:
+        return
+
+    import nedo_sim
+    from nedo_sim.bridge import get_session
+
+    nedo_sim.register()
+    try:
+        for role in ("CLOTH", "SOFTBODY"):
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            ctx = bpy.context
+            scene = ctx.scene
+            scene.nedo_scene.enable_self_collision = True
+            bpy.ops.mesh.primitive_plane_add(size=2)
+            collider = ctx.object
+            collider.nedo_obj.role = "COLLIDER"
+            if role == "CLOTH":
+                for height in (0.02, 0.04):
+                    bpy.ops.mesh.primitive_plane_add(size=0.2, location=(0, 0, height))
+                    ctx.object.nedo_obj.role = role
+            else:
+                bpy.ops.mesh.primitive_cube_add(size=0.2, location=(0, 0, 0.11))
+                ctx.object.nedo_obj.role = role
+                ctx.object.nedo_obj.tet_resolution = 2
+
+            session = get_session()
+            assert session.initialize(scene) == (2 if role == "CLOTH" else 1)
+            collider.location.x = 0.10
+            ctx.view_layer.update()
+            session.step_frame(ctx)
+            previous, current, _ = session.colliders.combined_mesh_substep(0, 1)
+            np.testing.assert_allclose(current[:, 0] - previous[:, 0], 0.10, rtol=0, atol=1e-7)
+
+            collider.hide_viewport = True
+            ctx.view_layer.update()
+            session.step_frame(ctx)
+            collider.location.x = 0.5
+            collider.hide_viewport = False
+            ctx.view_layer.update()
+            session.step_frame(ctx)
+            previous, current, _ = session.colliders.combined_mesh_substep(0, 1)
+            np.testing.assert_array_equal(previous, current)
+        print("[Blender] Point contacts preserve first-frame motion and discard inactive collider poses")
+    finally:
+        nedo_sim.unregister()
+
+
+def test_blender_bakes_preserve_linked_mesh_if_available() -> None:
+    try:
+        import bpy
+    except ImportError:
+        return
+
+    from types import SimpleNamespace
+
+    import nedo_sim
+    from nedo_sim.bridge import get_session
+    from nedo_sim.operators import NEDO_OT_bake_timeline
+
+    def coords(mesh):
+        values = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
+        mesh.vertices.foreach_get("co", values)
+        return values
+
+    nedo_sim.register()
+    try:
+        for mode, publish in (
+            ("POINT_CACHE", False), ("POINT_CACHE", True), ("SHAPE_KEYS", False), ("SHAPE_KEYS", True),
+        ):
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            ctx = bpy.context
+            bpy.ops.mesh.primitive_plane_add(size=2, location=(0, 0, -3))
+            collider = ctx.object
+            collider.nedo_obj.role = "COLLIDER"
+            collider.hide_viewport = True
+            bpy.ops.mesh.primitive_grid_add(x_subdivisions=4, y_subdivisions=4, size=0.5, location=(0, 0, 1))
+            cloth = ctx.object
+            cloth.nedo_obj.role = "CLOTH"
+            source_mesh = cloth.data
+            rest = coords(source_mesh)
+            linked = bpy.data.objects.new("Linked object", source_mesh)
+            ctx.scene.collection.objects.link(linked)
+            session = get_session()
+
+            with tempfile.TemporaryDirectory() as temp:
+                ctx.scene.nedo_scene.cache_dir = temp
+                bake = session.begin_bake(ctx, 1, 3, mode=mode)
+                session.step_bake_frame(ctx, bake, 1)
+                session.step_bake_frame(ctx, bake, 2)
+                assert not np.array_equal(coords(cloth.data), rest)
+                collider.hide_viewport = False
+                ctx.view_layer.update()
+                session.step_bake_frame(ctx, bake, 3)
+                if publish:
+                    operator = SimpleNamespace(
+                        _bake_ctx=bake, _cleanup_modal=lambda context: None, report=lambda *args: None,
+                    )
+                    escape = SimpleNamespace(type="ESC", value="PRESS")
+                    assert NEDO_OT_bake_timeline.modal(operator, ctx, escape) == {"CANCELLED"}
+                    assert cloth.data != source_mesh
+                else:
+                    old_name = cloth.name
+                    private_name = cloth.data.name
+                    cloth.name = "Renamed cloth"
+                    replacement_mesh = bpy.data.meshes.new("Replacement mesh")
+                    replacement = bpy.data.objects.new(old_name, replacement_mesh)
+                    ctx.scene.collection.objects.link(replacement)
+                    session.finish_bake(ctx, bake, keep_output=False)
+                    assert replacement.data == replacement_mesh
+                    assert bpy.data.meshes.get(private_name) is None
+                assert linked.data == source_mesh
+                np.testing.assert_array_equal(coords(linked.data), rest)
+                assert linked.data.shape_keys is None
+                if not publish:
+                    assert cloth.data == source_mesh
+                    assert cloth.modifiers.get("NeDO_Cache") is None
+                elif mode == "POINT_CACHE":
+                    assert cloth.modifiers.get("NeDO_Cache") is not None
+                else:
+                    assert "NeDO_F0003" in cloth.data.shape_keys.key_blocks
+        print("[Blender] Point Cache and Shape Keys bakes preserve linked geometry")
+    finally:
+        nedo_sim.unregister()
+
+
+def test_blender_preview_preserves_linked_mesh_in_other_scene_if_available() -> None:
+    try:
+        import bpy
+    except ImportError:
+        return
+
+    import nedo_sim
+    from nedo_sim.bridge import get_session
+
+    nedo_sim.register()
+    try:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        ctx = bpy.context
+        bpy.ops.mesh.primitive_grid_add(x_subdivisions=4, y_subdivisions=4, size=0.5, location=(0, 0, 1))
+        cloth = ctx.object
+        cloth.nedo_obj.role = "CLOTH"
+        original = cloth.data
+        rest = [tuple(vertex.co) for vertex in original.vertices]
+        other_scene = bpy.data.scenes.new("Other scene")
+        linked = bpy.data.objects.new("Linked object", original)
+        other_scene.collection.objects.link(linked)
+
+        bpy.ops.mesh.primitive_plane_add(size=2, location=(0, 0, -3))
+        collider = ctx.object
+        collider.nedo_obj.role = "COLLIDER"
+        collider.hide_viewport = True
+        session = get_session()
+        assert session.initialize(ctx.scene) == 1
+        session.step_frame(ctx)
+        assert cloth.data != original
+        assert [tuple(vertex.co) for vertex in cloth.data.vertices] != rest
+        collider.hide_viewport = False
+        ctx.view_layer.update()
+        session.step_frame(ctx)
+        session.reset(ctx.scene)
+        assert linked.data == original
+        assert [tuple(vertex.co) for vertex in original.vertices] == rest
+        assert [tuple(vertex.co) for vertex in cloth.data.vertices] == rest
+        print("[Blender] Preview and Reset preserve linked geometry in another scene")
+    finally:
+        nedo_sim.unregister()
+
+
+def test_blender_collider_bvh_refreshes_after_diagonal_change_if_available() -> None:
+    try:
+        import bpy
+    except ImportError:
+        return
+
+    from nedo_sim.bridge.blender_mesh import ColliderManager, blender_to_nedo
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    ctx = bpy.context
+    mesh = bpy.data.meshes.new("Nonplanar collider")
+    mesh.from_pydata([(-1, -1, 0), (1, -1, 1), (1, 1, 0), (-1, 1, -0.2)], [], [(0, 1, 2, 3)])
+    collider = bpy.data.objects.new("Nonplanar collider", mesh)
+    ctx.scene.collection.objects.link(collider)
+    modifier = collider.modifiers.new("Triangulate", "TRIANGULATE")
+    modifier.quad_method = "FIXED"
+    manager = ColliderManager()
+    manager.begin_frame([collider], ctx.evaluated_depsgraph_get())
+    probe = blender_to_nedo(np.array([[0, 0, 0.3]], dtype=np.float32))
+    original, _, _ = manager.query(probe, [collider], cull_radius=1.0)
+
+    modifier.quad_method = "FIXED_ALTERNATE"
+    depsgraph = ctx.evaluated_depsgraph_get()
+    manager.begin_frame([collider], depsgraph)
+    updated, _, _ = manager.query(probe, [collider], cull_radius=1.0)
+    fresh = ColliderManager()
+    fresh.begin_frame([collider], depsgraph)
+    expected, _, _ = fresh.query(probe, [collider], cull_radius=1.0)
+    assert not np.allclose(original, expected)
+    np.testing.assert_allclose(updated, expected, atol=1e-7, rtol=0)
+    print("[Blender] Point contacts use the changed collider triangles")
+
+
 def test_bvh_exact_contact_parity() -> None:
     native = get_native_backend()
     if native is None:
@@ -674,5 +1049,11 @@ if __name__ == "__main__":
     test_blender_timeline_and_bake_recovery_if_available()
     test_blender_baked_tearing_if_available()
     test_blender_softbody_colliders_if_available()
+    test_blender_cloth_collider_faces_if_available()
+    test_blender_joint_body_live_changes_if_available()
+    test_blender_point_contacts_keep_first_collider_motion_if_available()
+    test_blender_collider_bvh_refreshes_after_diagonal_change_if_available()
+    test_blender_bakes_preserve_linked_mesh_if_available()
+    test_blender_preview_preserves_linked_mesh_in_other_scene_if_available()
     test_multilayer_zero_interpenetration_if_available()
     print("\nALL ASYNC & DIAGNOSTICS TESTS PASSED!")

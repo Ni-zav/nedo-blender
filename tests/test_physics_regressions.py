@@ -305,6 +305,109 @@ def test_joint_body_dat_prevents_tunneling() -> None:
     print("[DAT] Translating plane preserves both sides and respects its finite extent")
 
 
+def test_joint_body_dat_checks_prescribed_pin_sweeps() -> None:
+    weights, network_config = load_weights()
+    weights["direction_head.2.weight"].fill(0)
+    weights["direction_head.2.bias"].fill(0)
+    network = LearnedOptimizer(weights, network_config)
+    triangle = np.array([[0, 0, 0], [0.04, 0, 0], [0, 0, 0.04]], dtype=np.float32)
+    layer = triangle + np.array([0, 0.0025, 0], dtype=np.float32)
+    rest = np.concatenate([triangle, layer])
+    faces = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int32)
+    pinned = np.array([True, True, True, False, False, False])
+    model = build_cloth_model(rest, faces, pinned=pinned)
+    for use_native in (False, True):
+        cfg = SimConfig(
+            use_native=use_native, gravity=0, iterations=1,
+            enable_joint_body_dat=True, cloth_contact_stiffness=0.0,
+        )
+        solver = NedoSolver(model, network, cfg)
+        distant_body = triangle + np.array([0, -3, 0], dtype=np.float32)
+        blocked_target = triangle + np.array([0, 0.004, 0], dtype=np.float32)
+        clear_target = triangle + np.array([0, -0.1, 0], dtype=np.float32)
+        state = solver.create_state()
+        solver.step(state, SimControl(
+            pin_targets=blocked_target, body_mesh_verts=distant_body, body_mesh_faces=faces[:1],
+        ))
+        assert state.positions[3:, 1].min() > state.positions[:3, 1].max(), solver.backend_name
+        solver.step(state, SimControl(
+            pin_targets=clear_target, body_mesh_verts=distant_body, body_mesh_faces=faces[:1],
+        ))
+        np.testing.assert_array_equal(state.positions[pinned], clear_target)
+
+        cfg.enable_self_collision = False
+        state = solver.create_state()
+        solver.step(state, SimControl(
+            pin_targets=blocked_target, body_mesh_verts=layer, body_mesh_faces=faces[:1],
+        ))
+        assert state.positions[:3, 1].max() < layer[0, 1], solver.backend_name
+
+        # A pin layer can clear the path for a moving collider.
+        cfg.enable_self_collision = True
+        carry_rest = np.concatenate([triangle, triangle + np.array([0, 0.1, 0], dtype=np.float32)])
+        carry_pins = ~pinned
+        carry_model = build_cloth_model(carry_rest, faces, pinned=carry_pins)
+        carry_solver = NedoSolver(carry_model, network, cfg)
+        carry_state = carry_solver.create_state()
+        collider = np.array([[-1, 0, -1], [1, 0, -1], [0, 0, 1]], dtype=np.float32)
+        lifted = triangle + np.array([0, 0.5, 0], dtype=np.float32)
+        carry_solver.step(carry_state, SimControl(
+            pin_targets=lifted,
+            body_mesh_prev_verts=collider + np.array([0, -0.2, 0], dtype=np.float32),
+            body_mesh_verts=collider + np.array([0, 0.2, 0], dtype=np.float32),
+            body_mesh_faces=faces[:1],
+        ))
+        assert carry_state.positions[~carry_pins, 1].min() > 0.2, solver.backend_name
+        np.testing.assert_array_equal(carry_state.positions[carry_pins], lifted)
+
+        # The same carry must stop when a stationary face blocks the cloth.
+        stationary = collider + np.array([0, 0.15, 0], dtype=np.float32)
+        body_previous = np.concatenate([collider + np.array([0, -0.2, 0], dtype=np.float32), stationary])
+        body_next = np.concatenate([collider + np.array([0, 0.2, 0], dtype=np.float32), stationary])
+        for pins_must_move in (False, True):
+            cloth_model = carry_model if pins_must_move else build_cloth_model(triangle, faces[:1])
+            blocked_solver = NedoSolver(cloth_model, network, cfg)
+            blocked_state = blocked_solver.create_state()
+            blocked_solver.step(blocked_state, SimControl(
+                pin_targets=lifted if pins_must_move else None,
+                body_mesh_prev_verts=body_previous, body_mesh_verts=body_next, body_mesh_faces=faces,
+            ))
+            assert blocked_state.positions[:3, 1].max() < stationary[0, 1], solver.backend_name
+    print("[DAT] Pin sweeps preserve layer and collider separation and reach clear targets")
+
+
+def test_self_collision_refreshes_after_mode_change() -> None:
+    weights, network_config = load_weights()
+    weights["direction_head.2.weight"].fill(0)
+    weights["direction_head.2.bias"].fill(0)
+    network = LearnedOptimizer(weights, network_config)
+    triangle = np.array([[0, 0, 0], [0.04, 0, 0], [0, 0, 0.04]], dtype=np.float32)
+    rest = np.concatenate([triangle, triangle + np.array([0, 0.0025, 0], dtype=np.float32)])
+    faces = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int32)
+    model = build_cloth_model(rest, faces)
+    body = triangle + np.array([0, -3, 0], dtype=np.float32)
+    control = SimControl(body_mesh_verts=body, body_mesh_faces=faces[:1])
+    for use_native in (False, True):
+        for start_with_joint_dat in (False, True):
+            cfg = SimConfig(
+                enable_self_collision=False, enable_joint_body_dat=start_with_joint_dat,
+                use_native=use_native, initialization="inertial", gravity=0.0,
+                iterations=1, cloth_contact_stiffness=0.0,
+            )
+            solver = NedoSolver(model, network, cfg)
+            state = solver.create_state()
+            solver.step(state, control)
+            cfg.enable_joint_body_dat = False
+            cfg.enable_self_collision = True
+            # The layers would cross without DAT, within one contact snapshot's budget.
+            state.velocity[3:, 1] = -0.004 / cfg.dt
+            solver.step(state, control)
+            gap = state.positions[3:, 1].min() - state.positions[:3, 1].max()
+            assert gap > 0, (solver.backend_name, start_with_joint_dat, gap)
+            assert state.joint_body_dat is None
+    print("[DAT] Self-collision checks resume when the contact mode changes")
+
+
 def test_swept_broad_phase_matches_exhaustive_overlap() -> None:
     rng = np.random.default_rng(74)
     points = rng.uniform(-4.0, 4.0, (129, 3)).astype(np.float32)
@@ -525,6 +628,8 @@ if __name__ == "__main__":
     test_stitched_cloth_with_self_collision_and_dat()
     test_cloth_stretch_and_crease_plasticity()
     test_joint_body_dat_prevents_tunneling()
+    test_joint_body_dat_checks_prescribed_pin_sweeps()
+    test_self_collision_refreshes_after_mode_change()
     test_swept_broad_phase_matches_exhaustive_overlap()
     test_joint_body_dat_preserves_swept_cloth_layers()
     test_coupled_heterogeneous_cloth_and_softbody()

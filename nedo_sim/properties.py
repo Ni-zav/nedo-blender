@@ -279,8 +279,8 @@ class NedoSceneProperties(bpy.types.PropertyGroup):
     )
     enable_joint_body_dat: BoolProperty(
         name="Joint Body DAT",
-        description="Jointly truncate fast-moving animated colliders against cloth to prevent tunneling",
-        default=False,
+        description="Prevent cloth faces and edges from crossing collider surfaces when Penetration-Free DAT is enabled",
+        default=True,
     )
     query_radius: FloatProperty(name="Broad-Phase Radius", default=0.012, min=0.002, max=0.2, precision=4)
     dat_gamma: FloatProperty(name="DAT Gamma", default=0.85, min=0.1, max=0.99)

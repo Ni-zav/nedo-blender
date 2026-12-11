@@ -20,6 +20,9 @@ Everything you need for 90% of simulations is right at the top of the **NeDO** s
    - **Reset (`↺`)**: Stop live playback and restore all meshes to their rest positions. A `.blend` saved during a preview includes the rest positions so you can reset after reopening.
      If you edit the mesh coordinates after pausing, the edited mesh becomes the rest pose when NeDO rebuilds the simulation.
    - **Bake Timeline**: Starts from rest and simulates `Start..End` asynchronously with interactive progress feedback (`ESC` to cancel immediately). It writes either a compact **Point Cache (`.pc2`)** with a non-destructive `NeDO_Cache` modifier (`MESH_CACHE`) or classic animated **Shape Keys** (`NeDO_F0001`, ...). Both modes preserve cloth tears with a Geometry Nodes modifier saved in the `.blend` file. **Clear Bake** also removes the baked tear mask.
+   - Baking gives each simulated object its own mesh data if it shares a mesh with another object. Discarding bake output restores the original mesh links.
+   - Press Esc to stop a bake. If the bake has recorded frames, NeDO keeps those frames and their separate meshes.
+   - Preview also gives simulated objects their own mesh data when needed. Reset restores their coordinates and keeps the separate meshes.
    - **Demo Buttons**: One-click **Cloth**, **2-Layer**, and **Soft Body** test scenes.
 
 ---
@@ -44,7 +47,7 @@ Click **`▸ Advanced`** to unlock full solver control:
 - **Body Contact Thickness & Stiffness**: Distance margin and penalty stiffness against Collider meshes.
 - **Self-Collision**: Enables spatial-hash Vertex-Triangle (VT) and Edge-Edge (EE) collision across Cloth↔Cloth, SoftBody↔SoftBody, and Cloth↔SoftBody meshes while preserving each object's own material settings.
 - **Penetration-Free DAT**: Enables Divide-and-Truncate (DAT) step truncation to prevent layers from passing through each other.
-- **Joint Body DAT**: Sweeps translating colliders to their animated poses and carries contacted cloth vertices on the side they occupied before contact. Joint projection and cross-contact forces handle the resulting cloth motion.
+- **Joint Body DAT**: Enabled by default. With Penetration-Free DAT, it checks cloth faces and edges against colliders when NeDO solves the cloth object individually. It also handles translating colliders. Dense colliders can take longer to solve. The coupled solver for multiple objects uses point contacts against colliders.
 - **Broad-Phase Radius / DAT Gamma / Filter Rings / Reuse Contacts**: Fine-tune contact query radius, truncation safety factor (`0.85`), topological k-ring exclusion (`2`), and snapshot reuse.
 - **Cache Folder**: Optional output directory when `Bake Mode` is `Point Cache (.pc2)`.
 
