@@ -1012,37 +1012,36 @@ def clear_torn_faces_on_object(obj: bpy.types.Object) -> None:
         attr.data.foreach_set("value", [False] * len(obj.data.polygons))
 
 
-def _tri_barycentric_batch(points: np.ndarray, triangles: np.ndarray) -> np.ndarray:
-    """Barycentric weights of (N, 3) points in their (N, 3, 3) triangles."""
-    a, b, c = triangles[:, 0], triangles[:, 1], triangles[:, 2]
-    e0, e1, e2 = b - a, c - a, points - a
-    d00 = np.einsum("ij,ij->i", e0, e0)
-    d01 = np.einsum("ij,ij->i", e0, e1)
-    d11 = np.einsum("ij,ij->i", e1, e1)
-    d20 = np.einsum("ij,ij->i", e2, e0)
-    d21 = np.einsum("ij,ij->i", e2, e1)
-    denom = d00 * d11 - d01 * d01
-    # A sliver loses its height in this difference; weigh the point along its longest edge instead.
-    sliver = denom <= 1e-10 * d00 * d11
-    safe = np.where(sliver, 1.0, denom)
-    v = (d11 * d20 - d01 * d21) / safe
-    w = (d00 * d21 - d01 * d20) / safe
-    weights = np.stack([1.0 - v - w, v, w], axis=1)
-    if np.any(sliver):
-        rows = np.flatnonzero(sliver)
-        tri = triangles[rows]
-        ends = np.array([(0, 1), (1, 2), (2, 0)])
-        lengths = np.linalg.norm(tri[:, ends[:, 1]] - tri[:, ends[:, 0]], axis=2)
-        first, second = ends[np.argmax(lengths, axis=1)].T
-        pick = np.arange(len(rows))
-        origin = tri[pick, first]
-        along = tri[pick, second] - origin
-        span = np.einsum("ij,ij->i", along, along)
-        t = np.clip(np.einsum("ij,ij->i", points[rows] - origin, along) / np.maximum(span, 1e-300), 0.0, 1.0)
-        weights[rows] = 0.0
-        weights[rows, first] = 1.0 - t
-        weights[rows, second] = t
-    return weights
+def _tri_barycentric_batch(points: np.ndarray, triangles: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Barycentric weights of (N, 3) points in their (N, 3, 3) triangles, and which rows are reliable.
+
+    The weights are measured along the longest edge and across the height above it. Squaring the edges,
+    as the usual formula does, loses a thin triangle's height. A triangle thinner than the hit position
+    can resolve (height below 1e-5 of its longest edge) is reported as unreliable.
+    """
+    ends = np.array([(0, 1), (1, 2), (2, 0)])
+    lengths = np.linalg.norm(triangles[:, ends[:, 1]] - triangles[:, ends[:, 0]], axis=2)
+    longest = np.argmax(lengths, axis=1)
+    first, second = ends[longest].T
+    third = 3 - first - second
+    rows = np.arange(len(triangles))
+    origin = triangles[rows, first]
+    base = triangles[rows, second] - origin
+    base_sq = np.maximum(np.einsum("ij,ij->i", base, base), 1e-300)
+    apex = triangles[rows, third] - origin
+    offset = points - origin
+    # Parts of the apex and of the point that are perpendicular to the base.
+    apex_up = apex - (np.einsum("ij,ij->i", apex, base) / base_sq)[:, None] * base
+    offset_up = offset - (np.einsum("ij,ij->i", offset, base) / base_sq)[:, None] * base
+    height_sq = np.einsum("ij,ij->i", apex_up, apex_up)
+    reliable = height_sq >= 1e-10 * base_sq
+    w_third = np.where(reliable, np.einsum("ij,ij->i", offset_up, apex_up) / np.maximum(height_sq, 1e-300), 0.0)
+    w_second = np.einsum("ij,ij->i", offset - w_third[:, None] * apex, base) / base_sq
+    weights = np.zeros((len(triangles), 3))
+    weights[rows, third] = w_third
+    weights[rows, second] = w_second
+    weights[rows, first] = 1.0 - w_second - w_third
+    return weights, reliable
 
 
 def _tri_edge_frames(triangles: np.ndarray) -> np.ndarray:
@@ -1239,17 +1238,37 @@ class ColliderManager:
                 corners = tris[np.asarray(hit_faces)]
                 start = verts_y[corners].astype(np.float64)
                 end = end_y[corners].astype(np.float64)
-                weights = _tri_barycentric_batch(out_pts[ids, c_idx].astype(np.float64), start)
+                weights, reliable = _tri_barycentric_batch(out_pts[ids, c_idx].astype(np.float64), start)
                 carried = np.einsum("ij,ijk->ik", weights, end)
                 out_nrm[ids, c_idx] = _carry_normals(out_nrm[ids, c_idx].astype(np.float64), start, end)
                 out_disp[ids, c_idx] = carried - out_pts[ids, c_idx]
                 out_pts[ids, c_idx] = carried
                 # The wider lookup is for surfaces that arrive. Drop a hit that is out of range at both ends.
                 apart = np.linalg.norm(sim_verts_y[ids] - carried, axis=1)
-                stray = ids[(np.asarray(hit_dist) > cull_radius) & (apart > cull_radius)]
+                stray = ids[reliable & (np.asarray(hit_dist) > cull_radius) & (apart > cull_radius)]
                 out_pts[stray, c_idx] = sim_verts_y[stray] - far_offset
                 out_disp[stray, c_idx] = 0.0
                 out_nrm[stray, c_idx] = up_vec
+
+                # A hit on a triangle too thin to place the contact cannot be carried: look it up at the
+                # end of the substep instead.
+                uncarried = ids[~reliable]
+                if len(uncarried):
+                    end_bvh = BVHTree.FromPolygons(end_y.tolist(), tris_list)
+                    step = delta * np.float32(inv_substeps)
+                    for v_id in uncarried.tolist():
+                        out_pts[v_id, c_idx] = sim_verts_y[v_id] - far_offset
+                        out_disp[v_id, c_idx] = 0.0
+                        out_nrm[v_id, c_idx] = up_vec
+                        pt = Vector(sim_verts_y[v_id])
+                        loc, face_nrm, f_idx, _dist = end_bvh.find_nearest(pt, cull_radius)
+                        if loc is None:
+                            continue
+                        rel = pt - loc
+                        nrm = rel.normalized() if rel.length > normal_eps and rel.dot(face_nrm) >= 0.0 else face_nrm.normalized()
+                        out_pts[v_id, c_idx] = (loc.x, loc.y, loc.z)
+                        out_nrm[v_id, c_idx] = (nrm.x, nrm.y, nrm.z)
+                        out_disp[v_id, c_idx] = step[tris[f_idx]].mean(axis=0)
 
         return out_pts, out_disp, out_nrm
 

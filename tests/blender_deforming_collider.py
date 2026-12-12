@@ -149,11 +149,23 @@ def test_contact_transport():
     np.testing.assert_allclose(normal, expected, atol=1e-4)
     assert float(np.dot(np.array((0.099, 0.095, -0.0001)) - point, normal)) < 0.0
 
-    # A sliver triangle keeps the contact on its own point, not on a corner.
+    # A sliver is too thin to place a contact on, so its hit is looked up at the end of the substep:
+    # it moves with a sliver that translates, and lies on the triangle a sliver opens into.
     start = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.5, 1e-9, 0.0)]
     end = [(x, y + 0.01, z) for x, y, z in start]
     point, disp, normal = query(start, end, (0.925, 5e-11, 0.001), 0.05)
+    np.testing.assert_allclose(point, (0.925, 0.01, 0.0), atol=1e-6)
     np.testing.assert_allclose(disp, (0.0, 0.01, 0.0), atol=1e-5)
+    end = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.5, 0.1, 0.0)]
+    point, disp, normal = query(start, end, (0.5, 0.05, 0.001), 0.06)
+    np.testing.assert_allclose(point, (0.5, 0.05, 0.0), atol=1e-6)
+    np.testing.assert_allclose(normal, (0.0, 0.0, 1.0), atol=1e-4)
+
+    # A thin triangle that is still resolvable keeps the contact on its own point when only its apex moves.
+    start = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.5, 1e-3, 0.0)]
+    end = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.5, 0.101, 0.0)]
+    point, disp, normal = query(start, end, (0.5, 1e-3, 0.001), 0.05)
+    np.testing.assert_allclose(point, (0.5, 0.101, 0.0), atol=1e-4)
 
     # A face that slides past 8 cm behind the vertex never comes within the 5 cm lookup: no contact.
     start = [(-1.0, 0.0, -1.0), (0.0, 0.0, 1.0), (1.0, 0.0, -1.0)]
