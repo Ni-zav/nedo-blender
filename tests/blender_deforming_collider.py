@@ -112,95 +112,96 @@ def run(speed, joint_body_dat, backend):
 
 
 def test_contact_transport():
-    """A carried contact turns with its triangle, and a surface that arrives during the substep is found."""
-    from nedo_sim.bridge.blender_mesh import ColliderManager
+    """Carried contacts follow their triangle, and are given up for the end pose where carrying misleads."""
+    from nedo_sim.bridge.blender_mesh import ColliderManager, _carry_normals
 
     def query(start, end, point, cull_radius):
         manager = ColliderManager()
         tris = np.arange(len(start), dtype=np.int32).reshape(-1, 3)
-        frame = ("Triangle", np.array(start, dtype=np.float32), np.array(end, dtype=np.float32), tris, tris.tolist(), False, None)
+        frame = ("Faces", np.array(start, dtype=np.float32), np.array(end, dtype=np.float32), tris, tris.tolist(), False, None)
         manager._frame_data = [frame]
         points, disp, normals = manager.query(np.array([point], dtype=np.float32), [object()], cull_radius=cull_radius)
         return points[0, 0], disp[0, 0], normals[0, 0]
 
-    # The triangle turns 90 degrees in its own plane; the contact is above its lower edge, tilted outward.
+    def carry(normal, start, end):
+        unit = np.array([normal], dtype=np.float64)
+        unit /= np.linalg.norm(unit)
+        return _carry_normals(unit, np.array([start], dtype=np.float64), np.array([end], dtype=np.float64))[0]
+
+    def unit(vector):
+        return np.array(vector) / np.linalg.norm(vector)
+
+    # A normal turns with a triangle that rotates 90 degrees in its own plane.
     start = [(-1.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)]
     end = [(0.0, -1.0, 0.0), (0.0, 1.0, 0.0), (-1.0, 0.0, 0.0)]
+    np.testing.assert_allclose(carry((0.0, -0.02, 0.001), start, end), unit((0.02, 0.0, 0.001)), atol=1e-9)
+    # The contact rides the same point of the triangle. The vertex ends above the turned face, so the
+    # face's plane is the contact.
     point, disp, normal = query(start, end, (-0.02, -0.01, 0.02), 0.05)
     np.testing.assert_allclose(point, (0.0, -0.02, 0.0), atol=1e-6)
     np.testing.assert_allclose(disp, (0.02, -0.02, 0.0), atol=1e-6)
-    expected = np.array((0.01, 0.0, 0.02)) / np.linalg.norm((0.01, 0.0, 0.02))
-    np.testing.assert_allclose(normal, expected, atol=1e-5)
+    np.testing.assert_allclose(normal, (0.0, 0.0, 1.0), atol=1e-6)
 
-    # The triangle starts 6 cm below the vertex, outside the 5 cm lookup, and ends 2 cm above it.
-    start = [(-1.0, 0.0, -1.0), (0.0, 0.0, 1.0), (1.0, 0.0, -1.0)]
-    end = [(x, 0.08, z) for x, _, z in start]
-    point, disp, normal = query(start, end, (0.0, 0.06, 0.0), 0.05)
+    # A normal stays perpendicular to an edge that turns from a diagonal to upright as the triangle shears.
+    start = [(0.0, 0.0, 0.0), (0.1, 0.0, 0.0), (0.0, 0.1, 0.0)]
+    end = [(0.0, 0.0, 0.0), (0.1, 0.0, 0.0), (0.1, 0.1, 0.0)]
+    np.testing.assert_allclose(carry((0.001, 0.001, 0.0001), start, end), unit((0.001, 0.0, 0.0001)), atol=1e-9)
+    point, disp, normal = query(start, end, (0.051, 0.051, 0.0001), 0.05)
+    np.testing.assert_allclose(point, (0.1, 0.05, 0.0), atol=1e-6)
+    assert float(np.dot(np.array((0.099, 0.095, -0.0001)) - point, normal)) < 0.0
+
+    # A face that starts 6 cm below the vertex, outside the 5 cm lookup, and ends 2 cm above it is found.
+    face = [(-1.0, 0.0, -1.0), (0.0, 0.0, 1.0), (1.0, 0.0, -1.0)]
+    moved = lambda dx, dy: [(x + dx, y + dy, z) for x, y, z in face]
+    point, disp, normal = query(face, moved(0.0, 0.08), (0.0, 0.06, 0.0), 0.05)
     np.testing.assert_allclose(point, (0.0, 0.08, 0.0), atol=1e-6)
     np.testing.assert_allclose(disp, (0.0, 0.08, 0.0), atol=1e-6)
     np.testing.assert_allclose(normal, (0.0, 1.0, 0.0), atol=1e-6)
+    # It is also found when it slides 10 cm sideways on the way: the carried point ends out of range, but
+    # the same face is there at the end.
+    point, disp, normal = query(face, moved(0.1, 0.08), (0.0, 0.06, 0.0), 0.05)
+    np.testing.assert_allclose(point, (0.1, 0.08, 0.0), atol=1e-6)
+    np.testing.assert_allclose(normal, (0.0, 1.0, 0.0), atol=1e-6)
+    # A face that only slides past, 8 cm behind the vertex, never comes within range: no contact.
+    point, disp, normal = query(face, moved(0.1, 0.0), (0.0, -0.08, 0.0), 0.05)
+    assert float(point[1]) < -1e5, point
+    np.testing.assert_array_equal(disp, (0.0, 0.0, 0.0))
 
-    # The triangle shears: its long edge turns from a diagonal to upright, and the contact is above that edge.
-    start = [(0.0, 0.0, 0.0), (0.1, 0.0, 0.0), (0.0, 0.1, 0.0)]
-    end = [(0.0, 0.0, 0.0), (0.1, 0.0, 0.0), (0.1, 0.1, 0.0)]
-    point, disp, normal = query(start, end, (0.055, 0.055, 0.02), 0.05)
-    np.testing.assert_allclose(point, (0.1, 0.05, 0.0), atol=1e-6)
-    expected = np.array((0.005, 0.0, 0.02)) / np.linalg.norm((0.005, 0.0, 0.02))
-    np.testing.assert_allclose(normal, expected, atol=1e-4)
-    assert float(np.dot(np.array((0.099, 0.095, -0.0001)) - point, normal)) < 0.0
+    # Two faces of one collider: the nearer one leaves downward while the other rises through the vertex.
+    # The face that arrives takes over, whether the one that leaves started out of range or within it.
+    at = lambda height: [(x, height, z) for x, _, z in face]
+    for departing in (-0.06, -0.04):
+        point, disp, normal = query(at(departing) + at(-0.20), at(-0.20) + at(0.02), (0.0, 0.0, 0.0), 0.05)
+        np.testing.assert_allclose(point, (0.0, 0.02, 0.0), atol=1e-6)
+        np.testing.assert_allclose(normal, (0.0, 1.0, 0.0), atol=1e-6)
+
+    # A vertex 2 cm above a face's plane and 4 cm beyond its edge has an edge contact with a tilted plane.
+    # When the face slides 20 cm under it, the vertex is 2 cm above the face, and the contact says so.
+    wide = [(0.0, 0.0, -1.0), (-2.0, 0.0, 0.0), (0.0, 0.0, 1.0)]
+    vertex = np.array((0.04, 0.02, 0.0))
+    point, disp, normal = query(wide, [(x + 0.2, y, z) for x, y, z in wide], vertex, 0.05)
+    np.testing.assert_allclose(normal, (0.0, 1.0, 0.0), atol=1e-6)
+    np.testing.assert_allclose(float(np.dot(vertex - point, normal)), 0.02, atol=1e-6)
+    # A small face that slides the same way goes under and past the vertex and ends out of range: no contact.
+    small = [(0.0, 0.0, -0.05), (-0.1, 0.0, 0.0), (0.0, 0.0, 0.05)]
+    point, disp, normal = query(small, [(x + 0.2, y, z) for x, y, z in small], vertex, 0.05)
+    assert float(point[1]) < -1e5, point
 
     # A sliver is too thin to place a contact on, so its hit is looked up at the end of the substep:
     # it moves with a sliver that translates, and lies on the triangle a sliver opens into.
     start = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.5, 1e-9, 0.0)]
-    end = [(x, y + 0.01, z) for x, y, z in start]
-    point, disp, normal = query(start, end, (0.925, 5e-11, 0.001), 0.05)
+    point, disp, normal = query(start, [(x, y + 0.01, z) for x, y, z in start], (0.925, 5e-11, 0.001), 0.05)
     np.testing.assert_allclose(point, (0.925, 0.01, 0.0), atol=1e-6)
     np.testing.assert_allclose(disp, (0.0, 0.01, 0.0), atol=1e-5)
-    end = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.5, 0.1, 0.0)]
-    point, disp, normal = query(start, end, (0.5, 0.05, 0.001), 0.06)
+    point, disp, normal = query(start, [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.5, 0.1, 0.0)], (0.5, 0.05, 0.001), 0.06)
     np.testing.assert_allclose(point, (0.5, 0.05, 0.0), atol=1e-6)
     np.testing.assert_allclose(normal, (0.0, 0.0, 1.0), atol=1e-4)
-
     # A thin triangle that is still resolvable keeps the contact on its own point when only its apex moves.
     start = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.5, 1e-3, 0.0)]
-    end = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.5, 0.101, 0.0)]
-    point, disp, normal = query(start, end, (0.5, 1e-3, 0.001), 0.05)
+    point, disp, normal = query(start, [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.5, 0.101, 0.0)], (0.5, 1e-3, 0.001), 0.05)
     np.testing.assert_allclose(point, (0.5, 0.101, 0.0), atol=1e-4)
-
-    # A face that slides past 8 cm behind the vertex never comes within the 5 cm lookup: no contact.
-    start = [(-1.0, 0.0, -1.0), (0.0, 0.0, 1.0), (1.0, 0.0, -1.0)]
-    end = [(x + 0.1, y, z) for x, y, z in start]
-    point, disp, normal = query(start, end, (0.0, -0.08, 0.0), 0.05)
-    assert float(point[1]) < -1e5, point
-    np.testing.assert_array_equal(disp, (0.0, 0.0, 0.0))
-    # The same face also rises 8 cm: the carried point slides out of range, but the surface arrives.
-    end = [(x + 0.1, y + 0.08, z) for x, y, z in start]
-    point, disp, normal = query(start, end, (0.0, 0.06, 0.0), 0.05)
-    np.testing.assert_allclose(point, (0.1, 0.08, 0.0), atol=1e-6)
-    np.testing.assert_allclose(normal, (0.0, 1.0, 0.0), atol=1e-6)
-
-    # Two faces of one collider: the nearer one leaves downward while the other rises through the vertex.
-    # The departing face's contact gives way to the face that arrives.
-    face = [(-1.0, 0.0, -1.0), (0.0, 0.0, 1.0), (1.0, 0.0, -1.0)]
-    at = lambda height: [(x, height, z) for x, _, z in face]
-    point, disp, normal = query(at(-0.06) + at(-0.20), at(-0.20) + at(0.02), (0.0, 0.0, 0.0), 0.05)
-    np.testing.assert_allclose(point, (0.0, 0.02, 0.0), atol=1e-6)
-    np.testing.assert_allclose(normal, (0.0, 1.0, 0.0), atol=1e-6)
-
-    # A vertex 2 cm above a face and 4 cm beyond its edge has a contact beside the triangle, which is not
-    # carried. The face slides 20 cm in its own plane, under the vertex: the contact is the end pose's.
-    face = [(0.0, 0.0, -1.0), (-2.0, 0.0, 0.0), (0.0, 0.0, 1.0)]
-    slid = [(x + 0.2, y, z) for x, y, z in face]
-    point, disp, normal = query(face, slid, (0.04, 0.02, 0.0), 0.05)
-    np.testing.assert_allclose(point, (0.04, 0.0, 0.0), atol=1e-6)
-    np.testing.assert_allclose(normal, (0.0, 1.0, 0.0), atol=1e-4)
-    # A small face that slides the same way goes under and past the vertex and ends out of range: no contact.
-    face = [(0.0, 0.0, -0.05), (-0.1, 0.0, 0.0), (0.0, 0.0, 0.05)]
-    slid = [(x + 0.2, y, z) for x, y, z in face]
-    point, disp, normal = query(face, slid, (0.04, 0.02, 0.0), 0.05)
-    assert float(point[1]) < -1e5, point
-    print("[Deforming collider] carried contacts follow turning, shearing and sliver triangles; "
-          "arriving surfaces are found, passing ones are not", flush=True)
+    print("[Deforming collider] carried contacts follow turning, shearing and thin triangles; "
+          "contacts that leave give way to the end pose", flush=True)
 
 
 def main():

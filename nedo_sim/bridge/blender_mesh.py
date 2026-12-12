@@ -1240,21 +1240,26 @@ class ColliderManager:
                 end = end_y[corners].astype(np.float64)
                 weights, reliable = _tri_barycentric_batch(out_pts[ids, c_idx].astype(np.float64), start)
                 carried = np.einsum("ij,ijk->ik", weights, end)
-                found = out_nrm[ids, c_idx].astype(np.float64)
-                # A contact beside its triangle (more than 60 degrees off the face normal) is an edge or
-                # corner contact. Its plane reaches well past the face, so it is not carried.
-                reliable &= np.einsum("ij,ij->i", found, _tri_edge_frames(start)[:, :, 2]) >= 0.5
-                out_nrm[ids, c_idx] = _carry_normals(found, start, end)
+                normal = _carry_normals(out_nrm[ids, c_idx].astype(np.float64), start, end)
+                # A carried plane may not report the vertex deeper than its own triangle does: where the
+                # vertex ends on the outer side of the face, the face's plane is the contact.
+                offset = sim_verts_y[ids].astype(np.float64) - carried
+                face = _tri_edge_frames(end)[:, :, 2]
+                face_gap = np.einsum("ij,ij->i", offset, face)
+                flatten = (face_gap >= 0.0) & (np.einsum("ij,ij->i", offset, normal) < face_gap)
+                normal[flatten] = face[flatten]
+                gap = np.einsum("ij,ij->i", offset, normal)
+                out_nrm[ids, c_idx] = normal
                 out_disp[ids, c_idx] = carried - out_pts[ids, c_idx]
                 out_pts[ids, c_idx] = carried
-                # The wider lookup is for surfaces that arrive. A hit that starts out of range and whose
-                # carried point ends out of range is kept only if its own triangle ends within range.
-                apart = np.linalg.norm(sim_verts_y[ids] - carried, axis=1)
-                doubtful = reliable & (np.asarray(hit_dist) > cull_radius) & (apart > cull_radius)
-                # A hit beside its triangle, or on one too thin to place the contact, is not carried. All
-                # of these are looked up at the end of the substep; a doubtful hit keeps its carried
-                # contact when that lookup returns the same triangle.
-                recheck = np.flatnonzero(doubtful | ~reliable)
+
+                # Look a hit up again at the end of the substep when it cannot be carried (a triangle too
+                # thin to place the contact) or when its carried point ends out of range without having
+                # swept through the vertex: the contact left, or it never came within range. Another
+                # triangle found there takes over; the same triangle keeps its carried contact.
+                apart = np.linalg.norm(offset, axis=1)
+                departed = (apart > cull_radius) & ((gap > 0.0) | (np.asarray(hit_dist) > cull_radius))
+                recheck = np.flatnonzero(departed | ~reliable)
                 if len(recheck):
                     end_bvh = BVHTree.FromPolygons(end_y.tolist(), tris_list)
                     step = delta * np.float32(inv_substeps)
