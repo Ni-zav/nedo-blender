@@ -137,6 +137,9 @@ class NedoSolver:
 
         g_edges = model.graph_edges if self.is_volumetric else model.edges
         self.graph = MeshGraph.build(g_edges, len(model.rest))
+        # No single optimizer iteration should move a vertex farther than the object's own size.
+        extent = float(np.linalg.norm(np.ptp(model.rest, axis=0))) if len(model.rest) else 0.0
+        self._max_log_scale = np.float32(math.log(extent)) if extent > 0.0 else None
 
         # Precompute masses and bending weights
         self._update_derived_material()
@@ -720,6 +723,7 @@ class NedoSolver:
                 update, next_hist = self.network.forward(
                     grad, state.history, self.model.pinned, self.graph
                 )
+            update, next_hist = self._limit_step(update, next_hist)
 
             proposed = candidate + update
             if self.has_pins and control.pin_targets is not None:
@@ -734,6 +738,15 @@ class NedoSolver:
 
         state.collision_snapshot = jdat.cloth_snapshot
         return candidate
+
+    def _limit_step(self, update: np.ndarray, history: History) -> tuple[np.ndarray, History]:
+        """Keep the optimizer's shared step size at or below the object's rest extent."""
+        ceiling = self._max_log_scale
+        if ceiling is None or not np.any(history.log_scale > ceiling):
+            return update, history
+        log_scale = np.minimum(history.log_scale, ceiling)
+        update = (update * np.exp(log_scale - history.log_scale)).astype(np.float32, copy=False)
+        return update, History(history.last_gradient, update, log_scale)
 
     def step(self, state: SimState, control: SimControl) -> None:
         """Advance simulation by one substep dt using the NeDO neural optimizer."""
@@ -814,6 +827,7 @@ class NedoSolver:
                     update, next_hist = self.network.forward(
                         grad, state.history, self.model.pinned, self.graph
                     )
+                update, next_hist = self._limit_step(update, next_hist)
 
                 proposed = candidate + update
                 if self.has_pins and control.pin_targets is not None:
@@ -950,6 +964,7 @@ class CoupledSolverGroup:
                     upd, nh = solver.network.forward(
                         grad, st.history, solver.model.pinned, solver.graph
                     )
+                upd, nh = solver._limit_step(upd, nh)
                 prop_i = candidate[v0:v1] + upd
                 if solver.has_pins and ctrl.pin_targets is not None:
                     prop_i[solver.pin_indices] = ctrl.pin_targets
