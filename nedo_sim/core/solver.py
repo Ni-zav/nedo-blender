@@ -85,9 +85,9 @@ class SimConfig:
     dat_gamma: float = 0.85
     reuse_contacts: bool = True
     initialization: str = "adaptive"  # adaptive | inertial | gravity
-    gradient_clip: float = 0.0  # clip vertex gradient norms at this multiple of their median (0 = off)
     edge_eps: float = 1e-5
     use_native: bool = True
+    gradient_clip: float = 0.0  # clip vertex gradient norms at this multiple of their median (0 = off)
 
 
 @dataclass
