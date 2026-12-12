@@ -1,5 +1,7 @@
 # NeDO Neural Physics — User Guide
 
+For a step-by-step project, follow [Simulate clothing on an animated character](GARMENTS.md) from the fitting pose through the final render.
+
 ## Easy Mode (Default Panel)
 
 Everything you need for 90% of simulations is right at the top of the **NeDO** sidebar (`N` key in 3D Viewport):

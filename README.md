@@ -13,6 +13,8 @@
 
 ---
 
+**Making clothes for a character?** [Fit a garment, attach it to an animated body and bake your first movement](docs/GARMENTS.md).
+
 ## What Is Upstream vs. What This Project Contributes
 
 - **From Upstream Research (`zhojyu/nedo` & Newton Physics, Apache-2.0)**:
@@ -92,6 +94,7 @@ In **Blender 5.2.5 LTS** headless integration tests on Windows (official Blender
 ## Documentation
 
 - [User Guide](docs/USER_GUIDE.md)
+- [Simulate clothing on an animated character](docs/GARMENTS.md)
 - [Technical Architecture](docs/ARCHITECTURE.md)
 - [Reproducible Benchmarks](docs/BENCHMARKS.md)
 - [Security Policy](SECURITY.md)
