@@ -529,6 +529,15 @@ def test_cloth_first_guess_leaves_swept_collider_planes() -> None:
     solver._project_softbody_contacts(positions, two, include_cloth=True)
     gaps = positions[free] @ plane_normals.T
     assert float(gaps.min()) >= -1e-4, float(gaps.min())
+    # The same with the planes closed to a 5.7 degree wedge, where repeated projection alone is too slow.
+    wedge = np.array([(1.0, 0.0, 0.0), (-0.995, np.sqrt(0.009975), 0.0)], dtype=np.float32)
+    two.body_normals = np.broadcast_to(wedge, (count, 2, 3)).copy()
+    positions = np.tile(np.array([(-0.01, -0.02, 0.0)], dtype=np.float32), (count, 1))
+    start = positions.copy()
+    solver._project_softbody_contacts(positions, two, include_cloth=True)
+    gaps = positions[free] @ wedge.T
+    assert float(gaps.min()) >= -1e-4, float(gaps.min())
+    np.testing.assert_array_equal(positions[model.pinned], start[model.pinned])
     print("[P1] Cloth first guess leaves swept collider planes; pins and disabled contact keep theirs")
 
 

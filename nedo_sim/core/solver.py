@@ -341,6 +341,30 @@ class NedoSolver:
                 positions += penetration[:, None] * normal
             if not moved:
                 break
+        else:
+            if len(planes) > 1:
+                self._finish_plane_projection(positions, points, normals)
+
+    def _finish_plane_projection(self, positions: np.ndarray, points: np.ndarray, normals: np.ndarray) -> None:
+        """Put vertices that repeated projection left behind a plane onto the planes still in play.
+
+        Alternating projection slows down as two planes close to a wedge. For those vertices, solve
+        for the smallest move that reaches every plane they are behind or touching.
+        """
+        tolerance = 1e-6
+        for _ in range(3):
+            gaps = np.einsum("nkj,nkj->nk", positions[:, None, :] - points, normals)
+            gaps[self.pin_indices] = 0.0
+            rows = np.flatnonzero(gaps.min(axis=1) < -tolerance)
+            if len(rows) == 0:
+                return
+            active = gaps[rows] < tolerance
+            planes = normals[rows].astype(np.float64) * active[..., None]
+            gram = planes @ np.swapaxes(planes, 1, 2)
+            idle = np.arange(planes.shape[1])
+            gram[:, idle, idle] += ~active
+            weights = np.linalg.pinv(gram) @ (-gaps[rows] * active).astype(np.float64)[..., None]
+            positions[rows] += np.einsum("nk,nkj->nj", weights[..., 0], planes).astype(positions.dtype)
 
     def _compute_wind_force(self, x: np.ndarray) -> np.ndarray | None:
         cfg = self.config
