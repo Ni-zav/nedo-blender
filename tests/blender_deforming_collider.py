@@ -117,7 +117,7 @@ def test_contact_transport():
 
     def query(start, end, point, cull_radius):
         manager = ColliderManager()
-        tris = np.array([[0, 1, 2]], dtype=np.int32)
+        tris = np.arange(len(start), dtype=np.int32).reshape(-1, 3)
         frame = ("Triangle", np.array(start, dtype=np.float32), np.array(end, dtype=np.float32), tris, tris.tolist(), False, None)
         manager._frame_data = [frame]
         points, disp, normals = manager.query(np.array([point], dtype=np.float32), [object()], cull_radius=cull_radius)
@@ -177,6 +177,14 @@ def test_contact_transport():
     end = [(x + 0.1, y + 0.08, z) for x, y, z in start]
     point, disp, normal = query(start, end, (0.0, 0.06, 0.0), 0.05)
     np.testing.assert_allclose(point, (0.1, 0.08, 0.0), atol=1e-6)
+    np.testing.assert_allclose(normal, (0.0, 1.0, 0.0), atol=1e-6)
+
+    # Two faces of one collider: the nearer one leaves downward while the other rises through the vertex.
+    # The departing face's contact gives way to the face that arrives.
+    face = [(-1.0, 0.0, -1.0), (0.0, 0.0, 1.0), (1.0, 0.0, -1.0)]
+    at = lambda height: [(x, height, z) for x, _, z in face]
+    point, disp, normal = query(at(-0.06) + at(-0.20), at(-0.20) + at(0.02), (0.0, 0.0, 0.0), 0.05)
+    np.testing.assert_allclose(point, (0.0, 0.02, 0.0), atol=1e-6)
     np.testing.assert_allclose(normal, (0.0, 1.0, 0.0), atol=1e-6)
     print("[Deforming collider] carried contacts follow turning, shearing and sliver triangles; "
           "arriving surfaces are found, passing ones are not", flush=True)
