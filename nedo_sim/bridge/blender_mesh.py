@@ -1243,32 +1243,34 @@ class ColliderManager:
                 out_nrm[ids, c_idx] = _carry_normals(out_nrm[ids, c_idx].astype(np.float64), start, end)
                 out_disp[ids, c_idx] = carried - out_pts[ids, c_idx]
                 out_pts[ids, c_idx] = carried
-                # The wider lookup is for surfaces that arrive. Drop a hit that is out of range at both ends.
+                # The wider lookup is for surfaces that arrive. A hit that starts out of range and whose
+                # carried point ends out of range is kept only if the surface itself ends within range.
                 apart = np.linalg.norm(sim_verts_y[ids] - carried, axis=1)
-                stray = ids[reliable & (np.asarray(hit_dist) > cull_radius) & (apart > cull_radius)]
-                out_pts[stray, c_idx] = sim_verts_y[stray] - far_offset
-                out_disp[stray, c_idx] = 0.0
-                out_nrm[stray, c_idx] = up_vec
-
-                # A hit on a triangle too thin to place the contact cannot be carried: look it up at the
-                # end of the substep instead.
+                doubtful = ids[reliable & (np.asarray(hit_dist) > cull_radius) & (apart > cull_radius)]
+                # A hit on a triangle too thin to place the contact cannot be carried: it is looked up at
+                # the end of the substep instead.
                 uncarried = ids[~reliable]
-                if len(uncarried):
+                if len(doubtful) or len(uncarried):
                     end_bvh = BVHTree.FromPolygons(end_y.tolist(), tris_list)
                     step = delta * np.float32(inv_substeps)
-                    for v_id in uncarried.tolist():
+                for v_id in doubtful.tolist():
+                    if end_bvh.find_nearest(Vector(sim_verts_y[v_id]), cull_radius)[0] is None:
                         out_pts[v_id, c_idx] = sim_verts_y[v_id] - far_offset
                         out_disp[v_id, c_idx] = 0.0
                         out_nrm[v_id, c_idx] = up_vec
-                        pt = Vector(sim_verts_y[v_id])
-                        loc, face_nrm, f_idx, _dist = end_bvh.find_nearest(pt, cull_radius)
-                        if loc is None:
-                            continue
-                        rel = pt - loc
-                        nrm = rel.normalized() if rel.length > normal_eps and rel.dot(face_nrm) >= 0.0 else face_nrm.normalized()
-                        out_pts[v_id, c_idx] = (loc.x, loc.y, loc.z)
-                        out_nrm[v_id, c_idx] = (nrm.x, nrm.y, nrm.z)
-                        out_disp[v_id, c_idx] = step[tris[f_idx]].mean(axis=0)
+                for v_id in uncarried.tolist():
+                    out_pts[v_id, c_idx] = sim_verts_y[v_id] - far_offset
+                    out_disp[v_id, c_idx] = 0.0
+                    out_nrm[v_id, c_idx] = up_vec
+                    pt = Vector(sim_verts_y[v_id])
+                    loc, face_nrm, f_idx, _dist = end_bvh.find_nearest(pt, cull_radius)
+                    if loc is None:
+                        continue
+                    rel = pt - loc
+                    nrm = rel.normalized() if rel.length > normal_eps and rel.dot(face_nrm) >= 0.0 else face_nrm.normalized()
+                    out_pts[v_id, c_idx] = (loc.x, loc.y, loc.z)
+                    out_nrm[v_id, c_idx] = (nrm.x, nrm.y, nrm.z)
+                    out_disp[v_id, c_idx] = step[tris[f_idx]].mean(axis=0)
 
         return out_pts, out_disp, out_nrm
 

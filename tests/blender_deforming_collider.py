@@ -173,6 +173,11 @@ def test_contact_transport():
     point, disp, normal = query(start, end, (0.0, -0.08, 0.0), 0.05)
     assert float(point[1]) < -1e5, point
     np.testing.assert_array_equal(disp, (0.0, 0.0, 0.0))
+    # The same face also rises 8 cm: the carried point slides out of range, but the surface arrives.
+    end = [(x + 0.1, y + 0.08, z) for x, y, z in start]
+    point, disp, normal = query(start, end, (0.0, 0.06, 0.0), 0.05)
+    np.testing.assert_allclose(point, (0.1, 0.08, 0.0), atol=1e-6)
+    np.testing.assert_allclose(normal, (0.0, 1.0, 0.0), atol=1e-6)
     print("[Deforming collider] carried contacts follow turning, shearing and sliver triangles; "
           "arriving surfaces are found, passing ones are not", flush=True)
 

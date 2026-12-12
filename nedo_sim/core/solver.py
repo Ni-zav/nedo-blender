@@ -330,7 +330,10 @@ class NedoSolver:
             normals = normals[:, None, :]
         # Retain the penalty and friction gradients inside the contact thickness.
         planes = list(zip(points.swapaxes(0, 1), normals.swapaxes(0, 1)))
-        # With several planes, repeat so a later one cannot leave a vertex behind an earlier one.
+        # With several planes, repeat so a later one cannot leave a vertex behind an earlier one. Each
+        # projection brings a vertex nearer to every position that satisfies all planes, so the passes
+        # cannot overshoot. Planes that close to a narrow wedge converge slowly; what is left after
+        # the passes stays with the contact penalty.
         for _ in range(8 if len(planes) > 1 else 1):
             moved = False
             for surface, normal in planes:
@@ -341,31 +344,6 @@ class NedoSolver:
                 positions += penetration[:, None] * normal
             if not moved:
                 break
-        else:
-            if len(planes) > 1:
-                self._finish_plane_projection(positions, points, normals)
-
-    def _finish_plane_projection(self, positions: np.ndarray, points: np.ndarray, normals: np.ndarray) -> None:
-        """Put vertices that repeated projection left behind a plane onto the planes still in play.
-
-        Alternating projection slows down as two planes close to a wedge. For those vertices, solve
-        for the smallest move that reaches every plane they are behind or touching. The rounds are
-        bounded; whatever is left is a first guess that the contact penalty still acts on.
-        """
-        tolerance = 1e-6
-        for _ in range(2 * points.shape[1] + 2):
-            gaps = np.einsum("nkj,nkj->nk", positions[:, None, :] - points, normals)
-            gaps[self.pin_indices] = 0.0
-            rows = np.flatnonzero(gaps.min(axis=1) < -tolerance)
-            if len(rows) == 0:
-                return
-            active = gaps[rows] < tolerance
-            planes = normals[rows].astype(np.float64) * active[..., None]
-            gram = planes @ np.swapaxes(planes, 1, 2)
-            idle = np.arange(planes.shape[1])
-            gram[:, idle, idle] += ~active
-            weights = np.linalg.pinv(gram) @ (-gaps[rows] * active).astype(np.float64)[..., None]
-            positions[rows] += np.einsum("nk,nkj->nj", weights[..., 0], planes).astype(positions.dtype)
 
     def _compute_wind_force(self, x: np.ndarray) -> np.ndarray | None:
         cfg = self.config

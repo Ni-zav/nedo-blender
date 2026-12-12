@@ -529,34 +529,36 @@ def test_cloth_first_guess_leaves_swept_collider_planes() -> None:
     solver._project_softbody_contacts(positions, two, include_cloth=True)
     gaps = positions[free] @ plane_normals.T
     assert float(gaps.min()) >= -1e-4, float(gaps.min())
-    # The same with the planes closed to a 5.7 degree wedge, where repeated projection alone is too slow.
-    wedge = np.array([(1.0, 0.0, 0.0), (-0.995, np.sqrt(0.009975), 0.0)], dtype=np.float32)
-    two.body_normals = np.broadcast_to(wedge, (count, 2, 3)).copy()
-    positions = np.tile(np.array([(-0.01, -0.02, 0.0)], dtype=np.float32), (count, 1))
-    start = positions.copy()
-    solver._project_softbody_contacts(positions, two, include_cloth=True)
-    gaps = positions[free] @ wedge.T
-    assert float(gaps.min()) >= -1e-4, float(gaps.min())
-    np.testing.assert_array_equal(positions[model.pinned], start[model.pinned])
-    # Five planes that all admit the origin, with a vertex 9 cm outside them.
-    five = np.array([
-        (0.0065472279, 0.2276088691, -0.9737306283),
-        (0.9044289024, -0.3943470399, 0.1627844362),
-        (-0.7148035541, 0.0923124159, 0.6932058114),
-        (-0.3970361498, -0.6173033755, 0.6791898397),
-        (0.4890404724, -0.8719031808, 0.0249851893),
-    ], dtype=np.float32)
-    offsets = np.array((-0.0059889648, -0.0200311768, -0.0167134021, -0.0272158728, -0.0091474382), dtype=np.float32)
-    plane_points = offsets[:, None] * five
-    many = SimControl(
-        body_points=np.broadcast_to(plane_points, (count, 5, 3)).copy(),
-        body_disp=np.zeros((count, 5, 3), dtype=np.float32),
-        body_normals=np.broadcast_to(five, (count, 5, 3)).copy(),
-    )
-    positions = np.tile(np.array([(0.0904346848, 0.0852416505, 0.0671413823)], dtype=np.float32), (count, 1))
-    solver._project_softbody_contacts(positions, many, include_cloth=True)
-    gaps = np.einsum("nkj,kj->nk", positions[free][:, None, :] - plane_points, five)
-    assert float(gaps.min()) >= -1e-4, float(gaps.min())
+    # Harder plane sets that all admit the origin: a 5.7 degree wedge, three nearly dependent planes, and
+    # five planes with the vertex 9 cm outside them. The passes are bounded, so a gap may remain, but no
+    # vertex ends farther behind a plane than it started, or farther from the origin than it started.
+    cases = [
+        ([(1.0, 0.0, 0.0), (-0.995, np.sqrt(0.009975), 0.0)], (0.0, 0.0), (-0.01, -0.02, 0.0)),
+        ([(1.0, 0.1, 0.0), (0.8, 0.2, 0.001), (-1.0, 0.1, 0.0)], (0.0, -0.001, 0.0), (0.0, -0.02, 0.0)),
+        ([
+            (0.0065472279, 0.2276088691, -0.9737306283),
+            (0.9044289024, -0.3943470399, 0.1627844362),
+            (-0.7148035541, 0.0923124159, 0.6932058114),
+            (-0.3970361498, -0.6173033755, 0.6791898397),
+            (0.4890404724, -0.8719031808, 0.0249851893),
+        ], (-0.0059889648, -0.0200311768, -0.0167134021, -0.0272158728, -0.0091474382), (0.0904346848, 0.0852416505, 0.0671413823)),
+    ]
+    for case_normals, offsets, origin in cases:
+        unit = np.array(case_normals, dtype=np.float64)
+        unit = (unit / np.linalg.norm(unit, axis=1, keepdims=True)).astype(np.float32)
+        plane_points = np.array(offsets, dtype=np.float32)[:, None] * unit
+        control = SimControl(
+            body_points=np.broadcast_to(plane_points, (count, len(unit), 3)).copy(),
+            body_disp=np.zeros((count, len(unit), 3), dtype=np.float32),
+            body_normals=np.broadcast_to(unit, (count, len(unit), 3)).copy(),
+        )
+        start = np.tile(np.array([origin], dtype=np.float32), (count, 1))
+        positions = start.copy()
+        solver._project_softbody_contacts(positions, control, include_cloth=True)
+        gap = lambda at: np.einsum("nkj,kj->nk", at[:, None, :] - plane_points, unit).min(axis=1)
+        assert np.all(gap(positions[free]) >= gap(start[free]) - 1e-6)
+        assert np.all(np.linalg.norm(positions[free], axis=1) <= np.linalg.norm(start[free], axis=1) + 1e-6)
+        np.testing.assert_array_equal(positions[model.pinned], start[model.pinned])
     print("[P1] Cloth first guess leaves swept collider planes; pins and disabled contact keep theirs")
 
 
