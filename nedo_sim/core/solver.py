@@ -329,11 +329,18 @@ class NedoSolver:
             points = points[:, None, :]
             normals = normals[:, None, :]
         # Retain the penalty and friction gradients inside the contact thickness.
-        for surface, normal in zip(points.swapaxes(0, 1), normals.swapaxes(0, 1)):
-            gap = np.einsum("ij,ij->i", positions - surface, normal)
-            penetration = np.maximum(-gap, 0.0)
-            penetration[self.pin_indices] = 0.0
-            positions += penetration[:, None] * normal
+        planes = list(zip(points.swapaxes(0, 1), normals.swapaxes(0, 1)))
+        # With several planes, repeat so a later one cannot leave a vertex behind an earlier one.
+        for _ in range(8 if len(planes) > 1 else 1):
+            moved = False
+            for surface, normal in planes:
+                gap = np.einsum("ij,ij->i", positions - surface, normal)
+                penetration = np.maximum(-gap, 0.0)
+                penetration[self.pin_indices] = 0.0
+                moved = moved or bool(np.any(penetration > 1e-7))
+                positions += penetration[:, None] * normal
+            if not moved:
+                break
 
     def _compute_wind_force(self, x: np.ndarray) -> np.ndarray | None:
         cfg = self.config

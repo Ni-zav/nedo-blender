@@ -515,6 +515,20 @@ def test_cloth_first_guess_leaves_swept_collider_planes() -> None:
         else:
             assert float(target[free, 1].max()) < 0.05
         np.testing.assert_array_equal(target[model.pinned], pin_targets)
+
+    # Two planes through the origin: leaving the second must not put a vertex back behind the first.
+    solver = NedoSolver(model, net, SimConfig(dt=1.0 / 96.0, use_native=False))
+    plane_normals = np.array([(1.0, 0.0, 0.0), (-0.6, 0.8, 0.0)], dtype=np.float32)
+    count = len(model.rest)
+    two = SimControl(
+        body_points=np.zeros((count, 2, 3), dtype=np.float32),
+        body_disp=np.zeros((count, 2, 3), dtype=np.float32),
+        body_normals=np.broadcast_to(plane_normals, (count, 2, 3)).copy(),
+    )
+    positions = np.tile(np.array([(-0.01, -0.02, 0.0)], dtype=np.float32), (count, 1))
+    solver._project_softbody_contacts(positions, two, include_cloth=True)
+    gaps = positions[free] @ plane_normals.T
+    assert float(gaps.min()) >= -1e-4, float(gaps.min())
     print("[P1] Cloth first guess leaves swept collider planes; pins and disabled contact keep theirs")
 
 

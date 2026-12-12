@@ -1028,10 +1028,15 @@ def _tri_barycentric_batch(points: np.ndarray, triangles: np.ndarray) -> np.ndar
     return np.stack([1.0 - v - w, v, w], axis=1)
 
 
-def _tri_normals(triangles: np.ndarray) -> np.ndarray:
-    """Unit normals of (N, 3, 3) triangles."""
-    normal = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
-    return normal / np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-30)
+def _tri_frames(triangles: np.ndarray) -> np.ndarray:
+    """Orthonormal frames of (N, 3, 3) triangles; rows are the first edge, the in-plane normal to it, the face normal."""
+    edge = triangles[:, 1] - triangles[:, 0]
+    normal = np.cross(edge, triangles[:, 2] - triangles[:, 0])
+    edge_len = np.linalg.norm(edge, axis=1, keepdims=True)
+    normal_len = np.linalg.norm(normal, axis=1, keepdims=True)
+    t1 = np.where(edge_len > 1e-12, edge / np.maximum(edge_len, 1e-30), (1.0, 0.0, 0.0))
+    n_hat = np.where(normal_len > 1e-20, normal / np.maximum(normal_len, 1e-30), (0.0, 0.0, 1.0))
+    return np.stack([t1, np.cross(n_hat, t1), n_hat], axis=1)
 
 
 class ColliderManager:
@@ -1149,6 +1154,7 @@ class ColliderManager:
             if is_static:
                 verts_y = curr_y
                 bvh = cached_bvh
+                reach = cull_radius
             else:
                 # Find contacts where this substep starts, while the cloth is still on its side of the
                 # surface. Each contact is then carried to the end of the substep with its triangle.
@@ -1156,9 +1162,11 @@ class ColliderManager:
                 end_y = prev_y + np.float32(substep_alpha) * delta
                 verts_y = prev_y + np.float32(max(substep_alpha - inv_substeps, 0.0)) * delta
                 bvh = BVHTree.FromPolygons(verts_y.tolist(), tris_list)
+                # A surface that starts out of range can still arrive within it by the end of the substep.
+                reach = cull_radius + float(np.linalg.norm(end_y - verts_y, axis=1).max())
 
-            lo = verts_y.min(axis=0) - cull_radius
-            hi = verts_y.max(axis=0) + cull_radius
+            lo = verts_y.min(axis=0) - reach
+            hi = verts_y.max(axis=0) + reach
             normal_eps = 1e-6 * max(1.0, float(np.abs(lo).max()), float(np.abs(hi).max()))
             in_box = (
                 (sim_verts_y[:, 0] >= lo[0]) & (sim_verts_y[:, 0] <= hi[0]) &
@@ -1173,7 +1181,7 @@ class ColliderManager:
             hit_faces: list[int] = []
             for v_id in active_ids.tolist():
                 pt = Vector(sim_verts_y[v_id])
-                loc, face_nrm, f_idx, _dist = bvh.find_nearest(pt, cull_radius)
+                loc, face_nrm, f_idx, _dist = bvh.find_nearest(pt, reach)
                 if loc is None:
                     continue
                 hit_ids.append(v_id)
@@ -1196,7 +1204,9 @@ class ColliderManager:
                 end = end_y[corners].astype(np.float64)
                 weights = _tri_barycentric_batch(out_pts[ids, c_idx].astype(np.float64), start)
                 carried = np.einsum("ij,ijk->ik", weights, end)
-                turned = out_nrm[ids, c_idx] + _tri_normals(end) - _tri_normals(start)
+                # Turn the whole contact normal with its triangle, including the part that lies in the face.
+                local = np.einsum("nij,nj->ni", _tri_frames(start), out_nrm[ids, c_idx].astype(np.float64))
+                turned = np.einsum("nij,ni->nj", _tri_frames(end), local)
                 length = np.linalg.norm(turned, axis=1, keepdims=True)
                 out_disp[ids, c_idx] = carried - out_pts[ids, c_idx]
                 out_pts[ids, c_idx] = carried

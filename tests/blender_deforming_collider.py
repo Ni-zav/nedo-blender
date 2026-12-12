@@ -111,6 +111,37 @@ def run(speed, joint_body_dat, backend):
     return under
 
 
+def test_contact_transport():
+    """A carried contact turns with its triangle, and a surface that arrives during the substep is found."""
+    from nedo_sim.bridge.blender_mesh import ColliderManager
+
+    def query(start, end, point, cull_radius):
+        manager = ColliderManager()
+        tris = np.array([[0, 1, 2]], dtype=np.int32)
+        frame = ("Triangle", np.array(start, dtype=np.float32), np.array(end, dtype=np.float32), tris, tris.tolist(), False, None)
+        manager._frame_data = [frame]
+        points, disp, normals = manager.query(np.array([point], dtype=np.float32), [object()], cull_radius=cull_radius)
+        return points[0, 0], disp[0, 0], normals[0, 0]
+
+    # The triangle turns 90 degrees in its own plane; the contact starts on its lower edge.
+    start = [(-1.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)]
+    end = [(0.0, -1.0, 0.0), (0.0, 1.0, 0.0), (-1.0, 0.0, 0.0)]
+    point, disp, normal = query(start, end, (-0.02, -0.02, 0.001), 0.05)
+    np.testing.assert_allclose(point, (0.0, -0.02, 0.0), atol=1e-6)
+    np.testing.assert_allclose(disp, (0.02, -0.02, 0.0), atol=1e-6)
+    expected = np.array((0.02, 0.0, 0.001)) / np.linalg.norm((0.02, 0.0, 0.001))
+    np.testing.assert_allclose(normal, expected, atol=1e-5)
+
+    # The triangle starts 6 cm below the vertex, outside the 5 cm lookup, and ends 2 cm above it.
+    start = [(-1.0, 0.0, -1.0), (0.0, 0.0, 1.0), (1.0, 0.0, -1.0)]
+    end = [(x, 0.08, z) for x, _, z in start]
+    point, disp, normal = query(start, end, (0.0, 0.06, 0.0), 0.05)
+    np.testing.assert_allclose(point, (0.0, 0.08, 0.0), atol=1e-6)
+    np.testing.assert_allclose(disp, (0.0, 0.08, 0.0), atol=1e-6)
+    np.testing.assert_allclose(normal, (0.0, 1.0, 0.0), atol=1e-6)
+    print("[Deforming collider] carried contacts turn with their triangle; arriving surfaces are found", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--site", type=Path)
@@ -125,6 +156,7 @@ def main():
 
     print(f"Blender {bpy.app.version_string} {bpy.app.build_hash.decode()} | NumPy {np.__version__}", flush=True)
     nedo_sim.register()
+    test_contact_transport()
     failures = [
         (speed, joint_body_dat)
         for speed in (float(value) for value in args.speeds.split(","))
