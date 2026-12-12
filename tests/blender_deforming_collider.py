@@ -186,6 +186,9 @@ def test_contact_transport():
     small = [(0.0, 0.0, -0.05), (-0.1, 0.0, 0.0), (0.0, 0.0, 0.05)]
     point, disp, normal = query(small, [(x + 0.2, y, z) for x, y, z in small], vertex, 0.05)
     assert float(point[1]) < -1e5, point
+    # The same with the vertex only 1 cm beyond the edge, where the edge plane is tilted 27 degrees.
+    point, disp, normal = query(small, [(x + 0.2, y, z) for x, y, z in small], (0.01, 0.02, 0.0), 0.05)
+    assert float(point[1]) < -1e5, point
 
     # A sliver is too thin to place a contact on, so its hit is looked up at the end of the substep:
     # it moves with a sliver that translates, and lies on the triangle a sliver opens into.
