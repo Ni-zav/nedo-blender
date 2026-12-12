@@ -308,15 +308,18 @@ class NedoSolver:
             inertial[self.pin_indices] = control.pin_targets
             target[self.pin_indices] = control.pin_targets
 
-        self._project_softbody_contacts(target, control)
+        # Cloth starts each solve outside the collider planes that were carried through this substep.
+        self._project_softbody_contacts(target, control, include_cloth=True)
         return inertial.astype(np.float32), target.astype(np.float32)
 
-    def _project_softbody_contacts(self, positions: np.ndarray, control: SimControl) -> None:
-        """Keep free tetrahedral nodes outside the sampled collider contact planes."""
+    def _project_softbody_contacts(
+        self, positions: np.ndarray, control: SimControl, include_cloth: bool = False
+    ) -> None:
+        """Keep free tetrahedral nodes, and cloth when asked, outside the sampled collider contact planes."""
         points = control.body_points
         normals = control.body_normals
         if (
-            not self.is_volumetric
+            not (self.is_volumetric or include_cloth)
             or self.config.body_contact_stiffness <= 0.0
             or points is None
             or normals is None

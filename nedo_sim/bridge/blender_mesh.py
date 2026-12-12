@@ -1012,6 +1012,28 @@ def clear_torn_faces_on_object(obj: bpy.types.Object) -> None:
         attr.data.foreach_set("value", [False] * len(obj.data.polygons))
 
 
+def _tri_barycentric_batch(points: np.ndarray, triangles: np.ndarray) -> np.ndarray:
+    """Barycentric weights of (N, 3) points in their (N, 3, 3) triangles."""
+    a, b, c = triangles[:, 0], triangles[:, 1], triangles[:, 2]
+    e0, e1, e2 = b - a, c - a, points - a
+    d00 = np.einsum("ij,ij->i", e0, e0)
+    d01 = np.einsum("ij,ij->i", e0, e1)
+    d11 = np.einsum("ij,ij->i", e1, e1)
+    d20 = np.einsum("ij,ij->i", e2, e0)
+    d21 = np.einsum("ij,ij->i", e2, e1)
+    denom = d00 * d11 - d01 * d01
+    denom = np.where(np.abs(denom) < 1e-30, 1.0, denom)
+    v = (d11 * d20 - d01 * d21) / denom
+    w = (d00 * d21 - d01 * d20) / denom
+    return np.stack([1.0 - v - w, v, w], axis=1)
+
+
+def _tri_normals(triangles: np.ndarray) -> np.ndarray:
+    """Unit normals of (N, 3, 3) triangles."""
+    normal = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+    return normal / np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-30)
+
+
 class ColliderManager:
     """Manages Blender C++ BVHTree colliders with static caching and substep linear interpolation."""
 
@@ -1126,12 +1148,13 @@ class ColliderManager:
 
             if is_static:
                 verts_y = curr_y
-                disp_y = None
                 bvh = cached_bvh
             else:
-                # Linearly interpolate animated collider across substeps for smooth contact & friction
-                verts_y = prev_y + np.float32(substep_alpha) * (curr_y - prev_y)
-                disp_y = (curr_y - prev_y) * np.float32(inv_substeps)
+                # Find contacts where this substep starts, while the cloth is still on its side of the
+                # surface. Each contact is then carried to the end of the substep with its triangle.
+                delta = curr_y - prev_y
+                end_y = prev_y + np.float32(substep_alpha) * delta
+                verts_y = prev_y + np.float32(max(substep_alpha - inv_substeps, 0.0)) * delta
                 bvh = BVHTree.FromPolygons(verts_y.tolist(), tris_list)
 
             lo = verts_y.min(axis=0) - cull_radius
@@ -1146,11 +1169,15 @@ class ColliderManager:
             if len(active_ids) == 0 or bvh is None:
                 continue
 
+            hit_ids: list[int] = []
+            hit_faces: list[int] = []
             for v_id in active_ids.tolist():
                 pt = Vector(sim_verts_y[v_id])
                 loc, face_nrm, f_idx, _dist = bvh.find_nearest(pt, cull_radius)
                 if loc is None:
                     continue
+                hit_ids.append(v_id)
+                hit_faces.append(f_idx)
                 rel = pt - loc
                 # Near the surface, BVH nearest-point roundoff can be tangential.
                 if rel.length > normal_eps and rel.dot(face_nrm) >= 0.0:
@@ -1160,11 +1187,20 @@ class ColliderManager:
 
                 out_pts[v_id, c_idx] = (loc.x, loc.y, loc.z)
                 out_nrm[v_id, c_idx] = (nrm.x, nrm.y, nrm.z)
-                if disp_y is not None:
-                    t_verts = tris[f_idx]
-                    out_disp[v_id, c_idx] = (
-                        disp_y[t_verts[0]] + disp_y[t_verts[1]] + disp_y[t_verts[2]]
-                    ) * np.float32(1.0 / 3.0)
+
+            if not is_static and hit_ids:
+                # The contact's substep displacement is the motion of its own point on the triangle.
+                ids = np.asarray(hit_ids)
+                corners = tris[np.asarray(hit_faces)]
+                start = verts_y[corners].astype(np.float64)
+                end = end_y[corners].astype(np.float64)
+                weights = _tri_barycentric_batch(out_pts[ids, c_idx].astype(np.float64), start)
+                carried = np.einsum("ij,ijk->ik", weights, end)
+                turned = out_nrm[ids, c_idx] + _tri_normals(end) - _tri_normals(start)
+                length = np.linalg.norm(turned, axis=1, keepdims=True)
+                out_disp[ids, c_idx] = carried - out_pts[ids, c_idx]
+                out_pts[ids, c_idx] = carried
+                out_nrm[ids, c_idx] = np.where(length > 1e-12, turned / np.maximum(length, 1e-12), out_nrm[ids, c_idx])
 
         return out_pts, out_disp, out_nrm
 

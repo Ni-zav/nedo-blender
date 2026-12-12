@@ -487,6 +487,37 @@ def test_joint_body_dat_preserves_swept_cloth_layers() -> None:
     print("[DAT] Fast collider sweeps preserve cloth order and a positive gap")
 
 
+def test_cloth_first_guess_leaves_swept_collider_planes() -> None:
+    """Cloth starts a solve outside a collider plane that was carried past it during the substep."""
+    w, c = load_weights()
+    net = LearnedOptimizer(w, c)
+    verts, faces = make_grid(7, 7, size=0.3)
+    verts[:, 1] = 0.002
+    pinned = np.zeros(len(verts), dtype=bool)
+    pinned[0] = True
+    model = build_cloth_model(verts, faces, pinned=pinned)
+    free = ~model.pinned
+    # The ground under the cloth has risen 5 cm in this substep.
+    points = model.rest.copy()
+    points[:, 1] = 0.05
+    normals = np.zeros_like(points)
+    normals[:, 1] = 1.0
+    disp = np.zeros_like(points)
+    disp[:, 1] = 0.05
+    pin_targets = model.rest[model.pinned].copy()
+    control = SimControl(pin_targets=pin_targets, body_points=points, body_disp=disp, body_normals=normals)
+
+    for stiffness in (2000.0, 0.0):
+        solver = NedoSolver(model, net, SimConfig(dt=1.0 / 96.0, use_native=False, body_contact_stiffness=stiffness))
+        _, target = solver._predict(solver.create_state(), control)
+        if stiffness > 0.0:
+            assert float(target[free, 1].min()) >= 0.05 - 1e-6, float(target[free, 1].min())
+        else:
+            assert float(target[free, 1].max()) < 0.05
+        np.testing.assert_array_equal(target[model.pinned], pin_targets)
+    print("[P1] Cloth first guess leaves swept collider planes; pins and disabled contact keep theirs")
+
+
 def test_coupled_heterogeneous_cloth_and_softbody() -> None:
     w, c = load_weights()
     net = LearnedOptimizer(w, c)
@@ -666,6 +697,7 @@ if __name__ == "__main__":
     test_self_collision_refreshes_after_mode_change()
     test_swept_broad_phase_matches_exhaustive_overlap()
     test_joint_body_dat_preserves_swept_cloth_layers()
+    test_cloth_first_guess_leaves_swept_collider_planes()
     test_coupled_heterogeneous_cloth_and_softbody()
     test_morton_reordering_parity()
     test_pc2_point_cache_roundtrip()
