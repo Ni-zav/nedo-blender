@@ -123,13 +123,13 @@ def test_contact_transport():
         points, disp, normals = manager.query(np.array([point], dtype=np.float32), [object()], cull_radius=cull_radius)
         return points[0, 0], disp[0, 0], normals[0, 0]
 
-    # The triangle turns 90 degrees in its own plane; the contact starts on its lower edge.
+    # The triangle turns 90 degrees in its own plane; the contact is above its lower edge, tilted outward.
     start = [(-1.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)]
     end = [(0.0, -1.0, 0.0), (0.0, 1.0, 0.0), (-1.0, 0.0, 0.0)]
-    point, disp, normal = query(start, end, (-0.02, -0.02, 0.001), 0.05)
+    point, disp, normal = query(start, end, (-0.02, -0.01, 0.02), 0.05)
     np.testing.assert_allclose(point, (0.0, -0.02, 0.0), atol=1e-6)
     np.testing.assert_allclose(disp, (0.02, -0.02, 0.0), atol=1e-6)
-    expected = np.array((0.02, 0.0, 0.001)) / np.linalg.norm((0.02, 0.0, 0.001))
+    expected = np.array((0.01, 0.0, 0.02)) / np.linalg.norm((0.01, 0.0, 0.02))
     np.testing.assert_allclose(normal, expected, atol=1e-5)
 
     # The triangle starts 6 cm below the vertex, outside the 5 cm lookup, and ends 2 cm above it.
@@ -140,12 +140,12 @@ def test_contact_transport():
     np.testing.assert_allclose(disp, (0.0, 0.08, 0.0), atol=1e-6)
     np.testing.assert_allclose(normal, (0.0, 1.0, 0.0), atol=1e-6)
 
-    # The triangle shears: its long edge turns from a diagonal to upright, and the contact is on that edge.
+    # The triangle shears: its long edge turns from a diagonal to upright, and the contact is above that edge.
     start = [(0.0, 0.0, 0.0), (0.1, 0.0, 0.0), (0.0, 0.1, 0.0)]
     end = [(0.0, 0.0, 0.0), (0.1, 0.0, 0.0), (0.1, 0.1, 0.0)]
-    point, disp, normal = query(start, end, (0.051, 0.051, 0.0001), 0.05)
+    point, disp, normal = query(start, end, (0.055, 0.055, 0.02), 0.05)
     np.testing.assert_allclose(point, (0.1, 0.05, 0.0), atol=1e-6)
-    expected = np.array((0.001, 0.0, 0.0001)) / np.linalg.norm((0.001, 0.0, 0.0001))
+    expected = np.array((0.005, 0.0, 0.02)) / np.linalg.norm((0.005, 0.0, 0.02))
     np.testing.assert_allclose(normal, expected, atol=1e-4)
     assert float(np.dot(np.array((0.099, 0.095, -0.0001)) - point, normal)) < 0.0
 
@@ -186,6 +186,19 @@ def test_contact_transport():
     point, disp, normal = query(at(-0.06) + at(-0.20), at(-0.20) + at(0.02), (0.0, 0.0, 0.0), 0.05)
     np.testing.assert_allclose(point, (0.0, 0.02, 0.0), atol=1e-6)
     np.testing.assert_allclose(normal, (0.0, 1.0, 0.0), atol=1e-6)
+
+    # A vertex 2 cm above a face and 4 cm beyond its edge has a contact beside the triangle, which is not
+    # carried. The face slides 20 cm in its own plane, under the vertex: the contact is the end pose's.
+    face = [(0.0, 0.0, -1.0), (-2.0, 0.0, 0.0), (0.0, 0.0, 1.0)]
+    slid = [(x + 0.2, y, z) for x, y, z in face]
+    point, disp, normal = query(face, slid, (0.04, 0.02, 0.0), 0.05)
+    np.testing.assert_allclose(point, (0.04, 0.0, 0.0), atol=1e-6)
+    np.testing.assert_allclose(normal, (0.0, 1.0, 0.0), atol=1e-4)
+    # A small face that slides the same way goes under and past the vertex and ends out of range: no contact.
+    face = [(0.0, 0.0, -0.05), (-0.1, 0.0, 0.0), (0.0, 0.0, 0.05)]
+    slid = [(x + 0.2, y, z) for x, y, z in face]
+    point, disp, normal = query(face, slid, (0.04, 0.02, 0.0), 0.05)
+    assert float(point[1]) < -1e5, point
     print("[Deforming collider] carried contacts follow turning, shearing and sliver triangles; "
           "arriving surfaces are found, passing ones are not", flush=True)
 
