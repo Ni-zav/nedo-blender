@@ -349,10 +349,11 @@ class NedoSolver:
         """Put vertices that repeated projection left behind a plane onto the planes still in play.
 
         Alternating projection slows down as two planes close to a wedge. For those vertices, solve
-        for the smallest move that reaches every plane they are behind or touching.
+        for the smallest move that reaches every plane they are behind or touching. The rounds are
+        bounded; whatever is left is a first guess that the contact penalty still acts on.
         """
         tolerance = 1e-6
-        for _ in range(3):
+        for _ in range(2 * points.shape[1] + 2):
             gaps = np.einsum("nkj,nkj->nk", positions[:, None, :] - points, normals)
             gaps[self.pin_indices] = 0.0
             rows = np.flatnonzero(gaps.min(axis=1) < -tolerance)

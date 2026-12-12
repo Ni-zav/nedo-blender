@@ -538,6 +538,25 @@ def test_cloth_first_guess_leaves_swept_collider_planes() -> None:
     gaps = positions[free] @ wedge.T
     assert float(gaps.min()) >= -1e-4, float(gaps.min())
     np.testing.assert_array_equal(positions[model.pinned], start[model.pinned])
+    # Five planes that all admit the origin, with a vertex 9 cm outside them.
+    five = np.array([
+        (0.0065472279, 0.2276088691, -0.9737306283),
+        (0.9044289024, -0.3943470399, 0.1627844362),
+        (-0.7148035541, 0.0923124159, 0.6932058114),
+        (-0.3970361498, -0.6173033755, 0.6791898397),
+        (0.4890404724, -0.8719031808, 0.0249851893),
+    ], dtype=np.float32)
+    offsets = np.array((-0.0059889648, -0.0200311768, -0.0167134021, -0.0272158728, -0.0091474382), dtype=np.float32)
+    plane_points = offsets[:, None] * five
+    many = SimControl(
+        body_points=np.broadcast_to(plane_points, (count, 5, 3)).copy(),
+        body_disp=np.zeros((count, 5, 3), dtype=np.float32),
+        body_normals=np.broadcast_to(five, (count, 5, 3)).copy(),
+    )
+    positions = np.tile(np.array([(0.0904346848, 0.0852416505, 0.0671413823)], dtype=np.float32), (count, 1))
+    solver._project_softbody_contacts(positions, many, include_cloth=True)
+    gaps = np.einsum("nkj,kj->nk", positions[free][:, None, :] - plane_points, five)
+    assert float(gaps.min()) >= -1e-4, float(gaps.min())
     print("[P1] Cloth first guess leaves swept collider planes; pins and disabled contact keep theirs")
 
 
