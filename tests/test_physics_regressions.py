@@ -292,6 +292,10 @@ def test_gradient_clip_bounds_outliers_and_keeps_overtaken_cloth_intact() -> Non
     untouched = np.ones(len(verts), dtype=bool)
     untouched[[free, pin]] = False
     assert np.array_equal(clipped[untouched], before[untouched])
+    # A gradient too large for a float32 norm is clipped, not zeroed.
+    huge = before.copy()
+    huge[free] = (0.0, 2e19, 0.0)
+    np.testing.assert_allclose(solver._clip_gradient(huge)[free], (0.0, limit, 0.0), rtol=1e-5)
 
     # A round patch of the ground rises under the middle of the cloth at 0.5 m per frame for 8 frames.
     model = build_cloth_model(verts, faces, pinned=np.zeros(len(verts), dtype=bool))

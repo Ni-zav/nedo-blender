@@ -528,7 +528,8 @@ class NedoSolver:
         ratio = self.config.gradient_clip
         if ratio <= 0.0:
             return grad
-        norms = np.linalg.norm(grad, axis=1)
+        # float64: a deep contact gradient can overflow a float32 norm.
+        norms = np.linalg.norm(grad.astype(np.float64), axis=1)
         free = norms[~self.model.pinned]
         free = free[free > 0.0]
         if len(free) == 0:
@@ -536,7 +537,7 @@ class NedoSolver:
         limit = ratio * float(np.median(free))
         outliers = norms > limit
         if np.any(outliers):
-            grad[outliers] *= (limit / norms[outliers])[:, None]
+            grad[outliers] = (grad[outliers] * (limit / norms[outliers])[:, None]).astype(np.float32)
         return grad
 
     def _apply_plasticity_and_tearing(self, state: SimState) -> None:
