@@ -302,6 +302,14 @@ class NedoSceneProperties(bpy.types.PropertyGroup):
         ],
         default="adaptive",
     )
+    gradient_clip: FloatProperty(
+        name="Gradient Clip",
+        description=(
+            "Limit each vertex gradient to this multiple of the object's median gradient before the neural "
+            "optimizer (0 = off). Try 300 when a fast collider leaves cloth over-stretched"
+        ),
+        default=0.0, min=0.0, soft_max=1000.0,
+    )
     backend: EnumProperty(
         name="Compute Backend",
         items=[

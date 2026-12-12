@@ -85,6 +85,7 @@ class SimConfig:
     dat_gamma: float = 0.85
     reuse_contacts: bool = True
     initialization: str = "adaptive"  # adaptive | inertial | gravity
+    gradient_clip: float = 0.0  # clip vertex gradient norms at this multiple of their median (0 = off)
     edge_eps: float = 1e-5
     use_native: bool = True
 
@@ -522,6 +523,22 @@ class NedoSolver:
 
         return grad
 
+    def _clip_gradient(self, grad: np.ndarray) -> np.ndarray:
+        """Bound outlier vertex gradients before the optimizer normalizes by their object-wide RMS."""
+        ratio = self.config.gradient_clip
+        if ratio <= 0.0:
+            return grad
+        norms = np.linalg.norm(grad, axis=1)
+        free = norms[~self.model.pinned]
+        free = free[free > 0.0]
+        if len(free) == 0:
+            return grad
+        limit = ratio * float(np.median(free))
+        outliers = norms > limit
+        if np.any(outliers):
+            grad[outliers] *= (limit / norms[outliers])[:, None]
+        return grad
+
     def _apply_plasticity_and_tearing(self, state: SimState) -> None:
         cfg = self.config
         if not cfg.enable_plasticity and not cfg.enable_tearing:
@@ -710,6 +727,7 @@ class NedoSolver:
                 cfg.body_contact_radius, cfg.joint_pair_contact_stiffness,
                 cfg.friction, cfg.friction_eps, cfg.dt, grad, native=native,
             )
+            grad = self._clip_gradient(grad)
 
             if native is not None and native.supports_network(self.network):
                 update, next_hist = native.network_forward(
@@ -804,6 +822,7 @@ class NedoSolver:
                     state.collision_snapshot.contacts,
                     state,
                 )
+                grad = self._clip_gradient(grad)
 
                 if native is not None and native.supports_network(self.network):
                     update, next_hist = native.network_forward(
@@ -940,6 +959,7 @@ class CoupledSolverGroup:
                 )
                 if c_grad is not None:
                     grad = grad + c_grad[v0:v1]
+                grad = solver._clip_gradient(grad)
 
                 if native is not None and native.supports_network(solver.network):
                     upd, nh = native.network_forward(

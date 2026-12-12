@@ -255,6 +255,7 @@ class VIEW3D_PT_nedo_main(bpy.types.Panel):
             col = n_box.column(align=True)
             col.prop(s_props, "iterations")
             col.prop(s_props, "initialization")
+            col.prop(s_props, "gradient_clip")
             col.prop(s_props, "backend")
             col.prop(s_props, "weights_path")
             native = get_native_backend()
