@@ -1022,21 +1022,56 @@ def _tri_barycentric_batch(points: np.ndarray, triangles: np.ndarray) -> np.ndar
     d20 = np.einsum("ij,ij->i", e2, e0)
     d21 = np.einsum("ij,ij->i", e2, e1)
     denom = d00 * d11 - d01 * d01
-    denom = np.where(np.abs(denom) < 1e-30, 1.0, denom)
-    v = (d11 * d20 - d01 * d21) / denom
-    w = (d00 * d21 - d01 * d20) / denom
-    return np.stack([1.0 - v - w, v, w], axis=1)
+    # A sliver loses its height in this difference; weigh the point along its longest edge instead.
+    sliver = denom <= 1e-10 * d00 * d11
+    safe = np.where(sliver, 1.0, denom)
+    v = (d11 * d20 - d01 * d21) / safe
+    w = (d00 * d21 - d01 * d20) / safe
+    weights = np.stack([1.0 - v - w, v, w], axis=1)
+    if np.any(sliver):
+        rows = np.flatnonzero(sliver)
+        tri = triangles[rows]
+        ends = np.array([(0, 1), (1, 2), (2, 0)])
+        lengths = np.linalg.norm(tri[:, ends[:, 1]] - tri[:, ends[:, 0]], axis=2)
+        first, second = ends[np.argmax(lengths, axis=1)].T
+        pick = np.arange(len(rows))
+        origin = tri[pick, first]
+        along = tri[pick, second] - origin
+        span = np.einsum("ij,ij->i", along, along)
+        t = np.clip(np.einsum("ij,ij->i", points[rows] - origin, along) / np.maximum(span, 1e-300), 0.0, 1.0)
+        weights[rows] = 0.0
+        weights[rows, first] = 1.0 - t
+        weights[rows, second] = t
+    return weights
 
 
-def _tri_frames(triangles: np.ndarray) -> np.ndarray:
-    """Orthonormal frames of (N, 3, 3) triangles; rows are the first edge, the in-plane normal to it, the face normal."""
-    edge = triangles[:, 1] - triangles[:, 0]
-    normal = np.cross(edge, triangles[:, 2] - triangles[:, 0])
-    edge_len = np.linalg.norm(edge, axis=1, keepdims=True)
-    normal_len = np.linalg.norm(normal, axis=1, keepdims=True)
-    t1 = np.where(edge_len > 1e-12, edge / np.maximum(edge_len, 1e-30), (1.0, 0.0, 0.0))
-    n_hat = np.where(normal_len > 1e-20, normal / np.maximum(normal_len, 1e-30), (0.0, 0.0, 1.0))
-    return np.stack([t1, np.cross(n_hat, t1), n_hat], axis=1)
+def _tri_edge_frames(triangles: np.ndarray) -> np.ndarray:
+    """Columns are the two edges from the first corner and the unit face normal of (N, 3, 3) triangles."""
+    e0 = triangles[:, 1] - triangles[:, 0]
+    e1 = triangles[:, 2] - triangles[:, 0]
+    normal = np.cross(e0, e1)
+    normal = normal / np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-300)
+    return np.stack([e0, e1, normal], axis=2)
+
+
+def _carry_normals(normals: np.ndarray, start: np.ndarray, end: np.ndarray) -> np.ndarray:
+    """Carry contact normals from (N, 3, 3) start triangles to their end triangles.
+
+    A normal is carried as a plane normal of the triangle's own deformation, so it turns with a rigid
+    rotation and stays perpendicular to the edge it was perpendicular to when the triangle shears.
+    """
+    frame0 = _tri_edge_frames(start)
+    frame1 = _tri_edge_frames(end)
+    local = np.einsum("nji,nj->ni", frame0, normals)
+    carried = normals.copy()
+    solvable = np.abs(np.linalg.det(frame1)) > 1e-30
+    if np.any(solvable):
+        carried[solvable] = np.linalg.solve(np.swapaxes(frame1[solvable], 1, 2), local[solvable][..., None])[..., 0]
+    # A triangle that ends as a sliver has no frame to carry into: use its face normal, on the same side.
+    side = np.where(local[~solvable, 2:3] < 0.0, -1.0, 1.0)
+    carried[~solvable] = side * frame1[~solvable, :, 2]
+    length = np.linalg.norm(carried, axis=1, keepdims=True)
+    return np.where(length > 1e-12, carried / np.maximum(length, 1e-300), normals)
 
 
 class ColliderManager:
@@ -1179,6 +1214,7 @@ class ColliderManager:
 
             hit_ids: list[int] = []
             hit_faces: list[int] = []
+            hit_dist: list[float] = []
             for v_id in active_ids.tolist():
                 pt = Vector(sim_verts_y[v_id])
                 loc, face_nrm, f_idx, _dist = bvh.find_nearest(pt, reach)
@@ -1186,6 +1222,7 @@ class ColliderManager:
                     continue
                 hit_ids.append(v_id)
                 hit_faces.append(f_idx)
+                hit_dist.append(_dist)
                 rel = pt - loc
                 # Near the surface, BVH nearest-point roundoff can be tangential.
                 if rel.length > normal_eps and rel.dot(face_nrm) >= 0.0:
@@ -1204,13 +1241,15 @@ class ColliderManager:
                 end = end_y[corners].astype(np.float64)
                 weights = _tri_barycentric_batch(out_pts[ids, c_idx].astype(np.float64), start)
                 carried = np.einsum("ij,ijk->ik", weights, end)
-                # Turn the whole contact normal with its triangle, including the part that lies in the face.
-                local = np.einsum("nij,nj->ni", _tri_frames(start), out_nrm[ids, c_idx].astype(np.float64))
-                turned = np.einsum("nij,ni->nj", _tri_frames(end), local)
-                length = np.linalg.norm(turned, axis=1, keepdims=True)
+                out_nrm[ids, c_idx] = _carry_normals(out_nrm[ids, c_idx].astype(np.float64), start, end)
                 out_disp[ids, c_idx] = carried - out_pts[ids, c_idx]
                 out_pts[ids, c_idx] = carried
-                out_nrm[ids, c_idx] = np.where(length > 1e-12, turned / np.maximum(length, 1e-12), out_nrm[ids, c_idx])
+                # The wider lookup is for surfaces that arrive. Drop a hit that is out of range at both ends.
+                apart = np.linalg.norm(sim_verts_y[ids] - carried, axis=1)
+                stray = ids[(np.asarray(hit_dist) > cull_radius) & (apart > cull_radius)]
+                out_pts[stray, c_idx] = sim_verts_y[stray] - far_offset
+                out_disp[stray, c_idx] = 0.0
+                out_nrm[stray, c_idx] = up_vec
 
         return out_pts, out_disp, out_nrm
 
