@@ -61,6 +61,7 @@ Click **`▸ Advanced`** to unlock full solver control:
 ### 5. Neural Solver & Engine
 - **Solver Iterations**: Number of NeDO neural iterations per substep (`5–8` for fast cloth, `10–20` for stiff/volumetric precision).
 - **Initialization**: `Adaptive` (NeDO default), `Inertial`, or `Gravity`.
+- **Gradient Clip**: Limits each vertex gradient to this multiple of the object's median gradient before the neural optimizer. `0` (default) turns it off. Try `300` when a fast collider leaves cloth over-stretched; it acts in most iterations on a draped garment, so compare the result with the clip off.
 - **Compute Backend**: `Auto (Native C99 + BLAS)` or `Pure NumPy`.
 - **Custom Weights (`.npz`)**: Load non-executable `.npz` weight files verified with `allow_pickle=False`. Convert upstream `.pt` checkpoints offline via `python3 scripts/convert_weights.py`.
 

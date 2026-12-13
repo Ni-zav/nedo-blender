@@ -298,6 +298,65 @@ def test_cloth_stretch_and_crease_plasticity() -> None:
     assert state.dm_inv_runtime.shape == dm_init.shape
 
 
+def test_gradient_clip_bounds_outliers_and_keeps_overtaken_cloth_intact() -> None:
+    """Clipping outlier vertex gradients keeps cloth edges near rest when a collider overtakes the cloth."""
+    w, c = load_weights()
+    net = LearnedOptimizer(w, c)
+    verts, faces = make_grid(13, 13, size=0.4)
+    verts[:, 1] = 0.002
+    pinned = np.zeros(len(verts), dtype=bool)
+    pinned[0] = True
+    model = build_cloth_model(verts, faces, pinned=pinned)
+    pin = int(np.flatnonzero(model.pinned)[0])
+
+    # The clip is off by default and only rescales rows above the limit.
+    solver = NedoSolver(model, net, SimConfig(use_native=False))
+    grad = np.ones((len(verts), 3), dtype=np.float32)
+    free = int(np.flatnonzero(~model.pinned)[0])
+    grad[free] = (0.0, 4000.0, 0.0)
+    grad[pin] = (9000.0, 0.0, 0.0)
+    before = grad.copy()
+    assert np.array_equal(solver._clip_gradient(grad), before)
+    solver.config.gradient_clip = 100.0
+    clipped = solver._clip_gradient(grad.copy())
+    limit = 100.0 * float(np.sqrt(3.0))
+    np.testing.assert_allclose(np.linalg.norm(clipped[free]), limit, rtol=1e-5)
+    np.testing.assert_allclose(clipped[free] / limit, (0.0, 1.0, 0.0), atol=1e-6)
+    untouched = np.ones(len(verts), dtype=bool)
+    untouched[[free, pin]] = False
+    assert np.array_equal(clipped[untouched], before[untouched])
+    # A gradient too large for a float32 norm is clipped, not zeroed.
+    huge = before.copy()
+    huge[free] = (0.0, 2e19, 0.0)
+    np.testing.assert_allclose(solver._clip_gradient(huge)[free], (0.0, limit, 0.0), rtol=1e-5)
+
+    # A round patch of the ground rises under the middle of the cloth at 0.5 m per frame for 8 frames.
+    model = build_cloth_model(verts, faces, pinned=np.zeros(len(verts), dtype=bool))
+    patch = np.linalg.norm(model.rest[:, [0, 2]], axis=1) < 0.072
+    normals = np.zeros_like(model.rest)
+    normals[:, 1] = 1.0
+    edges = model.edges
+    substeps, rise = 4, 0.5 / 4
+    for use_native in (False, True):
+        cfg = SimConfig(dt=1.0 / (24 * substeps), use_native=use_native, gradient_clip=300.0)
+        solver = NedoSolver(model, net, cfg)
+        state = solver.create_state()
+        height, worst = 0.0, 0.0
+        for step in range(36 * substeps):
+            moving = 8 * substeps <= step < 16 * substeps
+            height += rise if moving else 0.0
+            points = state.positions.copy()
+            points[:, 1] = np.where(patch, height, 0.0)
+            disp = np.zeros_like(points)
+            disp[patch, 1] = rise if moving else 0.0
+            solver.step(state, SimControl(body_points=points, body_disp=disp, body_normals=normals))
+            assert np.all(np.isfinite(state.positions)), solver.backend_name
+            length = np.linalg.norm(state.positions[edges[:, 1]] - state.positions[edges[:, 0]], axis=1)
+            worst = max(worst, float(np.max(length / model.rest_edge_length)))
+        assert worst < 10.0, (solver.backend_name, worst)
+        print(f"[P1] {solver.backend_name}: gradient clip keeps overtaken cloth intact (max stretch {worst:.2f}x)")
+
+
 def test_joint_body_dat_prevents_tunneling() -> None:
     w, c = load_weights()
     net = LearnedOptimizer(w, c)
@@ -661,6 +720,7 @@ if __name__ == "__main__":
     test_tearing_deactivates_overstretched_faces()
     test_stitched_cloth_with_self_collision_and_dat()
     test_cloth_stretch_and_crease_plasticity()
+    test_gradient_clip_bounds_outliers_and_keeps_overtaken_cloth_intact()
     test_joint_body_dat_prevents_tunneling()
     test_joint_body_dat_checks_prescribed_pin_sweeps()
     test_self_collision_refreshes_after_mode_change()

@@ -214,6 +214,7 @@ class SimulationSession:
             dat_gamma=s_props.dat_gamma,
             reuse_contacts=s_props.reuse_contacts,
             initialization=s_props.initialization,
+            gradient_clip=s_props.gradient_clip,
             use_native=(s_props.backend == "AUTO"),
         )
 
