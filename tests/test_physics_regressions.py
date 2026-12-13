@@ -195,6 +195,39 @@ def test_softbody_impact_projection() -> None:
         print(f"[P1] {solver.backend_name}: soft body impact and disabled contact OK")
 
 
+def test_optimizer_step_scale_stays_bounded() -> None:
+    """A collider that keeps overtaking layered cloth must not grow the shared step size without limit."""
+    w, c = load_weights()
+    net = LearnedOptimizer(w, c)
+    verts, faces = make_grid(9, 9, size=0.4)
+    verts[:, 1] = 0.002
+    model = build_cloth_model(verts, faces, pinned=np.zeros(len(verts), dtype=bool))
+    extent = float(np.linalg.norm(np.ptp(model.rest, axis=0)))
+    # A round patch of the ground rises under the middle of the cloth at 0.5 m per frame.
+    patch = np.linalg.norm(model.rest[:, [0, 2]], axis=1) < 0.08
+    normals = np.zeros_like(model.rest)
+    normals[:, 1] = 1.0
+    substeps, rise = 4, 0.5 / 4
+
+    for use_native in (False, True):
+        cfg = SimConfig(dt=1.0 / (24 * substeps), use_native=use_native)
+        solver = NedoSolver(model, net, cfg)
+        state = solver.create_state()
+        height, peak = 0.0, -np.inf
+        for step in range(40 * substeps):
+            moving = step >= 8 * substeps
+            height += rise if moving else 0.0
+            points = state.positions.copy()
+            points[:, 1] = np.where(patch, height, 0.0)
+            disp = np.zeros_like(points)
+            disp[patch, 1] = rise if moving else 0.0
+            solver.step(state, SimControl(body_points=points, body_disp=disp, body_normals=normals))
+            peak = max(peak, float(state.history.log_scale.max()))
+        assert np.all(np.isfinite(state.positions)), solver.backend_name
+        assert np.exp(peak) <= extent * (1.0 + 1e-4), (solver.backend_name, np.exp(peak), extent)
+        print(f"[P1] {solver.backend_name}: step scale stays within the rest extent ({np.exp(peak):.3f} <= {extent:.3f} m)")
+
+
 def test_tearing_deactivates_overstretched_faces() -> None:
     w, c = load_weights()
     net = LearnedOptimizer(w, c)
@@ -624,6 +657,7 @@ if __name__ == "__main__":
     test_stitching_pulls_panels_together()
     test_softbody_and_plasticity()
     test_softbody_impact_projection()
+    test_optimizer_step_scale_stays_bounded()
     test_tearing_deactivates_overstretched_faces()
     test_stitched_cloth_with_self_collision_and_dat()
     test_cloth_stretch_and_crease_plasticity()
