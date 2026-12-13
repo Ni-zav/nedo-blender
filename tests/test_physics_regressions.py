@@ -546,6 +546,81 @@ def test_joint_body_dat_preserves_swept_cloth_layers() -> None:
     print("[DAT] Fast collider sweeps preserve cloth order and a positive gap")
 
 
+def test_cloth_first_guess_leaves_swept_collider_planes() -> None:
+    """Cloth starts a solve outside a collider plane that was carried past it during the substep."""
+    w, c = load_weights()
+    net = LearnedOptimizer(w, c)
+    verts, faces = make_grid(7, 7, size=0.3)
+    verts[:, 1] = 0.002
+    pinned = np.zeros(len(verts), dtype=bool)
+    pinned[0] = True
+    model = build_cloth_model(verts, faces, pinned=pinned)
+    free = ~model.pinned
+    # The ground under the cloth has risen 5 cm in this substep.
+    points = model.rest.copy()
+    points[:, 1] = 0.05
+    normals = np.zeros_like(points)
+    normals[:, 1] = 1.0
+    disp = np.zeros_like(points)
+    disp[:, 1] = 0.05
+    pin_targets = model.rest[model.pinned].copy()
+    control = SimControl(pin_targets=pin_targets, body_points=points, body_disp=disp, body_normals=normals)
+
+    for stiffness in (2000.0, 0.0):
+        solver = NedoSolver(model, net, SimConfig(dt=1.0 / 96.0, use_native=False, body_contact_stiffness=stiffness))
+        _, target = solver._predict(solver.create_state(), control)
+        if stiffness > 0.0:
+            assert float(target[free, 1].min()) >= 0.05 - 1e-6, float(target[free, 1].min())
+        else:
+            assert float(target[free, 1].max()) < 0.05
+        np.testing.assert_array_equal(target[model.pinned], pin_targets)
+
+    # Two planes through the origin: leaving the second must not put a vertex back behind the first.
+    solver = NedoSolver(model, net, SimConfig(dt=1.0 / 96.0, use_native=False))
+    plane_normals = np.array([(1.0, 0.0, 0.0), (-0.6, 0.8, 0.0)], dtype=np.float32)
+    count = len(model.rest)
+    two = SimControl(
+        body_points=np.zeros((count, 2, 3), dtype=np.float32),
+        body_disp=np.zeros((count, 2, 3), dtype=np.float32),
+        body_normals=np.broadcast_to(plane_normals, (count, 2, 3)).copy(),
+    )
+    positions = np.tile(np.array([(-0.01, -0.02, 0.0)], dtype=np.float32), (count, 1))
+    solver._project_softbody_contacts(positions, two, include_cloth=True)
+    gaps = positions[free] @ plane_normals.T
+    assert float(gaps.min()) >= -1e-4, float(gaps.min())
+    # Harder plane sets that all admit the origin: a 5.7 degree wedge, three nearly dependent planes, and
+    # five planes with the vertex 9 cm outside them. The passes are bounded, so a gap may remain, but no
+    # vertex ends farther behind a plane than it started, or farther from the origin than it started.
+    cases = [
+        ([(1.0, 0.0, 0.0), (-0.995, np.sqrt(0.009975), 0.0)], (0.0, 0.0), (-0.01, -0.02, 0.0)),
+        ([(1.0, 0.1, 0.0), (0.8, 0.2, 0.001), (-1.0, 0.1, 0.0)], (0.0, -0.001, 0.0), (0.0, -0.02, 0.0)),
+        ([
+            (0.0065472279, 0.2276088691, -0.9737306283),
+            (0.9044289024, -0.3943470399, 0.1627844362),
+            (-0.7148035541, 0.0923124159, 0.6932058114),
+            (-0.3970361498, -0.6173033755, 0.6791898397),
+            (0.4890404724, -0.8719031808, 0.0249851893),
+        ], (-0.0059889648, -0.0200311768, -0.0167134021, -0.0272158728, -0.0091474382), (0.0904346848, 0.0852416505, 0.0671413823)),
+    ]
+    for case_normals, offsets, origin in cases:
+        unit = np.array(case_normals, dtype=np.float64)
+        unit = (unit / np.linalg.norm(unit, axis=1, keepdims=True)).astype(np.float32)
+        plane_points = np.array(offsets, dtype=np.float32)[:, None] * unit
+        control = SimControl(
+            body_points=np.broadcast_to(plane_points, (count, len(unit), 3)).copy(),
+            body_disp=np.zeros((count, len(unit), 3), dtype=np.float32),
+            body_normals=np.broadcast_to(unit, (count, len(unit), 3)).copy(),
+        )
+        start = np.tile(np.array([origin], dtype=np.float32), (count, 1))
+        positions = start.copy()
+        solver._project_softbody_contacts(positions, control, include_cloth=True)
+        gap = lambda at: np.einsum("nkj,kj->nk", at[:, None, :] - plane_points, unit).min(axis=1)
+        assert np.all(gap(positions[free]) >= gap(start[free]) - 1e-6)
+        assert np.all(np.linalg.norm(positions[free], axis=1) <= np.linalg.norm(start[free], axis=1) + 1e-6)
+        np.testing.assert_array_equal(positions[model.pinned], start[model.pinned])
+    print("[P1] Cloth first guess leaves swept collider planes; pins and disabled contact keep theirs")
+
+
 def test_coupled_heterogeneous_cloth_and_softbody() -> None:
     w, c = load_weights()
     net = LearnedOptimizer(w, c)
@@ -726,6 +801,7 @@ if __name__ == "__main__":
     test_self_collision_refreshes_after_mode_change()
     test_swept_broad_phase_matches_exhaustive_overlap()
     test_joint_body_dat_preserves_swept_cloth_layers()
+    test_cloth_first_guess_leaves_swept_collider_planes()
     test_coupled_heterogeneous_cloth_and_softbody()
     test_morton_reordering_parity()
     test_pc2_point_cache_roundtrip()
