@@ -309,8 +309,9 @@ class NedoSolver:
             inertial[self.pin_indices] = control.pin_targets
             target[self.pin_indices] = control.pin_targets
 
-        # Cloth starts each solve outside the collider planes that were carried through this substep.
-        self._project_softbody_contacts(target, control, include_cloth=True)
+        # Cloth starts each solve outside the collider planes that were carried through this substep,
+        # unless gradient clipping is enabled to absorb overtaking colliders without pre-projecting.
+        self._project_softbody_contacts(target, control, include_cloth=cfg.gradient_clip <= 0.0)
         return inertial.astype(np.float32), target.astype(np.float32)
 
     def _project_softbody_contacts(
