@@ -83,6 +83,7 @@ class BakeSession:
     staged_keys: dict[str, list[tuple[str, int]]] = field(default_factory=dict)
     added_shape_bases: set[str] = field(default_factory=set)
     original_shared_meshes: list[tuple[bpy.types.Object, bpy.types.Mesh, bpy.types.Mesh]] = field(default_factory=list)
+    suspended: list[tuple[object, str]] = field(default_factory=list)
     frames_baked: int = 0
     cache_stage: tempfile.TemporaryDirectory | None = None
 
@@ -243,36 +244,72 @@ class SimulationSession:
                 yield obj, entry.local_rest
 
     @staticmethod
-    def _shape_curves(obj):
+    def _action_bindings(obj):
         keys = obj.data.shape_keys
         animation = keys.animation_data if keys else None
-        if not animation or not animation.action:
+        if not animation:
             return
-        action = animation.action
-        if not hasattr(action, "slots"):
-            yield action.fcurves
-        elif animation.action_slot:
-            for layer in action.layers:
-                for strip in layer.strips:
-                    bag = strip.channelbag(animation.action_slot)
-                    if bag:
-                        yield bag.fcurves
+        if animation.action:
+            yield animation
+        for track in animation.nla_tracks:
+            for strip in track.strips:
+                if strip.action:
+                    yield strip
 
     @classmethod
-    def _baked_shape_keys(cls, obj):
+    def _shape_curves(cls, obj):
+        seen = set()
+        for binding in cls._action_bindings(obj):
+            action = binding.action
+            slot = getattr(binding, "action_slot", None)
+            identity = (action, slot)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            if not hasattr(action, "slots"):
+                yield action.fcurves
+            elif slot:
+                for layer in action.layers:
+                    for strip in layer.strips:
+                        bag = strip.channelbag(slot)
+                        if bag:
+                            yield bag.fcurves
+
+    @classmethod
+    def _isolate_actions(cls, obj, actions):
+        # A mesh copy can still share its animation with another Key datablock.
+        copies = {}
+        for binding in cls._action_bindings(obj):
+            action = binding.action
+            if action not in actions:
+                continue
+            if action not in copies:
+                if action.users <= 1 and not action.library:
+                    continue
+                copies[action] = action.copy()
+            slot = getattr(binding, "action_slot", None)
+            binding.action = copies[action]
+            if slot:
+                binding.action_slot = copies[action].slots[slot.identifier]
+
+    @classmethod
+    def _baked_shape_keys(cls, obj, *, include_ambiguous=False):
         for curves in cls._shape_curves(obj):
             legacy = {}
             for curve in curves:
-                match = re.fullmatch(r'key_blocks\["(NeDO_F([0-9]{4,})(?:\.[0-9]+)?)"\]\.value', curve.data_path)
+                match = re.fullmatch(r'key_blocks\["(NeDO_F(-[0-9]{3,}|[0-9]{4,})(?:\.[0-9]+)?)"\]\.value', curve.data_path)
                 if not match or match[1] not in obj.data.shape_keys.key_blocks:
                     continue
                 if curve.group and curve.group.name == "NeDO Bake":
                     yield match[1], curves, curve
-                elif not curve.group and "." not in match[1] and len(curve.keyframe_points) in (2, 3):
+                elif not curve.group and "." not in match[1] and len(curve.keyframe_points) in (1, 2, 3):
                     # Older bakes have no group. Require the original one-frame pulse.
                     frame = int(match[2])
                     points = [tuple(point.co) for point in curve.keyframe_points]
                     pulse = [(frame - 1, 0), (frame, 1), (frame + 1, 0)]
+                    if include_ambiguous and points == pulse[1:2]:
+                        # Skip timeline simulation without claiming ownership for deletion.
+                        yield match[1], curves, curve
                     if points in (pulse, pulse[:2], pulse[1:]):
                         legacy[frame] = (match[1], curves, curve)
             # A single unmarked key cannot establish ownership.
@@ -281,7 +318,14 @@ class SimulationSession:
                     yield item
 
     @classmethod
-    def clear_baked_shape_keys(cls, obj):
+    def clear_baked_shape_keys(cls, obj, *, inserting=False):
+        actions = {curve.id_data for _, _, curve in cls._baked_shape_keys(obj)}
+        keys = obj.data.shape_keys
+        if inserting and keys and keys.animation_data:
+            actions.add(keys.animation_data.action)
+        if not actions:
+            return 0
+        cls._isolate_actions(obj, actions)
         names = set()
         for name, curves, curve in list(cls._baked_shape_keys(obj)):
             names.add(name)
@@ -291,8 +335,10 @@ class SimulationSession:
         return len(names)
 
     @classmethod
-    def _is_baked(cls, obj: bpy.types.Object) -> bool:
-        return obj.modifiers.get("NeDO_Cache") is not None or any(cls._baked_shape_keys(obj))
+    def _is_baked(cls, obj: bpy.types.Object, *, include_ambiguous=False) -> bool:
+        return obj.modifiers.get("NeDO_Cache") is not None or any(
+            cls._baked_shape_keys(obj, include_ambiguous=include_ambiguous)
+        )
 
     def initialize(
         self, scene: bpy.types.Scene, depsgraph: bpy.types.Depsgraph | None = None, *, unbaked_only: bool = False
@@ -307,7 +353,7 @@ class SimulationSession:
         colliders = self._active_colliders(scene)
 
         for obj in sim_objs:
-            if unbaked_only and self._is_baked(obj):
+            if unbaked_only and self._is_baked(obj, include_ambiguous=True):
                 continue
             if restore_preview_rest(obj):
                 clear_torn_faces_on_object(obj)
@@ -424,7 +470,10 @@ class SimulationSession:
         target = scene.frame_current
         start = scene.frame_start
         timeline = (scene.as_pointer(), start)
-        unbaked_names = {obj.name for obj in self._active_sim_objects(scene) if not self._is_baked(obj)}
+        unbaked_names = {
+            obj.name for obj in self._active_sim_objects(scene)
+            if not self._is_baked(obj, include_ambiguous=True)
+        }
         cursor = self._timeline_cursor
         if cursor is not None and (cursor[:2] != timeline or self.entries.keys() != unbaked_names):
             cursor = None
@@ -828,6 +877,17 @@ class SimulationSession:
                     private.use_fake_user = False
                     bake_ctx.original_shared_meshes.append((obj, original, private))
                     obj.data = private
+                # PinBinding reads evaluated targets, including other simulated meshes.
+                for name in ("NeDO_Cache", "NeDO_BakedTearMask", "NeDO_BakedCollisionTriangulation"):
+                    modifier = obj.modifiers.get(name)
+                    if modifier and modifier.show_viewport:
+                        bake_ctx.suspended.append((modifier, "show_viewport"))
+                        modifier.show_viewport = False
+                for name, _, _ in self._baked_shape_keys(obj):
+                    key = obj.data.shape_keys.key_blocks[name]
+                    if not key.mute:
+                        bake_ctx.suspended.append((key, "mute"))
+                        key.mute = True
             if not self.initialize(scene, context.evaluated_depsgraph_get()):
                 self.finish_bake(context, bake_ctx)
                 return None
@@ -921,6 +981,12 @@ class SimulationSession:
                 cleanup.callback(bake_ctx.cache_stage.cleanup)
             try:
                 try:
+                    for item, prop in bake_ctx.suspended:
+                        try:
+                            setattr(item, prop, prop == "show_viewport")
+                        except ReferenceError:
+                            # A modal bake can outlive a deleted object.
+                            continue
                     with ExitStack() as writers:
                         for writer in bake_ctx.writers.values():
                             writers.callback(writer.close)
@@ -955,7 +1021,7 @@ class SimulationSession:
                         obj = bake_ctx.target(name)
                         if obj is None:
                             continue
-                        self.clear_baked_shape_keys(obj)
+                        self.clear_baked_shape_keys(obj, inserting=bake_ctx.mode == "SHAPE_KEYS")
                         for staged_name, frame in bake_ctx.staged_keys.get(name, []):
                             kb = obj.data.shape_keys.key_blocks[staged_name]
                             kb.name = f"NeDO_F{frame:04d}"

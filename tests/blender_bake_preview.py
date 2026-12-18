@@ -52,6 +52,7 @@ def check_custom_keys():
         key.keyframe_insert("value", frame=1)
     session = get_session()
     assert not session._is_baked(obj)
+    assert session._is_baked(obj, include_ambiguous=True)
     assert bpy.ops.nedo.clear_bake() == {"FINISHED"}
     obj.nedo_obj.role = "CLOTH"
     session.bake_to_shape_keys(bpy.context, 1, 3)
@@ -70,6 +71,58 @@ def check_custom_keys():
     assert session.clear_baked_shape_keys(obj) == 2
     assert keys.keys() == ["Basis", "NeDO_Frown", "NeDO_F0001"]
     bpy.data.objects.remove(obj, do_unlink=True)
+
+
+def check_action_ownership():
+    session = get_session()
+    obj = cloth("Action owner")
+    session.bake_to_shape_keys(bpy.context, -2, -1)
+    assert session._is_baked(obj), "Negative frames escaped detection"
+    shared = obj.data.copy()
+    session.bake_to_shape_keys(bpy.context, -2, -1)
+    assert shared.shape_keys.animation_data.action != obj.data.shape_keys.animation_data.action
+    assert len(list(session._baked_shape_keys(SimpleNamespace(data=shared)))) == 2
+    bpy.data.meshes.remove(shared)
+    animation = obj.data.shape_keys.animation_data
+    action = animation.action
+    slot = getattr(animation, "action_slot", None)
+    animation.action = None
+    strip = animation.nla_tracks.new().strips.new("Previous bake", 1, action)
+    if slot:
+        strip.action_slot = slot
+    assert session._is_baked(obj), "NLA bake escaped detection"
+    other = obj.data.copy()
+    assert other.shape_keys.animation_data.nla_tracks[0].strips[0].action == action
+    assert session.clear_baked_shape_keys(obj) == 2
+    assert not session._is_baked(obj)
+    assert len(list(session._baked_shape_keys(SimpleNamespace(data=other)))) == 2
+    bpy.data.meshes.remove(other)
+    bpy.data.objects.remove(obj, do_unlink=True)
+
+
+def check_pin_replacement(scene, directory):
+    session = get_session()
+    scene.nedo_scene.cache_dir = directory
+    target = cloth("Pin target")
+    session.bake_to_point_cache(bpy.context, 1, 4)
+    pinned = cloth("Pinned")
+    group = pinned.vertex_groups.new(name="Pins")
+    group.add([0], 1.0, "REPLACE")
+    pinned.nedo_obj.pin_group = group.name
+    pinned.nedo_obj.pin_target_object = target
+    scene.frame_set(4)
+    old = coordinates(target)
+    assert old[:, 2].min() < 0
+    bake = session.begin_bake(bpy.context, 4, 5, mode="POINT_CACHE")
+    try:
+        binding = session.entries[pinned.name].pin_binding
+        assert binding.mode == "DIRECT_TARGET"
+        np.testing.assert_allclose(binding.curr_target_verts_z[:, 2], 0, atol=1e-6)
+    finally:
+        session.finish_bake(bpy.context, bake, keep_output=False)
+    np.testing.assert_array_equal(coordinates(target), old)
+    bpy.data.objects.remove(pinned, do_unlink=True)
+    bpy.data.objects.remove(target, do_unlink=True)
 
 
 def check_bakes(scene, directory):
@@ -151,6 +204,8 @@ if __name__ == "__main__":
         bpy.ops.wm.read_factory_settings(use_empty=True)
         scene = bpy.context.scene
         with tempfile.TemporaryDirectory() as directory:
+            check_action_ownership()
+            check_pin_replacement(scene, directory)
             check_custom_keys()
             check_bakes(scene, directory)
             check_preview_and_scenes(scene)
