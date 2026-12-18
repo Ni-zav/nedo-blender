@@ -83,9 +83,37 @@ class BakeSession:
     staged_keys: dict[str, list[tuple[str, int]]] = field(default_factory=dict)
     added_shape_bases: set[str] = field(default_factory=set)
     original_shared_meshes: list[tuple[bpy.types.Object, bpy.types.Mesh, bpy.types.Mesh]] = field(default_factory=list)
-    suspended: list[tuple[object, str]] = field(default_factory=list)
+    suspended: list[tuple[object, str, bool]] = field(default_factory=list)
     frames_baked: int = 0
     cache_stage: tempfile.TemporaryDirectory | None = None
+
+    def set_playback(self, *, restore=False):
+        for item, prop, original in self.suspended:
+            try:
+                value = original if restore else prop == "mute"
+                if getattr(item, prop) != value:
+                    setattr(item, prop, value)
+            except ReferenceError:
+                # A modal bake can outlive a deleted object.
+                continue
+
+    def ready_to_publish(self):
+        if not self.objects or not 0 < self.frames_baked == self.frame_end - self.frame_start + 1:
+            return False
+        for name in self.objects:
+            obj = self.target(name)
+            if obj is None or obj.data.users > 1:
+                return False
+            if self.mode == "SHAPE_KEYS":
+                keys = obj.data.shape_keys
+                staged = self.staged_keys.get(name, ())
+                if not keys or len(staged) != self.frames_baked:
+                    return False
+                if any(key not in keys.key_blocks for key, _ in staged):
+                    return False
+            elif self.writers[name].num_samples != self.frames_baked:
+                return False
+        return True
 
     def target(self, name: str) -> bpy.types.Object | None:
         obj, mesh = self.objects[name]
@@ -251,10 +279,13 @@ class SimulationSession:
             return
         if animation.action:
             yield animation
-        for track in animation.nla_tracks:
-            for strip in track.strips:
-                if strip.action:
-                    yield strip
+        pending = [strip for track in animation.nla_tracks for strip in track.strips]
+        while pending:
+            strip = pending.pop()
+            if strip.type == "META":
+                pending.extend(strip.strips)
+            elif strip.action:
+                yield strip
 
     @classmethod
     def _shape_curves(cls, obj):
@@ -307,8 +338,8 @@ class SimulationSession:
                     frame = int(match[2])
                     points = [tuple(point.co) for point in curve.keyframe_points]
                     pulse = [(frame - 1, 0), (frame, 1), (frame + 1, 0)]
+                    # Only suspend an ambiguous pulse while sampling replacement pins.
                     if include_ambiguous and points == pulse[1:2]:
-                        # Skip timeline simulation without claiming ownership for deletion.
                         yield match[1], curves, curve
                     if points in (pulse, pulse[:2], pulse[1:]):
                         legacy[frame] = (match[1], curves, curve)
@@ -335,9 +366,9 @@ class SimulationSession:
         return len(names)
 
     @classmethod
-    def _is_baked(cls, obj: bpy.types.Object, *, include_ambiguous=False) -> bool:
+    def _is_baked(cls, obj: bpy.types.Object) -> bool:
         return obj.modifiers.get("NeDO_Cache") is not None or any(
-            cls._baked_shape_keys(obj, include_ambiguous=include_ambiguous)
+            cls._baked_shape_keys(obj)
         )
 
     def initialize(
@@ -353,7 +384,7 @@ class SimulationSession:
         colliders = self._active_colliders(scene)
 
         for obj in sim_objs:
-            if unbaked_only and self._is_baked(obj, include_ambiguous=True):
+            if unbaked_only and self._is_baked(obj):
                 continue
             if restore_preview_rest(obj):
                 clear_torn_faces_on_object(obj)
@@ -472,7 +503,7 @@ class SimulationSession:
         timeline = (scene.as_pointer(), start)
         unbaked_names = {
             obj.name for obj in self._active_sim_objects(scene)
-            if not self._is_baked(obj, include_ambiguous=True)
+            if not self._is_baked(obj)
         }
         cursor = self._timeline_cursor
         if cursor is not None and (cursor[:2] != timeline or self.entries.keys() != unbaked_names):
@@ -854,7 +885,7 @@ class SimulationSession:
     def begin_bake(
         self, context: bpy.types.Context, frame_start: int, frame_end: int, mode: str | None = None
     ) -> BakeSession | None:
-        if self.is_baking:
+        if self.is_baking or frame_end < frame_start:
             return None
         scene = context.scene
         bake_ctx = BakeSession(
@@ -880,14 +911,12 @@ class SimulationSession:
                 # PinBinding reads evaluated targets, including other simulated meshes.
                 for name in ("NeDO_Cache", "NeDO_BakedTearMask", "NeDO_BakedCollisionTriangulation"):
                     modifier = obj.modifiers.get(name)
-                    if modifier and modifier.show_viewport:
-                        bake_ctx.suspended.append((modifier, "show_viewport"))
-                        modifier.show_viewport = False
-                for name, _, _ in self._baked_shape_keys(obj):
+                    if modifier:
+                        bake_ctx.suspended.append((modifier, "show_viewport", modifier.show_viewport))
+                for name, _, _ in self._baked_shape_keys(obj, include_ambiguous=True):
                     key = obj.data.shape_keys.key_blocks[name]
-                    if not key.mute:
-                        bake_ctx.suspended.append((key, "mute"))
-                        key.mute = True
+                    bake_ctx.suspended.append((key, "mute", key.mute))
+            bake_ctx.set_playback()
             if not self.initialize(scene, context.evaluated_depsgraph_get()):
                 self.finish_bake(context, bake_ctx)
                 return None
@@ -965,6 +994,7 @@ class SimulationSession:
         scene = context.scene
         scene.frame_set(frame)
         if frame > bake_ctx.frame_start:
+            bake_ctx.set_playback()
             self.step_frame(context)
         self.record_baked_frame(context, bake_ctx, frame)
 
@@ -973,7 +1003,7 @@ class SimulationSession:
     ) -> tuple[int, float]:
         scene = context.scene
         published = False
-        publish = keep_output and bake_ctx.frames_baked == bake_ctx.frame_end - bake_ctx.frame_start + 1
+        publish = False
         with ExitStack() as cleanup:
             cleanup.callback(setattr, self, "is_baking", False)
             cleanup.callback(scene.frame_set, bake_ctx.orig_frame, subframe=bake_ctx.orig_subframe)
@@ -981,12 +1011,8 @@ class SimulationSession:
                 cleanup.callback(bake_ctx.cache_stage.cleanup)
             try:
                 try:
-                    for item, prop in bake_ctx.suspended:
-                        try:
-                            setattr(item, prop, prop == "show_viewport")
-                        except ReferenceError:
-                            # A modal bake can outlive a deleted object.
-                            continue
+                    bake_ctx.set_playback(restore=True)
+                    publish = keep_output and bake_ctx.ready_to_publish()
                     with ExitStack() as writers:
                         for writer in bake_ctx.writers.values():
                             writers.callback(writer.close)
@@ -1051,12 +1077,15 @@ class SimulationSession:
                                     bpy.data.meshes.remove(private)
                             except ReferenceError:
                                 pass
-        return bake_ctx.frames_baked, (time.perf_counter() - bake_ctx.t0)
+        frames = bake_ctx.frames_baked if published or not keep_output else 0
+        return frames, (time.perf_counter() - bake_ctx.t0)
 
     def _discard_bake_output(self, bake_ctx: BakeSession) -> None:
         for name in bake_ctx.objects:
             obj = bake_ctx.target(name)
             if obj is not None and obj.type == "MESH":
+                if obj.data.shape_keys is None:
+                    continue
                 for staged_name, _ in bake_ctx.staged_keys.get(name, []):
                     key = obj.data.shape_keys.key_blocks.get(staged_name)
                     if key is not None:

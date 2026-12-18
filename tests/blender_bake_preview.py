@@ -52,9 +52,14 @@ def check_custom_keys():
         key.keyframe_insert("value", frame=1)
     session = get_session()
     assert not session._is_baked(obj)
-    assert session._is_baked(obj, include_ambiguous=True)
     assert bpy.ops.nedo.clear_bake() == {"FINISHED"}
     obj.nedo_obj.role = "CLOTH"
+    assert session.initialize(bpy.context.scene, unbaked_only=True)
+    assert obj.name in session.entries
+    bake = session.begin_bake(bpy.context, 1, 1, mode="SHAPE_KEYS")
+    assert obj.data.shape_keys.key_blocks["NeDO_F0001"].mute
+    session.finish_bake(bpy.context, bake, keep_output=False)
+    assert not obj.data.shape_keys.key_blocks["NeDO_F0001"].mute
     session.bake_to_shape_keys(bpy.context, 1, 3)
     assert session._is_baked(obj)
     assert bpy.ops.nedo.clear_bake() == {"FINISHED"}
@@ -118,6 +123,10 @@ def check_pin_replacement(scene, directory):
         binding = session.entries[pinned.name].pin_binding
         assert binding.mode == "DIRECT_TARGET"
         np.testing.assert_allclose(binding.curr_target_verts_z[:, 2], 0, atol=1e-6)
+        session.step_bake_frame(bpy.context, bake, 4)
+        target.modifiers["NeDO_Cache"].show_viewport = True
+        session.step_bake_frame(bpy.context, bake, 5)
+        np.testing.assert_allclose(binding.curr_target_verts_z[:, 2], 0, atol=1e-6)
     finally:
         session.finish_bake(bpy.context, bake, keep_output=False)
     np.testing.assert_array_equal(coordinates(target), old)
@@ -137,6 +146,20 @@ def check_bakes(scene, directory):
 
     cache = Path(first.modifiers["NeDO_Cache"].filepath)
     saved = cache.read_bytes()
+    for helper in (session.bake_to_point_cache, session.bake_to_shape_keys):
+        assert helper(bpy.context, 2, 1) == (0, 0.0)
+        assert cache.read_bytes() == saved
+        assert "NeDO_Cache" in first.modifiers
+
+    # A new linked duplicate must invalidate the entire replacement before publication.
+    bake = session.begin_bake(bpy.context, 1, 1, mode="POINT_CACHE")
+    session.step_bake_frame(bpy.context, bake, 1)
+    duplicate = second.copy()
+    scene.collection.objects.link(duplicate)
+    assert session.finish_bake(bpy.context, bake)[0] == 0
+    assert cache.read_bytes() == saved
+    assert "NeDO_Cache" in second.modifiers
+    bpy.data.objects.remove(duplicate, do_unlink=True)
     for mode in ("POINT_CACHE", "SHAPE_KEYS"):
         for frames in (0, 2, 4):
             cancel_bake(mode, frames)
@@ -149,6 +172,13 @@ def check_bakes(scene, directory):
     previous = coordinates(first)
     assert previous[:, 2].min() < 0
     previous_keys = list(first.data.shape_keys.key_blocks.keys())
+    assert session.bake_to_shape_keys(bpy.context, 2, 1) == (0, 0.0)
+    bake = session.begin_bake(bpy.context, 1, 1, mode="SHAPE_KEYS")
+    session.step_bake_frame(bpy.context, bake, 1)
+    second.shape_key_remove(second.data.shape_keys.key_blocks[bake.staged_keys[second.name][0][0]])
+    assert session.finish_bake(bpy.context, bake)[0] == 0
+    assert first.data.shape_keys.key_blocks.keys() == previous_keys
+    np.testing.assert_array_equal(coordinates(first), previous)
     for mode in ("POINT_CACHE", "SHAPE_KEYS"):
         cancel_bake(mode, 2)
         assert first.data.shape_keys.key_blocks.keys() == previous_keys
