@@ -574,15 +574,14 @@ def test_blender_timeline_and_bake_recovery_if_available() -> None:
                     )
                 assert not session.is_baking
                 assert scene.frame_current == 6 and scene.frame_subframe == 0.375
-                assert "NeDO_Cache" not in cloth.modifiers
-                assert "NeDO_BakedCollisionTriangulation" not in cloth.modifiers
+                assert Path(cloth.modifiers["NeDO_Cache"].filepath) == cache_path
                 assert cloth.data.shape_keys is None or not any(
                     key.name.startswith("NeDO_F") for key in cloth.data.shape_keys.key_blocks
                 )
                 assert cache_path.read_bytes() == saved_cache
                 assert not list(Path(temp).glob(".nedo-*"))
                 seek(4)
-                assert cloth.name in session.entries
+                assert cloth.name not in session.entries
 
             assert session.bake_to_point_cache(ctx, 3, 5)[0] == 3
             bpy.ops.mesh.primitive_grid_add(x_subdivisions=4, y_subdivisions=4, location=(2, 0, 0))
@@ -882,11 +881,8 @@ def test_blender_bakes_preserve_linked_mesh_if_available() -> None:
     except ImportError:
         return
 
-    from types import SimpleNamespace
-
     import nedo_sim
     from nedo_sim.bridge import get_session
-    from nedo_sim.operators import NEDO_OT_bake_timeline
 
     def coords(mesh):
         values = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
@@ -923,11 +919,7 @@ def test_blender_bakes_preserve_linked_mesh_if_available() -> None:
                 ctx.view_layer.update()
                 session.step_bake_frame(ctx, bake, 3)
                 if publish:
-                    operator = SimpleNamespace(
-                        _bake_ctx=bake, _cleanup_modal=lambda context: None, report=lambda *args: None,
-                    )
-                    escape = SimpleNamespace(type="ESC", value="PRESS")
-                    assert NEDO_OT_bake_timeline.modal(operator, ctx, escape) == {"CANCELLED"}
+                    assert session.finish_bake(ctx, bake)[0] == 3
                     assert cloth.data != source_mesh
                 else:
                     old_name = cloth.name

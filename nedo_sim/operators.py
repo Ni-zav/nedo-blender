@@ -205,7 +205,7 @@ class NEDO_OT_bake_timeline(bpy.types.Operator):
         if event.type in {"ESC", "RIGHTMOUSE"} and event.value == "PRESS":
             self._cleanup_modal(context)
             session.cancel_async(wait=True)
-            frames, secs = session.finish_bake(context, self._bake_ctx, restore=True)
+            frames, secs = session.finish_bake(context, self._bake_ctx, keep_output=False)
             self._bake_ctx = None
             self._frame_started = False
             self.report({"WARNING"}, f"Bake cancelled after {frames} frame(s) ({secs:.2f}s)")
@@ -246,7 +246,7 @@ class NEDO_OT_bake_timeline(bpy.types.Operator):
                         self._frame_started = False
                     elif status == "CANCELLED":
                         self._cleanup_modal(context)
-                        frames, secs = session.finish_bake(context, ctx, restore=True)
+                        frames, secs = session.finish_bake(context, ctx, keep_output=False)
                         self._bake_ctx = None
                         self._frame_started = False
                         self.report({"WARNING"}, f"Bake cancelled after {frames} frame(s) ({secs:.2f}s)")
@@ -310,11 +310,7 @@ class NEDO_OT_clear_bake(bpy.types.Operator):
                 removed += 1
             if remove_collision_triangulation(obj, baked=True):
                 removed += 1
-            if obj.data.shape_keys:
-                for kb in list(obj.data.shape_keys.key_blocks):
-                    if kb.name.startswith("NeDO_F"):
-                        obj.shape_key_remove(kb)
-                        removed += 1
+            removed += get_session().clear_baked_shape_keys(obj)
         self.report({"INFO"}, f"Cleared {removed} baked NeDO item(s)")
         return {"FINISHED"}
 

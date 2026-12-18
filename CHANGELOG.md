@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+- Keep the previous bake when the user cancels Bake Timeline.
+- Preserve custom shape keys that share the NeDO name prefix during Clear Bake and rebaking.
+
 ## [1.6.2] — Blender extension packaging
 
 - Bundle the prebuilt NeDO accelerator as an importable Python wheel for macOS ARM64, Linux x64, and Windows x64.

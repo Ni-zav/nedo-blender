@@ -64,6 +64,7 @@ class ObjectSimEntry:
     pin_mode: str = "HARD"  # "HARD" | "ATTACH"
     tri_to_poly: np.ndarray | None = None
     rest_diagonals: np.ndarray | None = None
+    bake_triangulation: bool = False
     last_torn_count: int = 0
 
 
@@ -79,7 +80,7 @@ class BakeSession:
     writers: dict[str, PC2Writer] = field(default_factory=dict)
     cache_paths: dict[str, Path] = field(default_factory=dict)
     tear_frames: dict[str, np.ndarray] = field(default_factory=dict)
-    staged_keys: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
+    staged_keys: dict[str, list[tuple[str, int]]] = field(default_factory=dict)
     added_shape_bases: set[str] = field(default_factory=set)
     original_shared_meshes: list[tuple[bpy.types.Object, bpy.types.Mesh, bpy.types.Mesh]] = field(default_factory=list)
     frames_baked: int = 0
@@ -242,11 +243,56 @@ class SimulationSession:
                 yield obj, entry.local_rest
 
     @staticmethod
-    def _is_baked(obj: bpy.types.Object) -> bool:
+    def _shape_curves(obj):
         keys = obj.data.shape_keys
-        return obj.modifiers.get("NeDO_Cache") is not None or (
-            keys is not None and any(key.name.startswith("NeDO_F") for key in keys.key_blocks)
-        )
+        animation = keys.animation_data if keys else None
+        if not animation or not animation.action:
+            return
+        action = animation.action
+        if not hasattr(action, "slots"):
+            yield action.fcurves
+        elif animation.action_slot:
+            for layer in action.layers:
+                for strip in layer.strips:
+                    bag = strip.channelbag(animation.action_slot)
+                    if bag:
+                        yield bag.fcurves
+
+    @classmethod
+    def _baked_shape_keys(cls, obj):
+        for curves in cls._shape_curves(obj):
+            legacy = {}
+            for curve in curves:
+                match = re.fullmatch(r'key_blocks\["(NeDO_F([0-9]{4,})(?:\.[0-9]+)?)"\]\.value', curve.data_path)
+                if not match or match[1] not in obj.data.shape_keys.key_blocks:
+                    continue
+                if curve.group and curve.group.name == "NeDO Bake":
+                    yield match[1], curves, curve
+                elif not curve.group and "." not in match[1] and len(curve.keyframe_points) in (2, 3):
+                    # Older bakes have no group. Require the original one-frame pulse.
+                    frame = int(match[2])
+                    points = [tuple(point.co) for point in curve.keyframe_points]
+                    pulse = [(frame - 1, 0), (frame, 1), (frame + 1, 0)]
+                    if points in (pulse, pulse[:2], pulse[1:]):
+                        legacy[frame] = (match[1], curves, curve)
+            # A single unmarked key cannot establish ownership.
+            for frame, item in legacy.items():
+                if frame - 1 in legacy or frame + 1 in legacy:
+                    yield item
+
+    @classmethod
+    def clear_baked_shape_keys(cls, obj):
+        names = set()
+        for name, curves, curve in list(cls._baked_shape_keys(obj)):
+            names.add(name)
+            curves.remove(curve)
+        for name in names:
+            obj.shape_key_remove(obj.data.shape_keys.key_blocks[name])
+        return len(names)
+
+    @classmethod
+    def _is_baked(cls, obj: bpy.types.Object) -> bool:
+        return obj.modifiers.get("NeDO_Cache") is not None or any(cls._baked_shape_keys(obj))
 
     def initialize(
         self, scene: bpy.types.Scene, depsgraph: bpy.types.Depsgraph | None = None, *, unbaked_only: bool = False
@@ -307,8 +353,9 @@ class SimulationSession:
 
             rest_diagonals = collision_diagonals(obj.data) if o_props.role == "CLOTH" else None
             cfg = self._build_config(scene, obj, has_colliders=bool(colliders))
-            if o_props.role == "CLOTH" and (self.is_baking or not self._is_baked(obj)):
-                if cfg.enable_dat and (cfg.enable_self_collision or cfg.enable_joint_body_dat):
+            use_diagonals = cfg.enable_dat and (cfg.enable_self_collision or cfg.enable_joint_body_dat)
+            if o_props.role == "CLOTH" and not self.is_baking and not self._is_baked(obj):
+                if use_diagonals:
                     set_collision_triangulation(obj, rest_diagonals)
                 else:
                     remove_collision_triangulation(obj)
@@ -328,6 +375,7 @@ class SimulationSession:
                 pin_mode=o_props.pin_mode,
                 tri_to_poly=tri_poly,
                 rest_diagonals=rest_diagonals,
+                bake_triangulation=self.is_baking and use_diagonals,
             )
             self.last_backend = solver.backend_name
 
@@ -425,10 +473,12 @@ class SimulationSession:
 
         was_active = previous.enable_dat and (previous.enable_self_collision or previous.enable_joint_body_dat)
         is_active = current.enable_dat and (current.enable_self_collision or current.enable_joint_body_dat)
+        if self.is_baking:
+            entry.bake_triangulation |= is_active
+            return
         if is_active and not was_active:
             set_collision_triangulation(obj, entry.rest_diagonals)
-        elif was_active and not is_active and not self.is_baking:
-            # A bake that used DAT needs its original diagonals for all samples.
+        elif was_active and not is_active:
             remove_collision_triangulation(obj)
 
     def _build_substep_control(
@@ -752,13 +802,6 @@ class SimulationSession:
             return Path(bpy.data.filepath).parent / "nedo_cache"
         return Path(tempfile.gettempdir()) / "nedo_cache"
 
-    @staticmethod
-    def _clear_object_shape_keys(obj: bpy.types.Object) -> None:
-        if obj.data.shape_keys:
-            for kb in list(obj.data.shape_keys.key_blocks):
-                if kb.name.startswith("NeDO_F"):
-                    obj.shape_key_remove(kb)
-
     def begin_bake(
         self, context: bpy.types.Context, frame_start: int, frame_end: int, mode: str | None = None
     ) -> BakeSession | None:
@@ -799,8 +842,6 @@ class SimulationSession:
         member_objs = [obj for obj, _ in self._iter_member_objects(scene)]
         bake_ctx.objects = {obj.name: (obj, obj.data) for obj in member_objs}
         for obj in member_objs:
-            remove_mesh_cache_modifier(obj)
-            remove_baked_tear_mask(obj)
             clear_torn_faces_on_object(obj)
 
         if bake_ctx.mode == "POINT_CACHE":
@@ -833,21 +874,12 @@ class SimulationSession:
                 local_z = positions_to_local_z_up(obj, entry.state.positions, entry.model)
                 bake_ctx.writers[name].write_frame(local_z)
             else:
-                final_name = f"NeDO_F{frame:04d}"
                 kb = obj.shape_key_add(name=f".nedo_stage_{frame}", from_mix=False)
-                bake_ctx.staged_keys.setdefault(name, []).append((kb.name, final_name))
+                bake_ctx.staged_keys.setdefault(name, []).append((kb.name, frame))
                 n_v = len(obj.data.vertices)
                 coords = np.empty(n_v * 3, dtype=np.float32)
                 obj.data.vertices.foreach_get("co", coords)
                 kb.data.foreach_set("co", coords)
-                if frame > bake_ctx.frame_start:
-                    kb.value = 0.0
-                    kb.keyframe_insert("value", frame=frame - 1)
-                kb.value = 1.0
-                kb.keyframe_insert("value", frame=frame)
-                if frame < bake_ctx.frame_end:
-                    kb.value = 0.0
-                    kb.keyframe_insert("value", frame=frame + 1)
 
             active_faces = entry.state.active_faces
             if (
@@ -881,7 +913,7 @@ class SimulationSession:
     ) -> tuple[int, float]:
         scene = context.scene
         published = False
-        publish = keep_output and bake_ctx.frames_baked > 0
+        publish = keep_output and bake_ctx.frames_baked == bake_ctx.frame_end - bake_ctx.frame_start + 1
         with ExitStack() as cleanup:
             cleanup.callback(setattr, self, "is_baking", False)
             cleanup.callback(scene.frame_set, bake_ctx.orig_frame, subframe=bake_ctx.orig_subframe)
@@ -896,7 +928,14 @@ class SimulationSession:
                         for name in bake_ctx.objects:
                             obj = bake_ctx.target(name)
                             if obj is not None:
-                                mark_baked_collision_triangulation(obj)
+                                remove_mesh_cache_modifier(obj)
+                                remove_baked_tear_mask(obj)
+                                entry = self.entries[name]
+                                if entry.bake_triangulation and entry.rest_diagonals is not None:
+                                    set_collision_triangulation(obj, entry.rest_diagonals)
+                                    mark_baked_collision_triangulation(obj)
+                                else:
+                                    remove_collision_triangulation(obj, baked=True)
                 finally:
                     self.reset(scene, restore_meshes=restore)
 
@@ -916,9 +955,18 @@ class SimulationSession:
                         obj = bake_ctx.target(name)
                         if obj is None:
                             continue
-                        self._clear_object_shape_keys(obj)
-                        for staged_name, final_name in bake_ctx.staged_keys.get(name, []):
-                            obj.data.shape_keys.key_blocks[staged_name].name = final_name
+                        self.clear_baked_shape_keys(obj)
+                        for staged_name, frame in bake_ctx.staged_keys.get(name, []):
+                            kb = obj.data.shape_keys.key_blocks[staged_name]
+                            kb.name = f"NeDO_F{frame:04d}"
+                            if frame > bake_ctx.frame_start:
+                                kb.value = 0.0
+                                kb.keyframe_insert("value", frame=frame - 1, group="NeDO Bake")
+                            kb.value = 1.0
+                            kb.keyframe_insert("value", frame=frame, group="NeDO Bake")
+                            if frame < bake_ctx.frame_end:
+                                kb.value = 0.0
+                                kb.keyframe_insert("value", frame=frame + 1, group="NeDO Bake")
                     published = True
             finally:
                 if not published:
@@ -943,9 +991,6 @@ class SimulationSession:
         for name in bake_ctx.objects:
             obj = bake_ctx.target(name)
             if obj is not None and obj.type == "MESH":
-                remove_mesh_cache_modifier(obj)
-                remove_baked_tear_mask(obj)
-                remove_collision_triangulation(obj, baked=True)
                 for staged_name, _ in bake_ctx.staged_keys.get(name, []):
                     key = obj.data.shape_keys.key_blocks.get(staged_name)
                     if key is not None:
