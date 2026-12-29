@@ -1126,6 +1126,20 @@ class JointBodyDAT:
         edge_lo = edges.min(axis=1) if len(edges) else np.empty((0, 3), dtype=np.float32)
         edge_hi = edges.max(axis=1) if len(edges) else np.empty((0, 3), dtype=np.float32)
         radius = np.float32(self.query_radius)
+        r2 = np.float32(self.query_radius * self.query_radius)
+
+        def filter_euclidean(
+            a_lo: np.ndarray, a_hi: np.ndarray, b_lo: np.ndarray, b_hi: np.ndarray,
+            idx_a: np.ndarray, idx_b: np.ndarray,
+        ) -> tuple[np.ndarray, np.ndarray]:
+            if len(idx_a) == 0:
+                return idx_a, idx_b
+            gap = np.maximum(
+                np.maximum(a_lo[idx_a] - b_hi[idx_b], b_lo[idx_b] - a_hi[idx_a]),
+                np.float32(0.0),
+            )
+            keep = np.sum(gap * gap, axis=-1) <= r2
+            return idx_a[keep], idx_b[keep]
 
         # DAT needs cloth/cloth and cloth/body pairs. Collider interiors never
         # interact with each other, so query the two surfaces directly.
@@ -1134,12 +1148,21 @@ class JointBodyDAT:
         cloth_vertex, body_face = _query_aabb_pairs(
             cloth, cloth, face_lo[self.nf:] - radius, face_hi[self.nf:] + radius,
         )
+        cloth_vertex, body_face = filter_euclidean(
+            cloth, cloth, face_lo[self.nf:], face_hi[self.nf:], cloth_vertex, body_face,
+        )
         body_vertex, cloth_face = _query_aabb_pairs(
             body, body, face_lo[:self.nf] - radius, face_hi[:self.nf] + radius,
+        )
+        body_vertex, cloth_face = filter_euclidean(
+            body, body, face_lo[:self.nf], face_hi[:self.nf], body_vertex, cloth_face,
         )
         cloth_edge, body_edge = _query_aabb_pairs(
             edge_lo[:self.ne], edge_hi[:self.ne],
             edge_lo[self.ne:] - radius, edge_hi[self.ne:] + radius,
+        )
+        cloth_edge, body_edge = filter_euclidean(
+            edge_lo[:self.ne], edge_hi[:self.ne], edge_lo[self.ne:], edge_hi[self.ne:], cloth_edge, body_edge,
         )
         body_vertex = self.body_vertex_ids[body_vertex]
         body_edge += self.ne

@@ -24,10 +24,10 @@ def test_checkpoint_integrity(monkeypatch):
 
 
 @pytest.mark.parametrize("failure", ["init", "nonfinite", "wrong"])
-def test_fallback_retries_same_iteration_once(monkeypatch, failure):
+@pytest.mark.parametrize("with_native", [True, False])
+def test_fallback_retries_same_iteration_once(monkeypatch, failure, with_native):
     solver = make_solver()
-    if failure == "wrong" and solver._native is None:
-        pytest.skip("Calibration needs a native baseline")
+    native = solver._native if with_native else None
     grad = np.arange(9, dtype="f").reshape(3, 3)
     history = solver.network.initial_history(3)
     attempts = []
@@ -43,15 +43,15 @@ def test_fallback_retries_same_iteration_once(monkeypatch, failure):
         return Broken()
 
     monkeypatch.setattr(gpu, "create_encoder", create)
-    expected = solver._cpu_forward(grad, history, solver._native)
+    expected = solver._cpu_forward(grad, history, native)
     for _ in range(2):
-        actual = solver._forward(grad, history, solver._native)
+        actual = solver._forward(grad, history, native)
         np.testing.assert_array_equal(actual[0], expected[0])
         np.testing.assert_array_equal(actual[1].log_scale, expected[1].log_scale)
     assert attempts == [1] and "fell back" in solver.device_warning
     solver.config.inference_device = "CPU"
     monkeypatch.setattr(gpu, "create_encoder", lambda *args: None)
-    solver._forward(grad, history, solver._native)
+    solver._forward(grad, history, native)
     assert not solver.device_warning
 
 
@@ -95,7 +95,8 @@ def test_gpu_parity(checkpoint, device):
         np.testing.assert_allclose(state.log_scale, hist.log_scale, atol=2e-5)
 
 
-def test_auto_rechecks_sustained_slowdown(monkeypatch):
+@pytest.mark.parametrize("native", [True, None])
+def test_auto_rechecks_sustained_slowdown(monkeypatch, native):
     solver = make_solver()
     clock = [0.0]
     gpu_duration = [0.001]
@@ -113,9 +114,9 @@ def test_auto_rechecks_sustained_slowdown(monkeypatch):
     monkeypatch.setattr(solver, "_gpu_forward", accelerator)
     monkeypatch.setattr(solver, "_cpu_forward", cpu)
     monkeypatch.setattr("nedo_sim.core.solver.time.perf_counter", lambda: clock[0])
-    solver._forward(None, None, True)
+    solver._forward(None, None, native)
     assert solver._encoder is not None
     gpu_duration[0] = 0.01
     for _ in range(8):
-        solver._forward(None, None, True)
+        solver._forward(None, None, native)
     assert solver._encoder is None and not solver.device_warning

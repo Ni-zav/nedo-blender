@@ -229,10 +229,10 @@ class NedoSolver:
                 self._encoder_key = key
                 self.device_warning = ""
                 self._encoder = create_encoder(device, self.network, self.graph, native)
-                if device == "AUTO" and self._encoder is not None and native is not None:
+                if device == "AUTO" and self._encoder is not None:
                     return self._select_auto(grad, history, native)
             if self._encoder is not None:
-                if device != "AUTO" or native is None:
+                if device != "AUTO":
                     return self._gpu_forward(grad, history, native)
                 # A short calibration can miss sustained thermal throttling.
                 start = time.perf_counter()
