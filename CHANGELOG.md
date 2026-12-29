@@ -1,9 +1,14 @@
 # Changelog
 
-## [Unreleased]
+## [1.7.0] — GPU inference and model selection
 
+- Add native Metal inference on Apple Silicon and optional PyTorch CUDA inference on NVIDIA GPUs.
+- Compare CPU and GPU predictions and timings in Auto mode. Retry failed GPU predictions on CPU.
+- Add the December 8 NeDO weights alongside December 5 and verify both bundled archives.
+- Apply model and device changes during synchronous playback, live simulation and baking.
 - Keep the previous bake when the user cancels Bake Timeline.
 - Preserve custom shape keys that share the NeDO name prefix during Clear Bake and rebaking.
+- Compare devices with `python scripts/benchmark.py --compare AUTO --checkpoint 2026-12-08 --output-json results-auto.json`.
 
 ## [1.6.2] — Blender extension packaging
 

@@ -88,6 +88,7 @@ class SimConfig:
     edge_eps: float = 1e-5
     use_native: bool = True
     gradient_clip: float = 0.0  # clip vertex gradient norms at this multiple of their median (0 = off)
+    inference_device: str = "CPU"
 
 
 @dataclass
@@ -152,14 +153,11 @@ class NedoSolver:
         self._g_vec_key: tuple[tuple[float, ...], float] | None = None
         self._g_vec = np.zeros(3, dtype=np.float32)
 
-        # Optional native C99/Accelerate backend
-        self._native = None
-        if self.config.use_native:
-            try:
-                from .native_bridge import get_native_backend
-                self._native = get_native_backend()
-            except Exception:
-                self._native = None
+        from .native_bridge import get_native_backend
+        self._native = get_native_backend()
+        self._encoder = None
+        self._encoder_key = None
+        self.device_warning = ""
 
         self._empty_pairs = ContactPairs(
             np.empty(0, dtype=np.int32),
@@ -170,10 +168,85 @@ class NedoSolver:
 
     @property
     def backend_name(self) -> str:
+        if self._encoder is not None and self.config.use_native:
+            return self._encoder.name + " + CPU physics"
         if self._native is not None and self.config.use_native:
             return self._native.name
         from .native_bridge import numpy_backend_label
         return numpy_backend_label()
+
+    def _cpu_forward(self, grad, history, native):
+        if native is not None and native.supports_network(self.network):
+            return native.network_forward(self.network, grad, history, self.model.pinned,
+                                          self.graph, pinned_u8=self._pinned_u8)
+        return self.network.forward(grad, history, self.model.pinned, self.graph)
+
+    def _gpu_forward(self, grad, history, native):
+        if native is not None and hasattr(native.lib, "network_features"):
+            features = np.empty((len(grad), 9), dtype=np.float32)
+            raw = np.empty_like(grad)
+            native.lib.network_features(len(grad), (
+                grad, history.last_gradient, history.last_update, history.log_scale,
+                self._pinned_u8, raw, features,
+            ))
+        else:
+            features, raw = self.network.node_features(grad, history, self.model.pinned)
+        update, result = self.network.finish(raw, history, *self._encoder.encode(features))
+        if not np.isfinite(update).all() or not np.isfinite(result.log_scale).all():
+            raise FloatingPointError("Non-finite GPU result")
+        return update, result
+
+    def _select_auto(self, grad, history, native):
+        # Warm up lazy GPU pipelines before measuring. Both paths read the same
+        # history without advancing the simulation. Keep the decision per mesh.
+        gpu = self._gpu_forward(grad, history, native)
+        cpu = self._cpu_forward(grad, history, native)
+        scale = np.exp(cpu[1].log_scale)
+        if (not np.allclose(cpu[1].log_scale, gpu[1].log_scale, atol=2e-4, rtol=0)
+                or not np.all(np.abs(cpu[0] - gpu[0]) <= scale * 1e-3)):
+            raise ArithmeticError("GPU prediction differs from CPU")
+        timings = []
+        for _ in range(3):
+            start = time.perf_counter()
+            gpu = self._gpu_forward(grad, history, native)
+            middle = time.perf_counter()
+            cpu = self._cpu_forward(grad, history, native)
+            timings.append((middle - start, time.perf_counter() - middle))
+        gpu_time, self._cpu_time = np.median(timings, axis=0)
+        self._slow_predictions = 0
+        if gpu_time >= self._cpu_time:
+            self._encoder = None
+            return cpu
+        return gpu
+
+    def _forward(self, grad, history, native):
+        # A device failure must leave the input history intact for the CPU retry.
+        device = self.config.inference_device if self.config.use_native else "CPU"
+        key = (device, self.network)
+        try:
+            if key != self._encoder_key:
+                from .gpu import create_encoder
+                self._encoder_key = key
+                self.device_warning = ""
+                self._encoder = create_encoder(device, self.network, self.graph, native)
+                if device == "AUTO" and self._encoder is not None and native is not None:
+                    return self._select_auto(grad, history, native)
+            if self._encoder is not None:
+                if device != "AUTO" or native is None:
+                    return self._gpu_forward(grad, history, native)
+                # A short calibration can miss sustained thermal throttling.
+                start = time.perf_counter()
+                result = self._gpu_forward(grad, history, native)
+                elapsed = time.perf_counter() - start
+                self._slow_predictions = self._slow_predictions + 1 if elapsed > self._cpu_time else 0
+                if self._slow_predictions >= 8:
+                    # Avoid repeated full calibration during a long bake.
+                    self._encoder = None
+                return result
+        except Exception as exc:
+            self._encoder = None
+            self.device_warning = f"{device} fell back to CPU: {exc}"
+        return self._cpu_forward(grad, history, native)
 
     def _update_derived_material(self) -> None:
         cfg = self.config
@@ -747,15 +820,7 @@ class NedoSolver:
             )
             grad = self._clip_gradient(grad)
 
-            if native is not None and native.supports_network(self.network):
-                update, next_hist = native.network_forward(
-                    self.network, grad, state.history, self.model.pinned, self.graph,
-                    pinned_u8=self._pinned_u8,
-                )
-            else:
-                update, next_hist = self.network.forward(
-                    grad, state.history, self.model.pinned, self.graph
-                )
+            update, next_hist = self._forward(grad, state.history, native)
             update, next_hist = self._limit_step(update, next_hist)
 
             proposed = candidate + update
@@ -852,15 +917,7 @@ class NedoSolver:
                 )
                 grad = self._clip_gradient(grad)
 
-                if native is not None and native.supports_network(self.network):
-                    update, next_hist = native.network_forward(
-                        self.network, grad, state.history, self.model.pinned, self.graph,
-                        pinned_u8=self._pinned_u8,
-                    )
-                else:
-                    update, next_hist = self.network.forward(
-                        grad, state.history, self.model.pinned, self.graph
-                    )
+                update, next_hist = self._forward(grad, state.history, native)
                 update, next_hist = self._limit_step(update, next_hist)
 
                 proposed = candidate + update
@@ -990,15 +1047,7 @@ class CoupledSolverGroup:
                     grad = grad + c_grad[v0:v1]
                 grad = solver._clip_gradient(grad)
 
-                if native is not None and native.supports_network(solver.network):
-                    upd, nh = native.network_forward(
-                        solver.network, grad, st.history, solver.model.pinned, solver.graph,
-                        pinned_u8=solver._pinned_u8,
-                    )
-                else:
-                    upd, nh = solver.network.forward(
-                        grad, st.history, solver.model.pinned, solver.graph
-                    )
+                upd, nh = solver._forward(grad, st.history, native)
                 upd, nh = solver._limit_step(upd, nh)
                 prop_i = candidate[v0:v1] + upd
                 if solver.has_pins and ctrl.pin_targets is not None:

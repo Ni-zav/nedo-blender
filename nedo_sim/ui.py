@@ -56,6 +56,12 @@ class VIEW3D_PT_nedo_main(bpy.types.Panel):
             # Easy preset & pin group selector
             if o_props.role == "CLOTH":
                 box.prop(o_props, "cloth_preset", text="Preset")
+                box.prop(o_props, "fabric_gsm")
+                shell = next((m for m in obj.modifiers if m.type == "SOLIDIFY"), None)
+                if shell:
+                    box.prop(shell, "thickness", text="Visual thickness")
+                if sum(o.type == "MESH" and o.nedo_obj.role == "CLOTH" for o in context.scene.objects) > 1:
+                    box.prop(s_props, "enable_self_collision", text="Collide cloth layers")
                 box.prop_search(o_props, "pin_group", obj, "vertex_groups", text="Pin Group")
             elif o_props.role == "SOFTBODY":
                 box.prop(o_props, "softbody_preset", text="Preset")
@@ -96,7 +102,7 @@ class VIEW3D_PT_nedo_main(bpy.types.Panel):
         op3 = demo_row.operator("nedo.create_demo", text="Soft Body")
         op3.demo_type = "SQUISHY_BALL"
 
-        active_label, is_native, _warn = get_active_backend_status(use_native=(s_props.backend == "AUTO"))
+        active_label, is_native, _warn = get_active_backend_status(use_native=(s_props.backend != "NUMPY"))
 
         # Status pill & missing-BLAS safeguard
         if session_active and session.is_async_busy:
@@ -257,7 +263,13 @@ class VIEW3D_PT_nedo_main(bpy.types.Panel):
             col.prop(s_props, "initialization")
             col.prop(s_props, "gradient_clip")
             col.prop(s_props, "backend")
+            model = col.row()
+            model.enabled = not s_props.weights_path.strip()
+            model.prop(s_props, "checkpoint")
             col.prop(s_props, "weights_path")
+            for warning in dict.fromkeys(e.solver.device_warning for e in session.entries.values()):
+                if warning:
+                    col.label(text=warning, icon="ERROR")
             native = get_native_backend()
             if native is None:
                 col.label(text="Native accelerator unavailable", icon="INFO")

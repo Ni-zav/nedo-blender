@@ -19,7 +19,7 @@
 
 - **From Upstream Research (`zhojyu/nedo` & Newton Physics, Apache-2.0)**:
   - The 113,574-parameter `LearnedOptimizer` neural network architecture and physical incremental-potential formulation.
-  - Pretrained weights converted from `checkpoints/2026-12-05.pt` (SHA-256 verified; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+  - Pretrained weights converted from `checkpoints/2026-12-05.pt` and `checkpoints/2026-12-08.pt` (SHA-256 verified; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
   - Divide-and-Truncate (DAT) separating-plane contact truncation adapted from Newton Physics (`Copyright (c) 2025-2026 The Newton Developers`).
 - **Original Engineering in This Repository (GPL-3.0-or-later)**:
   - Zero-external-dependency Blender 4.2+ / 5.2 integration (no PyTorch, CUDA, Warp, or Conda required).
@@ -28,6 +28,12 @@
   - Non-blocking substep-level async Live Playback & Modal Baking (`ThreadPoolExecutor` worker), honest Windows BLAS/DLL diagnostics, easy-first Blender N-Panel UI (`View3D > N > NeDO`), material & quality presets, `.pc2` Point Cache & Shape Key baking, Armature/Deformer `Pin Target` & soft attachment springs, coupled Cloth↔SoftBody/multi-layer solver, Joint Body DAT, Vertex Group stiffness/density/bending maps, and visual tearing (`Geometry Nodes`).
 
 ---
+
+## Compute devices and weights in 1.7.0
+
+Open **NeDO → Advanced → Neural Solver & Engine**. Auto keeps small meshes on native CPU and compares inference times on larger meshes when a GPU is available. You can also select **Metal**, **CUDA**, **CPU** or **Pure NumPy**. Metal ships in the Apple Silicon wheel. CUDA requires CUDA-enabled PyTorch in Blender’s Python environment. Collision detection, projection and material forces stay on CPU.
+
+The **Bundled Model** menu includes the December 8 upstream checkpoint. December 5 remains the default for existing simulations. See the [device and model guide](docs/USER_GUIDE.md#5-neural-solver--engine) for setup and fallback behavior.
 
 ## Verified Benchmarks
 

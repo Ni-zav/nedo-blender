@@ -1,2 +1,3 @@
 include nedo_sim/blender_manifest.toml
 include nedo_sim/core/native/nedo_core.c
+include packaging/native/metal.m packaging/native/module.c

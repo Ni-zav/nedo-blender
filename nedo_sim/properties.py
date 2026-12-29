@@ -15,6 +15,9 @@ from bpy.props import (
 
 CLOTH_PRESETS = {
     "COTTON":  {"density": 0.20, "tri_ke": 12.0, "tri_ka": 24.0, "edge_ke": 0.0010, "friction": 0.60, "cloth_friction": 0.65},
+    "COTTON_JERSEY": {"density": 0.165, "tri_ke": 11.0, "tri_ka": 22.0, "edge_ke": 0.00065, "friction": 0.58, "cloth_friction": 0.63},
+    "COTTON_TWILL": {"density": 0.265, "tri_ke": 19.0, "tri_ka": 38.0, "edge_ke": 0.0019, "friction": 0.58, "cloth_friction": 0.63},
+    "COTTON_FLEECE": {"density": 0.38, "tri_ke": 23.0, "tri_ka": 46.0, "edge_ke": 0.003, "friction": 0.58, "cloth_friction": 0.63},
     "SILK":    {"density": 0.10, "tri_ke": 8.0,  "tri_ka": 16.0, "edge_ke": 0.0001, "friction": 0.35, "cloth_friction": 0.30},
     "CHIFFON": {"density": 0.07, "tri_ke": 6.0,  "tri_ka": 12.0, "edge_ke": 0.00005, "friction": 0.30, "cloth_friction": 0.25},
     "DENIM":   {"density": 0.40, "tri_ke": 25.0, "tri_ka": 45.0, "edge_ke": 0.0040, "friction": 0.75, "cloth_friction": 0.80},
@@ -85,6 +88,9 @@ class NedoObjectProperties(bpy.types.PropertyGroup):
             ("LEATHER", "Leather", "Thick, stiff leather"),
             ("CANVAS", "Canvas", "Heavy structured canvas"),
             ("CUSTOM", "Custom", "Manual material parameters"),
+            ("COTTON_JERSEY", "Cotton jersey · 165 gsm", "Light T-shirt knit"),
+            ("COTTON_TWILL", "Cotton twill · 265 gsm", "Structured shorts or trousers"),
+            ("COTTON_FLEECE", "Cotton fleece · 380 gsm", "Heavy sweatshirt or hoodie"),
         ],
         default="COTTON",
         update=_on_cloth_preset_update,
@@ -132,6 +138,12 @@ class NedoObjectProperties(bpy.types.PropertyGroup):
 
     # --- Advanced: Cloth Material ---
     density: FloatProperty(name="Density (kg/m²)", default=0.20, min=0.005, max=10.0, precision=3)
+    fabric_gsm: FloatProperty(
+        name="Weight (gsm)", description="Fabric mass in grams per square metre. Adjusts density only",
+        min=5, max=10000, precision=1, options={'SKIP_SAVE'},
+        get=lambda self: self.density * 1000.0,
+        set=lambda self, value: setattr(self, "density", value / 1000.0),
+    )
     tri_ke: FloatProperty(name="Stretch Stiffness", default=12.0, min=0.01, max=5000.0)
     tri_ka: FloatProperty(name="Area Stiffness", default=24.0, min=0.01, max=5000.0)
     edge_ke: FloatProperty(name="Bending Stiffness", default=0.001, min=0.0, max=10.0, precision=5)
@@ -313,14 +325,25 @@ class NedoSceneProperties(bpy.types.PropertyGroup):
     backend: EnumProperty(
         name="Compute Backend",
         items=[
-            ("AUTO", "Auto (Native C99 + BLAS)", "Use compiled C99/Accelerate kernel if available, else NumPy"),
+            ("AUTO", "Auto", "Try GPU inference for large meshes, CPU for smaller ones"),
             ("NUMPY", "Pure NumPy", "Force pure-Python/NumPy backend"),
+            ("CPU", "CPU", "Use native CPU kernels when available"),
+            ("METAL", "Metal · Apple GPU", "Use the macOS arm64 wheel for neural inference"),
+            ("CUDA", "CUDA · NVIDIA GPU", "Requires CUDA-enabled PyTorch in Blender Python"),
         ],
         default="AUTO",
     )
+    checkpoint: EnumProperty(
+        name="Bundled Model",
+        items=[
+            ("2026-12-05", "Dec 5 · Original", "Upstream example model"),
+            ("2026-12-08", "Dec 8 · Updated", "Newer upstream checkpoint, results may differ"),
+        ],
+        default="2026-12-05",
+    )
     weights_path: StringProperty(
         name="Custom Weights (.npz)",
-        description="Leave blank to use bundled NeDO 2026-12-05 weights. Convert .pt offline via scripts/convert_weights.py",
+        description="Leave blank to use the selected bundled model. Convert .pt offline via scripts/convert_weights.py",
         subtype="FILE_PATH",
         default="",
     )

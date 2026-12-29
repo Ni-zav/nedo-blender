@@ -3463,6 +3463,57 @@ static void dir_scale_worker(int s, int e, void *vctx) {
 #endif
 }
 
+static void network_features(int N, const float *grad_in, const float *last_grad,
+                             const float *last_update, const float *log_scale_in,
+                             const uint8_t *pinned, float *raw_grad_out, float *feat) {
+    const float tiny = 1.17549435e-38f;
+    float peak = 0.0f;
+    int free_verts = 0;
+    for (int i = 0; i < N; ++i) {
+        if (pinned[i]) {
+            raw_grad_out[i * 3 + 0] = 0.0f;
+            raw_grad_out[i * 3 + 1] = 0.0f;
+            raw_grad_out[i * 3 + 2] = 0.0f;
+        } else {
+            free_verts++;
+            for (int c = 0; c < 3; ++c) {
+                float v = grad_in[i * 3 + c];
+                raw_grad_out[i * 3 + c] = v;
+                float av = fabsf(v);
+                if (av > peak) peak = av;
+            }
+        }
+    }
+
+    float denom_peak = peak > 0.0f ? peak : 1.0f;
+    float inv_denom_peak = 1.0f / denom_peak;
+    double sum_sq = 0.0;
+    for (int i = 0; i < N * 3; ++i) {
+        float s = raw_grad_out[i] * inv_denom_peak;
+        sum_sq += (double)s * (double)s;
+    }
+    int free_count = free_verts * 3;
+    if (free_count < 1) free_count = 1;
+    double mean_sq = sum_sq / (double)free_count;
+    if (mean_sq < (double)tiny) mean_sq = (double)tiny;
+    float grad_rms = peak * (float)sqrt(mean_sq);
+    if (grad_rms < tiny) grad_rms = tiny;
+    float inv_grms = 1.0f / grad_rms;
+
+    float inv_uscale[3];
+    for (int c = 0; c < 3; ++c) {
+        float us = expf(log_scale_in[c]);
+        if (us < tiny) us = tiny;
+        inv_uscale[c] = 1.0f / us;
+    }
+
+    BuildFeatCtx feat_ctx = {
+        raw_grad_out, last_grad, last_update, pinned, inv_grms,
+        { inv_uscale[0], inv_uscale[1], inv_uscale[2] }, feat
+    };
+    nedo_parallel_for(N, 512, build_feat_worker, &feat_ctx);
+}
+
 NEDO_EXPORT int nedo_network_forward_dn(
     int N, int W, int depth,
     const float *grad_in,
@@ -3509,47 +3560,6 @@ NEDO_EXPORT int nedo_network_forward_dn(
     if (num_edges_csr < 0) return -1;
 
     NEDO_LOCK(g_nn_lock);
-    const float tiny = 1.17549435e-38f;
-    float peak = 0.0f;
-    int free_verts = 0;
-    for (int i = 0; i < N; ++i) {
-        if (pinned[i]) {
-            raw_grad_out[i * 3 + 0] = 0.0f;
-            raw_grad_out[i * 3 + 1] = 0.0f;
-            raw_grad_out[i * 3 + 2] = 0.0f;
-        } else {
-            free_verts++;
-            for (int c = 0; c < 3; ++c) {
-                float v = grad_in[i * 3 + c];
-                raw_grad_out[i * 3 + c] = v;
-                float av = fabsf(v);
-                if (av > peak) peak = av;
-            }
-        }
-    }
-
-    float denom_peak = peak > 0.0f ? peak : 1.0f;
-    float inv_denom_peak = 1.0f / denom_peak;
-    double sum_sq = 0.0;
-    for (int i = 0; i < N * 3; ++i) {
-        float s = raw_grad_out[i] * inv_denom_peak;
-        sum_sq += (double)s * (double)s;
-    }
-    int free_count = free_verts * 3;
-    if (free_count < 1) free_count = 1;
-    double mean_sq = sum_sq / (double)free_count;
-    if (mean_sq < (double)tiny) mean_sq = (double)tiny;
-    float grad_rms = peak * (float)sqrt(mean_sq);
-    if (grad_rms < tiny) grad_rms = tiny;
-    float inv_grms = 1.0f / grad_rms;
-
-    float inv_uscale[3];
-    for (int c = 0; c < 3; ++c) {
-        float us = expf(log_scale_in[c]);
-        if (us < tiny) us = tiny;
-        inv_uscale[c] = 1.0f / us;
-    }
-
     const int mlp_tile = 4096;
     int tile_rows = N < mlp_tile ? N : mlp_tile;
     size_t sz_feat = (size_t)N * 9u;
@@ -3572,11 +3582,7 @@ NEDO_EXPORT int nedo_network_forward_dn(
     float *pooled = pooled_chunks + sz_pool_chunks;
     float *scl_mid = pooled + (size_t)W;
 
-    BuildFeatCtx feat_ctx = {
-        raw_grad_out, last_grad, last_update, pinned, inv_grms,
-        { inv_uscale[0], inv_uscale[1], inv_uscale[2] }, feat
-    };
-    nedo_parallel_for(N, 512, build_feat_worker, &feat_ctx);
+    network_features(N, grad_in, last_grad, last_update, log_scale_in, pinned, raw_grad_out, feat);
 
     /* Input encoder + fused add_bias + LN1(block 0) */
     sgemm_nn(N, W, 9, feat, enc_w0, tmp1);

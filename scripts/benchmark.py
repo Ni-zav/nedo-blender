@@ -94,6 +94,7 @@ def run_case(
     n_side: int,
     layers: int = 1,
     use_native: bool = True,
+    device: str = "CPU",
     self_collision: bool = False,
     dat: bool = True,
     iterations: int = 5,
@@ -126,14 +127,17 @@ def run_case(
         enable_dat=dat,
         query_radius=0.015,
         use_native=use_native,
+        inference_device=device,
     )
     solver = NedoSolver(model, net, cfg)
     state = solver.create_state()
     ctrl = SimControl(pin_targets=verts[pinned].copy())
     init_ms = (time.perf_counter() - t_init0) * 1000.0
 
-    # Warmup
+    # Keep shader compilation and Auto calibration separate from steady state.
+    warmup_start = time.perf_counter()
     solver.step(state, ctrl)
+    warmup_ms = (time.perf_counter() - warmup_start) * 1000.0
     if solver._native is not None:
         solver._native.last_overflow_events = 0
 
@@ -151,6 +155,7 @@ def run_case(
     return {
         "name": name,
         "backend": solver.backend_name,
+        "device_warning": solver.device_warning,
         "vertices": int(len(verts)),
         "triangles": int(len(faces)),
         "layers": layers,
@@ -160,6 +165,7 @@ def run_case(
         "dt": dt,
         "steps": steps,
         "init_ms": round(init_ms, 2),
+        "warmup_ms": round(warmup_ms, 2),
         "mean_ms": round(float(arr.mean()), 2),
         "median_ms": round(float(np.median(arr)), 2),
         "p95_ms": round(float(np.percentile(arr, 95)), 2),
@@ -186,9 +192,12 @@ def main() -> None:
         action="store_true",
         help="Skip overwriting docs/BENCHMARKS.md",
     )
+    parser.add_argument("--compare", choices=["AUTO", "METAL", "CUDA"],
+                        help="Compare native CPU with requested inference device")
+    parser.add_argument("--checkpoint", choices=["2026-12-05", "2026-12-08"], default="2026-12-05")
     args = parser.parse_args()
 
-    weights, cfg = load_weights()
+    weights, cfg = load_weights(checkpoint=args.checkpoint)
     net = LearnedOptimizer(weights, cfg)
 
     cases = [
@@ -208,18 +217,24 @@ def main() -> None:
         dict(name="5K_sustained_60", n_side=71, use_native=True,  self_collision=False, steps=60),
     ]
 
+    if args.compare:
+        cases = [dict(name=f"{side**2}_{device}", n_side=side, device=device, steps=10)
+                 for side in (32, 71, 100, 158, 224) for device in ("CPU", args.compare)]
     results = []
     for spec in cases:
         res = run_case(net, **spec)
         results.append(res)
+        if res["device_warning"]:
+            print(res["device_warning"])
         print(
             f"{res['name']:18s} | {res['vertices']:6d}v {res['triangles']:6d}t | "
             f"{res['mean_ms']:7.2f} ms (p95={res['p95_ms']:6.2f}) | "
             f"vt={res['vt_candidates']:5d} ee={res['ee_candidates']:5d} | "
-            f"stretch={res['max_edge_ratio']:.3f} | ok={res['all_finite']}"
+            f"stretch={res['max_edge_ratio']:.3f} | ok={res['all_finite']} | {res['backend']}"
         )
 
     payload = {
+        "checkpoint": args.checkpoint,
         "environment": {
             "os": platform.platform(),
             "cpu": _cpu_brand(),
@@ -234,7 +249,7 @@ def main() -> None:
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(json.dumps(payload, indent=2))
 
-    if args.no_write_md:
+    if args.no_write_md or args.compare:
         print(f"\nWrote {out_json}")
         return
 

@@ -50,6 +50,32 @@ static bool valid_count(int value)
     return false;
 }
 
+static PyObject *py_network_features(PyObject *self, PyObject *args)
+{
+    int n;
+    PyObject *arrays;
+    if (!PyArg_ParseTuple(args, "iO!", &n, &PyTuple_Type, &arrays)) return NULL;
+    if (n <= 0 || n > INT_MAX / 16 || PyTuple_Size(arrays) != 7)
+        return PyErr_Format(PyExc_ValueError, "Invalid feature dimensions");
+    KernelBuffer io[7] = {0};
+    const int sizes[] = {3*n, 3*n, 3*n, 3, n, 3*n, 9*n};
+    for (int i=0; i<7; ++i) {
+        if (!read_buffer(&io[i], PyTuple_GetItem(arrays, i), i == 4 ? 'B' : 'f',
+                         sizes[i], i >= 5, false, "feature buffer")) {
+            release_buffers(io, 7);
+            return NULL;
+        }
+    }
+    Py_BEGIN_ALLOW_THREADS
+    NEDO_LOCK(g_nn_lock);
+    network_features(n, io[0].data, io[1].data, io[2].data, io[3].data,
+                     io[4].data, io[5].data, io[6].data);
+    NEDO_UNLOCK(g_nn_lock);
+    Py_END_ALLOW_THREADS
+    release_buffers(io, 7);
+    Py_RETURN_NONE;
+}
+
 static PyObject *py_backend_info(PyObject *self, PyObject *unused)
 {
     return PyUnicode_FromString(nedo_backend_info());
@@ -528,7 +554,16 @@ done:
     return result;
 }
 
+#ifdef __OBJC__
+static PyObject *metal_create(PyObject *, PyObject *);
+static PyObject *metal_forward(PyObject *, PyObject *);
+#endif
+
 static PyMethodDef methods[] = {
+#ifdef __OBJC__
+    {"metal_create", metal_create, METH_VARARGS, NULL},
+    {"metal_forward", metal_forward, METH_VARARGS, NULL},
+#endif
     {"nedo_backend_info", py_backend_info, METH_NOARGS, NULL},
     {"nedo_vertex_grad", py_vertex_grad, METH_VARARGS, NULL},
     {"nedo_cloth_elasticity_grad_ex", py_cloth_elasticity_grad_ex, METH_VARARGS, NULL},
@@ -536,6 +571,7 @@ static PyMethodDef methods[] = {
     {"nedo_detect_self_contacts", py_detect_self_contacts, METH_VARARGS, NULL},
     {"nedo_cloth_contact_grad", py_cloth_contact_grad, METH_VARARGS, NULL},
     {"nedo_dat_project", py_dat_project, METH_VARARGS, NULL},
+    {"network_features", py_network_features, METH_VARARGS, NULL},
     {"network_forward", py_network_forward, METH_VARARGS, NULL},
     {NULL, NULL, 0, NULL}
 };
