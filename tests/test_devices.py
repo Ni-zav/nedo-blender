@@ -15,11 +15,12 @@ def make_solver():
 
 def test_checkpoint_integrity(monkeypatch):
     old, _ = weights.load_weights()
-    updated, _ = weights.load_weights(checkpoint="2026-12-08")
-    assert not np.array_equal(old["input_encoder.0.weight"], updated["input_encoder.0.weight"])
-    monkeypatch.setitem(weights.BUNDLED_CHECKSUMS, "2026-12-08", "corrupt")
+    for name in ("2026-12-08", "2026-12-28"):
+        updated, _ = weights.load_weights(checkpoint=name)
+        assert not np.array_equal(old["input_encoder.0.weight"], updated["input_encoder.0.weight"])
+    monkeypatch.setitem(weights.BUNDLED_CHECKSUMS, "2026-12-28", "corrupt")
     with pytest.raises(ValueError, match="integrity"):
-        weights.load_weights(weights.default_weights_path("2026-12-08"))
+        weights.load_weights(weights.default_weights_path("2026-12-28"))
 
 
 @pytest.mark.parametrize("failure", ["init", "nonfinite", "wrong"])
@@ -54,7 +55,7 @@ def test_fallback_retries_same_iteration_once(monkeypatch, failure):
     assert not solver.device_warning
 
 
-@pytest.mark.parametrize("checkpoint", ["2026-12-05", "2026-12-08"])
+@pytest.mark.parametrize("checkpoint", sorted(weights.BUNDLED_CHECKSUMS))
 @pytest.mark.parametrize("device", ["metal", "cpu", "cuda"])
 def test_gpu_parity(checkpoint, device):
     native = get_native_backend()

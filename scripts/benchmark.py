@@ -26,6 +26,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from nedo_sim.core.weights import BUNDLED_CHECKSUMS
 from nedo_sim.core import (
     LearnedOptimizer,
     NedoSolver,
@@ -194,7 +195,7 @@ def main() -> None:
     )
     parser.add_argument("--compare", choices=["AUTO", "METAL", "CUDA"],
                         help="Compare native CPU with requested inference device")
-    parser.add_argument("--checkpoint", choices=["2026-12-05", "2026-12-08"], default="2026-12-05")
+    parser.add_argument("--checkpoint", choices=sorted(BUNDLED_CHECKSUMS), default="2026-12-05")
     args = parser.parse_args()
 
     weights, cfg = load_weights(checkpoint=args.checkpoint)

@@ -53,6 +53,7 @@ session.step_frame(bpy.context)
 assert session.last_backend.startswith("NumPy")
 assert np.isfinite(entry.state.positions).all()
 scene.nedo_scene.backend = "CPU"
+scene.nedo_scene.checkpoint = "2026-12-28"
 session.step_frame(bpy.context)
 assert session.last_backend.startswith("Native ")
 assert np.isfinite(entry.state.positions).all()

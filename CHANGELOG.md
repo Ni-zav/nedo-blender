@@ -4,7 +4,7 @@
 
 - Add native Metal inference on Apple Silicon and optional PyTorch CUDA inference on NVIDIA GPUs.
 - Compare CPU and GPU predictions and timings in Auto mode. Retry failed GPU predictions on CPU.
-- Add the December 8 NeDO weights alongside December 5 and verify both bundled archives.
+- Add the December 8 and December 28 NeDO weights alongside December 5 and verify all bundled archives.
 - Apply model and device changes during synchronous playback, live simulation and baking.
 - Keep the previous bake when the user cancels Bake Timeline.
 - Preserve custom shape keys that share the NeDO name prefix during Clear Bake and rebaking.

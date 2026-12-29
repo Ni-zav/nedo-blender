@@ -338,6 +338,7 @@ class NedoSceneProperties(bpy.types.PropertyGroup):
         items=[
             ("2026-12-05", "Dec 5 · Original", "Upstream example model"),
             ("2026-12-08", "Dec 8 · Updated", "Newer upstream checkpoint, results may differ"),
+            ("2026-12-28", "Dec 28 · Latest", "Latest upstream checkpoint trained with 1-ring collision filter"),
         ],
         default="2026-12-05",
     )
