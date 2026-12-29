@@ -748,13 +748,8 @@ class NedoSolver:
         )
 
         jdat = state.joint_body_dat
-        if (
-            jdat is None
-            or jdat.enable_self_collision != cfg.enable_self_collision
-            or jdat.query_radius != cfg.query_radius
-            or jdat.gamma != cfg.dat_gamma
-            or jdat.edge_eps != cfg.edge_eps
-            or not jdat.matches_body(body_target, body_faces)
+        if jdat is None or not jdat.matches_body(
+            body_target, body_faces, cfg.query_radius, cfg.dat_gamma, cfg.edge_eps, cfg.enable_self_collision,
         ):
             jdat = JointBodyDAT(
                 self.model.rest, self.model.faces, self.model.edges,
@@ -765,40 +760,15 @@ class NedoSolver:
             )
             state.joint_body_dat = jdat
 
-        candidate = state.positions.copy()
-        # Blender commits collider animation independently of the cloth solver.
-        # Advance translating surfaces before DAT so the contact solve uses the
-        # prescribed pose instead of a truncated collider that won't be displayed.
-        advanced = jdat.advance_translating_body(
-            candidate, body_prev, body_target, self.model.pinned,
-            enable_self_collision=cfg.enable_self_collision,
+        pin_indices = (
+            self.pin_indices
+            if self.has_pins and control.pin_targets is not None
+            else np.empty(0, dtype=np.int32)
         )
-        body_curr = body_target.copy() if advanced else body_prev.copy()
-        pins_moving = self.has_pins and control.pin_targets is not None and not np.array_equal(
-            candidate[self.pin_indices], target[self.pin_indices],
+        candidate, body_curr = jdat.prepare(
+            state.positions, target, body_prev, body_target, self.model.pinned, pin_indices,
+            cfg.reuse_contacts, native=native,
         )
-        if pins_moving:
-            prescribed = candidate.copy()
-            prescribed[self.pin_indices] = target[self.pin_indices]
-            # A clear sweep can reach the full target. Let DAT limit any blocked motion.
-            if jdat.pin_sweep_is_clear(candidate, prescribed, body_curr):
-                candidate = prescribed
-                if not advanced:
-                    # The original pins may have blocked the collider carry.
-                    advanced = jdat.advance_translating_body(
-                        candidate, body_prev, body_target, self.model.pinned,
-                        enable_self_collision=cfg.enable_self_collision,
-                    )
-                    if advanced:
-                        body_curr = body_target.copy()
-
-        if pins_moving or advanced or jdat.snapshot is None or not cfg.reuse_contacts:
-            jdat.detect(np.concatenate([candidate, body_curr], axis=0), native=native)
-
-        for _ in range(8):
-            candidate, body_curr, _ = jdat.project(candidate, body_curr, target, body_target, native=native)
-            if not jdat.last_refreshed:
-                break
 
         state.collision_snapshot = jdat.cloth_snapshot
         if state.history is None:
@@ -985,13 +955,26 @@ class CoupledSolverGroup:
         self.solvers = solvers
         self.contacts = CoupledSurfaceContacts([s.model for s in solvers])
         self.snapshot: ContactSnapshot | None = None
+        self.joint_body_dat: JointBodyDAT | None = None
+        self._cloth_only = all(not s.is_volumetric for s in solvers)
+        if self._cloth_only and solvers:
+            self._rest = np.concatenate([s.model.rest for s in solvers])
+            self._pinned = np.concatenate([s.model.pinned for s in solvers])
 
-    def step(self, states: list[SimState], controls: list[SimControl], scene_cfg: SimConfig) -> None:
+    def step(
+        self,
+        states: list[SimState],
+        controls: list[SimControl],
+        scene_cfg: SimConfig,
+        *,
+        body_mesh: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+    ) -> None:
         t0 = time.perf_counter()
         n_obj = len(self.solvers)
         if n_obj == 0:
             return
         native = self.solvers[0]._native if scene_cfg.use_native else None
+        use_dat = scene_cfg.enable_dat and scene_cfg.enable_self_collision
 
         inerts: list[np.ndarray] = []
         targets = np.empty((self.contacts.total_verts, 3), dtype=np.float32)
@@ -1006,7 +989,53 @@ class CoupledSolverGroup:
             if st.history is None:
                 st.history = solver.network.initial_history(len(st.positions))
 
-        if scene_cfg.enable_dat and scene_cfg.enable_self_collision:
+        jdat = None
+        body_prev = body_target = body_curr = None
+        if (
+            use_dat
+            and scene_cfg.enable_joint_body_dat
+            and self._cloth_only
+            and body_mesh is not None
+            and len(body_mesh[2]) > 0
+            and len(self.contacts.faces) > 0
+        ):
+            raw_prev, raw_target, raw_faces = body_mesh
+            body_target = np.ascontiguousarray(raw_target, dtype=np.float32)
+            body_faces = np.ascontiguousarray(raw_faces, dtype=np.int32)
+            body_prev = (
+                np.ascontiguousarray(raw_prev, dtype=np.float32)
+                if raw_prev is not None and len(raw_prev) == len(body_target)
+                else body_target
+            )
+            jdat = self.joint_body_dat
+            if jdat is None or not jdat.matches_body(
+                body_target, body_faces, scene_cfg.query_radius, scene_cfg.dat_gamma, scene_cfg.edge_eps, True,
+            ):
+                jdat = JointBodyDAT(
+                    self._rest, self.contacts.faces, self.contacts.edges,
+                    self.contacts.vt_filter, self.contacts.ee_filter, body_target, body_faces,
+                    query_radius=scene_cfg.query_radius, gamma=scene_cfg.dat_gamma, edge_eps=scene_cfg.edge_eps,
+                )
+                self.joint_body_dat = jdat
+            pin_ids_list = [
+                solver.pin_indices + v0
+                for solver, ctrl, (v0, _v1) in zip(self.solvers, controls, self.contacts.slices)
+                if solver.has_pins and ctrl.pin_targets is not None
+            ]
+            pin_indices = (
+                np.concatenate(pin_ids_list).astype(np.int32)
+                if pin_ids_list
+                else np.empty(0, dtype=np.int32)
+            )
+            candidate, body_curr = jdat.prepare(
+                curr_comb, targets, body_prev, body_target, self._pinned, pin_indices,
+                scene_cfg.reuse_contacts, native=native,
+            )
+            self.snapshot = jdat.cloth_snapshot
+        elif use_dat:
+            if self.joint_body_dat is not None:
+                self.joint_body_dat = None
+                self.snapshot = None
             if not scene_cfg.reuse_contacts or self.snapshot is None:
                 self.snapshot = self.contacts.detect(curr_comb, scene_cfg.query_radius, native=native)
             candidate = curr_comb.copy()
@@ -1018,6 +1047,7 @@ class CoupledSolverGroup:
                     break
                 self.snapshot = self.contacts.detect(candidate, scene_cfg.query_radius, native=native)
         else:
+            self.joint_body_dat = None
             self.snapshot = self.contacts.detect(targets, scene_cfg.query_radius, native=native)
             candidate = targets
 
@@ -1034,6 +1064,15 @@ class CoupledSolverGroup:
                 )
             else:
                 c_grad = None
+
+            if jdat is not None:
+                if c_grad is None:
+                    c_grad = np.zeros_like(candidate)
+                jdat.cross_contact_gradient(
+                    candidate, body_curr, curr_comb, body_prev,
+                    scene_cfg.body_contact_radius, scene_cfg.joint_pair_contact_stiffness,
+                    scene_cfg.friction, scene_cfg.friction_eps, scene_cfg.dt, c_grad, native=native,
+                )
 
             proposed = candidate.copy()
             next_hists: list[History] = []
@@ -1056,7 +1095,10 @@ class CoupledSolverGroup:
                 proposed[v0:v1] = prop_i
                 next_hists.append(nh)
 
-            if scene_cfg.enable_dat and scene_cfg.enable_self_collision:
+            if jdat is not None:
+                projected, body_curr, _ = jdat.project(candidate, body_curr, proposed, body_target, native=native)
+                self.snapshot = jdat.cloth_snapshot
+            elif use_dat:
                 projected, refresh = self.contacts.dat_project(
                     self.snapshot, proposed, candidate, scene_cfg.query_radius, scene_cfg.dat_gamma, native=native
                 )

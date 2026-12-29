@@ -1472,6 +1472,9 @@ typedef struct {
     const uint64_t *v_items;
     const NedoBvhNode *v_nodes;
     NedoPairBucket *buckets;
+    int deform_verts;
+    int deform_faces;
+    int include_self;
 } VtBvhQueryCtx;
 
 static void vt_bvh_query_chunk(int cid, int s, int e, void *vctx) {
@@ -1523,6 +1526,9 @@ static void vt_bvh_query_chunk(int cid, int s, int e, void *vctx) {
                 int cnt = -nd->right_or_count;
                 for (int k = 0; k < cnt; ++k) {
                     int v = (int)(uint32_t)(v_items[start + k] & 0xFFFFFFFFu);
+                    int deform_vertex = v < ctx->deform_verts;
+                    int deform_face = f < ctx->deform_faces;
+                    if (deform_vertex == deform_face && !(deform_vertex && ctx->include_self)) continue;
                     const float *pv = pos + (size_t)v * 3;
                     float gx = pv[0] < mn0 ? (mn0 - pv[0]) : (pv[0] > mx0 ? (pv[0] - mx0) : 0.0f);
                     float gy = pv[1] < mn1 ? (mn1 - pv[1]) : (pv[1] > mx1 ? (pv[1] - mx1) : 0.0f);
@@ -1557,6 +1563,8 @@ typedef struct {
     const uint64_t *e_items;
     const NedoBvhNode *e_nodes;
     NedoPairBucket *buckets;
+    int deform_edges;
+    int include_self;
 } EeBvhQueryCtx;
 
 static void ee_bvh_query_chunk(int cid, int s, int e_sub, void *vctx) {
@@ -1575,7 +1583,7 @@ static void ee_bvh_query_chunk(int cid, int s, int e_sub, void *vctx) {
 
     int stack[96];
     for (int sub = s; sub < e_sub; ++sub) {
-        for (int e = sub; e < num_edges; e += total_chunks) {
+        for (int e = sub; e < ctx->deform_edges; e += total_chunks) {
             if (bk->overflow) return;
             const float *ea = e_aabb + (size_t)e * 6;
             if (ea[0] > ea[3]) continue; /* marked invalid */
@@ -1590,6 +1598,7 @@ static void ee_bvh_query_chunk(int cid, int s, int e_sub, void *vctx) {
                 int ni = stack[--sp];
                 const NedoBvhNode *nd = &nodes[ni];
                 if (nd->max_id <= e) continue;
+                if (!ctx->include_self && nd->max_id < ctx->deform_edges) continue;
                 if (nd->mx[0] < qlo0 || nd->mn[0] > qhi0 ||
                     nd->mx[1] < qlo1 || nd->mn[1] > qhi1 ||
                     nd->mx[2] < qlo2 || nd->mn[2] > qhi2) {
@@ -1600,7 +1609,7 @@ static void ee_bvh_query_chunk(int cid, int s, int e_sub, void *vctx) {
                     int cnt = -nd->right_or_count;
                     for (int k = 0; k < cnt; ++k) {
                         int o = (int)(uint32_t)(e_items[start + k] & 0xFFFFFFFFu);
-                        if (o <= e) continue;
+                        if (o <= e || (!ctx->include_self && o < ctx->deform_edges)) continue;
                         const float *eb = e_aabb + (size_t)o * 6;
                         float gx = mn0 > eb[3] ? (mn0 - eb[3]) : (eb[0] > mx0 ? (eb[0] - mx0) : 0.0f);
                         float gy = mn1 > eb[4] ? (mn1 - eb[4]) : (eb[1] > mx1 ? (eb[1] - mx1) : 0.0f);
@@ -1737,7 +1746,7 @@ static inline void edge_edge_closest_st(
     *out_t = (float)t;
 }
 
-NEDO_EXPORT void nedo_detect_self_contacts(
+NEDO_EXPORT void nedo_detect_surface_contacts(
     int num_verts,
     const float *pos,
     int num_faces,
@@ -1754,13 +1763,23 @@ NEDO_EXPORT void nedo_detect_self_contacts(
     int32_t *out_vt_f,
     int32_t *out_ee_a,
     int32_t *out_ee_b,
-    int32_t *out_counts /* [vt_count, ee_count, vt_overflow, ee_overflow] */
+    int32_t *out_counts, /* [vt_count, ee_count, vt_overflow, ee_overflow] */
+    int deform_verts,
+    int deform_faces,
+    int deform_edges,
+    int include_self
 ) {
     out_counts[0] = 0;
     out_counts[1] = 0;
     out_counts[2] = 0;
     out_counts[3] = 0;
     if (num_verts <= 0 || num_faces <= 0 || !pos || !faces || query_radius <= 0.0f || max_pairs <= 0) return;
+    if (deform_verts < 0) deform_verts = 0;
+    if (deform_verts > num_verts) deform_verts = num_verts;
+    if (deform_faces < 0) deform_faces = 0;
+    if (deform_faces > num_faces) deform_faces = num_faces;
+    if (deform_edges < 0) deform_edges = 0;
+    if (deform_edges > num_edges) deform_edges = num_edges;
 
     NEDO_LOCK(g_bvh_lock);
     int max_prims = num_verts > num_edges ? num_verts : num_edges;
@@ -1815,7 +1834,8 @@ NEDO_EXPORT void nedo_detect_self_contacts(
 
     VtBvhQueryCtx vt_ctx = {
         num_verts, pos, num_faces, faces, num_vt_filter, vt_filter,
-        query_radius, r2_pad, max_pairs, g_bvh.items, g_bvh.nodes, g_bvh.buckets
+        query_radius, r2_pad, max_pairs, g_bvh.items, g_bvh.nodes, g_bvh.buckets,
+        deform_verts, deform_faces, include_self
     };
     int used_vt = nedo_parallel_chunks(num_faces, 256, max_bvh_chunks, vt_bvh_query_chunk, &vt_ctx);
     int vt_n = 0;
@@ -1897,7 +1917,7 @@ NEDO_EXPORT void nedo_detect_self_contacts(
             EeBvhQueryCtx ee_ctx = {
                 num_edges, g_bvh.e_aabb, num_ee_filter, ee_filter,
                 query_radius, r2_pad, max_pairs, ee_chunks,
-                g_bvh.items, g_bvh.nodes, g_bvh.buckets
+                g_bvh.items, g_bvh.nodes, g_bvh.buckets, deform_edges, include_self
             };
             int used_ee = nedo_parallel_chunks(ee_chunks, 1, ee_chunks, ee_bvh_query_chunk, &ee_ctx);
             int ee_n = 0;
@@ -1922,6 +1942,33 @@ NEDO_EXPORT void nedo_detect_self_contacts(
     }
 
     NEDO_UNLOCK(g_bvh_lock);
+}
+
+NEDO_EXPORT void nedo_detect_self_contacts(
+    int num_verts,
+    const float *pos,
+    int num_faces,
+    const int32_t *faces,
+    int num_edges,
+    const int32_t *edges,
+    int num_vt_filter,
+    const int64_t *vt_filter,
+    int num_ee_filter,
+    const int64_t *ee_filter,
+    float query_radius,
+    int max_pairs,
+    int32_t *out_vt_v,
+    int32_t *out_vt_f,
+    int32_t *out_ee_a,
+    int32_t *out_ee_b,
+    int32_t *out_counts
+) {
+    nedo_detect_surface_contacts(
+        num_verts, pos, num_faces, faces, num_edges, edges,
+        num_vt_filter, vt_filter, num_ee_filter, ee_filter,
+        query_radius, max_pairs, out_vt_v, out_vt_f, out_ee_a, out_ee_b, out_counts,
+        num_verts, num_faces, num_edges, 1
+    );
 }
 
 static inline void scatter_contact_force(

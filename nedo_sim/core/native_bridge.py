@@ -28,6 +28,7 @@ class NativeBackend:
             if not callable(getattr(module, kernel, None)):
                 raise AttributeError(f"Missing callable kernel {kernel}")
         self.lib = module
+        self._detect_surface_contacts = getattr(module, "nedo_detect_surface_contacts", None)
         self.name = module.nedo_backend_info()
         self._contact_lock = Lock()
 
@@ -136,6 +137,10 @@ class NativeBackend:
         self._vt_v_buf, self._vt_f_buf, self._ee_a_buf, self._ee_b_buf = buffers
         self._max_pairs = capacity
 
+    @property
+    def supports_surface_contacts(self) -> bool:
+        return callable(self._detect_surface_contacts)
+
     def detect_self_contacts(
         self,
         positions: np.ndarray,
@@ -144,11 +149,19 @@ class NativeBackend:
         vt_filter: np.ndarray,
         ee_filter: np.ndarray,
         query_radius: float,
+        *,
+        surface_split: tuple[int, int, int, bool] | None = None,
     ) -> ContactPairs:
+        detect = self.lib.nedo_detect_self_contacts
+        extra: tuple[int, ...] = ()
+        if surface_split is not None and self.supports_surface_contacts:
+            detect = self._detect_surface_contacts
+            dv, df, de, inc_self = surface_split
+            extra = (int(dv), int(df), int(de), int(bool(inc_self)))
         with self._contact_lock:
             while True:
                 self._counts_buf[:] = 0
-                self.lib.nedo_detect_self_contacts(
+                detect(
                     len(positions), positions,
                     len(faces), faces,
                     len(edges), edges,
@@ -158,6 +171,7 @@ class NativeBackend:
                     self._vt_v_buf, self._vt_f_buf,
                     self._ee_a_buf, self._ee_b_buf,
                     self._counts_buf,
+                    *extra,
                 )
                 vt_ov = int(self._counts_buf[2])
                 ee_ov = int(self._counts_buf[3])

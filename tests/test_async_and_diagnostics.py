@@ -654,26 +654,28 @@ def test_blender_softbody_colliders_if_available() -> None:
         nedo_sim.unregister()
 
 
+def _evaluated_tree(obj, depsgraph):
+    from mathutils.bvhtree import BVHTree
+
+    evaluated = obj.evaluated_get(depsgraph)
+    mesh = evaluated.data
+    mesh.calc_loop_triangles()
+    return BVHTree.FromPolygons(
+        [evaluated.matrix_world @ vertex.co for vertex in mesh.vertices],
+        [tuple(triangle.vertices) for triangle in mesh.loop_triangles],
+        all_triangles=True,
+    )
+
+
 def test_blender_cloth_collider_faces_if_available() -> None:
     try:
         import bpy
-        from mathutils.bvhtree import BVHTree
     except ImportError:
         print("[Blender] bpy not present; skipping cloth collider face test")
         return
 
     import nedo_sim
     from nedo_sim.bridge import get_session
-
-    def evaluated_tree(obj, depsgraph):
-        evaluated = obj.evaluated_get(depsgraph)
-        mesh = evaluated.data
-        mesh.calc_loop_triangles()
-        return BVHTree.FromPolygons(
-            [evaluated.matrix_world @ vertex.co for vertex in mesh.vertices],
-            [tuple(triangle.vertices) for triangle in mesh.loop_triangles],
-            all_triangles=True,
-        )
 
     nedo_sim.register()
     try:
@@ -696,7 +698,7 @@ def test_blender_cloth_collider_faces_if_available() -> None:
             entry = session.entries[cloth.name]
             assert entry.solver.config.enable_joint_body_dat
             assert not entry.solver.config.enable_self_collision
-            collider = evaluated_tree(sphere, ctx.evaluated_depsgraph_get())
+            collider = _evaluated_tree(sphere, ctx.evaluated_depsgraph_get())
 
             for frame in range(1, 17):
                 if asynchronous:
@@ -712,13 +714,74 @@ def test_blender_cloth_collider_faces_if_available() -> None:
                 else:
                     session.step_frame(ctx)
                 ctx.view_layer.update()
-                overlaps = evaluated_tree(cloth, ctx.evaluated_depsgraph_get()).overlap(collider)
+                overlaps = _evaluated_tree(cloth, ctx.evaluated_depsgraph_get()).overlap(collider)
                 assert not overlaps, (backend, frame, len(overlaps))
 
             assert entry.state.positions[:, 1].min() < 0.25, "Cloth did not drape around the sphere"
             pairs = entry.state.joint_body_dat.cloth_snapshot.contacts
             assert len(pairs.vertex_ids) == len(pairs.edge_a) == 0
             print(f"[Blender] {backend}: default cloth-collider DAT prevents sphere intersections")
+    finally:
+        nedo_sim.unregister()
+
+
+def test_blender_animated_collider_carries_layers_if_available() -> None:
+    try:
+        import bpy
+    except ImportError:
+        return
+
+    import nedo_sim
+    from nedo_sim.bridge import get_session
+
+    nedo_sim.register()
+    try:
+        for backend in ("AUTO", "NUMPY"):
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            ctx = bpy.context
+            scene = ctx.scene
+            scene.nedo_scene.backend = backend
+            scene.nedo_scene.enable_self_collision = True
+            scene.nedo_scene.gravity = 0.0
+            bpy.ops.mesh.primitive_plane_add(size=1.0, location=(0, 0, -0.25))
+            collider = ctx.object
+            collider.nedo_obj.role = "COLLIDER"
+            collider.keyframe_insert(data_path="location", frame=1)
+            collider.location.z = 0.25
+            collider.keyframe_insert(data_path="location", frame=2)
+
+            layers = []
+            for z in (0.0, 0.125):
+                bpy.ops.mesh.primitive_grid_add(x_subdivisions=4, y_subdivisions=4, size=0.4, location=(0, 0, z))
+                ctx.object.nedo_obj.role = "CLOTH"
+                layers.append(ctx.object)
+
+            scene.frame_set(1)
+            session = get_session()
+            assert session.initialize(scene) == 2
+            scene.frame_set(2)
+            if backend == "AUTO":
+                assert session.begin_frame_async(ctx)
+                deadline = time.monotonic() + 30
+                while True:
+                    status, _ = session.poll_frame_async(ctx)
+                    if status == "FRAME_DONE":
+                        break
+                    assert status in ("RUNNING", "SUBSTEP_DONE"), status
+                    assert time.monotonic() < deadline
+                    time.sleep(0.001)
+            else:
+                session.step_frame(ctx)
+            depsgraph = ctx.evaluated_depsgraph_get()
+            world_z = []
+            for layer in layers:
+                evaluated = layer.evaluated_get(depsgraph)
+                world_z.append([(evaluated.matrix_world @ v.co).z for v in evaluated.data.vertices])
+            assert min(world_z[0]) > 0.25, (backend, world_z[0])
+            assert min(world_z[1]) > 0.25, (backend, world_z[1])
+            assert np.mean(world_z[1]) > np.mean(world_z[0])
+            assert not _evaluated_tree(layers[0], depsgraph).overlap(_evaluated_tree(layers[1], depsgraph)), backend
+            print(f"[Blender] {backend}: animated collider carries both layers and preserves their order")
     finally:
         nedo_sim.unregister()
 
@@ -1085,6 +1148,23 @@ def test_bvh_exact_contact_parity() -> None:
     assert ee_bvh == ee_ref, f"BVH EE mismatch: missing={len(ee_ref - ee_bvh)}, extra={len(ee_bvh - ee_ref)}"
     print(f"[BVH] Exact AABB oracle parity OK (VT={len(vt_bvh)}, EE={len(ee_bvh)}, diff=0)")
 
+    if native.supports_surface_contacts:
+        nv, nf = len(v_layer), len(f_layer)
+        ne = int(np.searchsorted(m.edges[:, 0], nv))
+        for include_self in (False, True):
+            pairs = native.detect_self_contacts(
+                verts, m.faces, m.edges, m.vt_filter, m.ee_filter, radius,
+                surface_split=(nv, nf, ne, include_self),
+            )
+            expected_vt = {
+                (v, f) for v, f in vt_ref
+                if (v < nv) != (f < nf) or (include_self and v < nv and f < nf)
+            }
+            expected_ee = {(a, b) for a, b in ee_ref if a < ne and (include_self or b >= ne)}
+            assert set(zip(pairs.vertex_ids.tolist(), pairs.face_ids.tolist())) == expected_vt
+            assert set(zip(pairs.edge_a.tolist(), pairs.edge_b.tolist())) == expected_ee
+        print("[BVH] Surface-split contact parity OK (include_self=False/True, diff=0)")
+
 
 def test_multilayer_zero_interpenetration_if_available() -> None:
     try:
@@ -1150,6 +1230,7 @@ if __name__ == "__main__":
     test_blender_baked_tearing_if_available()
     test_blender_softbody_colliders_if_available()
     test_blender_cloth_collider_faces_if_available()
+    test_blender_animated_collider_carries_layers_if_available()
     test_blender_joint_body_live_changes_if_available()
     test_blender_point_contacts_keep_first_collider_motion_if_available()
     test_blender_collider_bvh_refreshes_after_diagonal_change_if_available()

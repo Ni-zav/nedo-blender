@@ -742,9 +742,14 @@ class SimulationSession:
             ]
             group = self._coupled_group
             scene_cfg = plan.scene_cfg
+            body_mesh = (
+                self.colliders.combined_mesh_substep(prev_alpha, alpha)
+                if all(entry.solver.config.enable_joint_body_dat for entry, _ in items)
+                else None
+            )
 
             def _run_coupled() -> None:
-                group.step(states, controls, scene_cfg)
+                group.step(states, controls, scene_cfg, body_mesh=body_mesh)
 
             self.async_status = f"Substep {s + 1}/{plan.substeps}"
             self._inflight_future = self._get_executor().submit(_run_coupled)
@@ -856,13 +861,16 @@ class SimulationSession:
         if use_coupled:
             scene_cfg = active_items[0][0].solver.config
             states = [entry.state for entry, _ in active_items]
+            use_body_dat = all(entry.solver.config.enable_joint_body_dat for entry, _ in active_items)
             for s in range(substeps):
+                prev_alpha = s * inv_substeps
                 alpha = (s + 1) * inv_substeps
                 controls = [
                     self._build_substep_control(entry, obj, colliders, depsgraph, alpha, inv_substeps, None)
                     for entry, obj in active_items
                 ]
-                self._coupled_group.step(states, controls, scene_cfg)
+                body_mesh = self.colliders.combined_mesh_substep(prev_alpha, alpha) if use_body_dat else None
+                self._coupled_group.step(states, controls, scene_cfg, body_mesh=body_mesh)
         else:
             for entry, obj in active_items:
                 for s in range(substeps):

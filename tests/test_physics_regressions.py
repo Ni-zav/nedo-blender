@@ -538,11 +538,22 @@ def test_joint_body_dat_preserves_swept_cloth_layers() -> None:
                 solver.step(state, SimControl(
                     body_mesh_prev_verts=body_start, body_mesh_verts=body_end, body_mesh_faces=body_faces,
                 ))
-                lower = state.positions[:count, 1] * direction
-                upper = state.positions[count:, 1] * direction
-                assert lower.min() > 0.25 and upper.min() > lower.max(), (
-                    solver.backend_name, direction, top_height, lower, upper,
+                layers = [
+                    NedoSolver(build_cloth_model(vertices, faces, filter_rings=1), net, cfg)
+                    for vertices in (rest[:count], rest[count:])
+                ]
+                states = [layer.create_state() for layer in layers]
+                group = CoupledSolverGroup(layers)
+                group.step(
+                    states, [SimControl(), SimControl()], cfg,
+                    body_mesh=(body_start, body_end, body_faces),
                 )
+                for result in (state.positions, np.concatenate([st.positions for st in states])):
+                    lower = result[:count, 1] * direction
+                    upper = result[count:, 1] * direction
+                    assert lower.min() > 0.25 and upper.min() > lower.max(), (
+                        solver.backend_name, direction, top_height, lower, upper,
+                    )
     print("[DAT] Fast collider sweeps preserve cloth order and a positive gap")
 
 

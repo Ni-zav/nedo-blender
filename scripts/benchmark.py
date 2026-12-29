@@ -143,10 +143,14 @@ def run_case(
         solver._native.last_overflow_events = 0
 
     times_ms: list[float] = []
+    max_edge_ratio = float(state.max_edge_ratio)
+    all_finite = bool(np.isfinite(state.positions).all() and np.isfinite(state.velocity).all())
     for _ in range(steps):
         t0 = time.perf_counter()
         solver.step(state, ctrl)
         times_ms.append((time.perf_counter() - t0) * 1000.0)
+        max_edge_ratio = max(max_edge_ratio, float(state.max_edge_ratio))
+        all_finite &= bool(np.isfinite(state.positions).all() and np.isfinite(state.velocity).all())
 
     arr = np.array(times_ms, dtype=np.float64)
     vt_cnt = len(state.collision_snapshot.contacts.vertex_ids) if state.collision_snapshot else 0
@@ -175,8 +179,8 @@ def run_case(
         "vt_candidates": vt_cnt,
         "ee_candidates": ee_cnt,
         "overflow_events": overflows,
-        "max_edge_ratio": round(float(state.max_edge_ratio), 4),
-        "all_finite": bool(np.all(np.isfinite(state.positions))),
+        "max_edge_ratio": round(max_edge_ratio, 4),
+        "all_finite": all_finite,
         "peak_rss_mb": round(_peak_rss_mb(), 1),
     }
 
