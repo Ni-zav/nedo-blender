@@ -1126,7 +1126,7 @@ class JointBodyDAT:
         edge_lo = edges.min(axis=1) if len(edges) else np.empty((0, 3), dtype=np.float32)
         edge_hi = edges.max(axis=1) if len(edges) else np.empty((0, 3), dtype=np.float32)
         radius = np.float32(self.query_radius)
-        r2 = np.float32(self.query_radius * self.query_radius)
+        r2 = radius * radius
 
         def filter_euclidean(
             a_lo: np.ndarray, a_hi: np.ndarray, b_lo: np.ndarray, b_hi: np.ndarray,

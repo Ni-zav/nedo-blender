@@ -78,12 +78,15 @@ def create_encoder(device, net, graph, native):
         if graph.num_vertices < 8192 and native is not None:
             return None
         if sys.platform == "darwin":
-            if native is None or not hasattr(native.lib, "metal_create"):
+            if native is None or not hasattr(native.lib, "metal_create") or (net.width, net.depth) != (96, 1):
                 return None
             device = "METAL"
         else:
             from importlib.util import find_spec
             if find_spec("torch") is None:
+                return None
+            import torch
+            if not torch.cuda.is_available():
                 return None
             device = "CUDA"
     if device == "METAL":

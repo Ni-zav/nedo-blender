@@ -550,6 +550,24 @@ def test_joint_body_dat_numpy_matches_native_euclidean_cutoff() -> None:
             zip(nat_close.edge_a.tolist(), nat_close.edge_b.tolist())
         )
         assert len(np_close.vertex_ids) > 0 and len(np_close.edge_a) > 0
+
+        # Exact float32 boundary cutoff (0.007^2 differs between float64->float32 and float32*float32)
+        body_exact = cloth_verts.copy()
+        body_exact[:, 1] += np.float32(0.007)
+        jdat_exact = JointBodyDAT(
+            model.rest, model.faces, model.edges, model.vt_filter, model.ee_filter,
+            body_exact, body_faces, query_radius=0.007, enable_self_collision=False,
+        )
+        comb_exact = np.concatenate([cloth_verts, body_exact], axis=0)
+        np_exact = jdat_exact.detect(comb_exact, native=None).contacts
+        nat_exact = jdat_exact.detect(comb_exact, native=native).contacts
+        assert len(np_exact.vertex_ids) > 0 and len(np_exact.edge_a) > 0
+        assert set(zip(np_exact.vertex_ids.tolist(), np_exact.face_ids.tolist())) == set(
+            zip(nat_exact.vertex_ids.tolist(), nat_exact.face_ids.tolist())
+        )
+        assert set(zip(np_exact.edge_a.tolist(), np_exact.edge_b.tolist())) == set(
+            zip(nat_exact.edge_a.tolist(), nat_exact.edge_b.tolist())
+        )
     print("[DAT] NumPy cross-contact detection matches native squared Euclidean AABB cutoff")
 
 

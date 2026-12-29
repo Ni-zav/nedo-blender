@@ -120,3 +120,24 @@ def test_auto_rechecks_sustained_slowdown(monkeypatch, native):
     for _ in range(8):
         solver._forward(None, None, native)
     assert solver._encoder is None and not solver.device_warning
+
+
+def test_auto_ignores_cpu_only_torch_without_warning(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    fake_torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False))
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setattr("importlib.util.find_spec", lambda name: object() if name == "torch" else None)
+
+    solver = make_solver()
+    grad = np.arange(9, dtype="f").reshape(3, 3)
+    history = solver.network.initial_history(3)
+
+    solver._forward(grad, history, None)
+    assert solver._encoder is None and not solver.device_warning
+
+    solver.config.inference_device = "CUDA"
+    solver._forward(grad, history, None)
+    assert solver._encoder is None and "No CUDA device" in solver.device_warning
