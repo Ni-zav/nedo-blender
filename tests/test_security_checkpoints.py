@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from nedo_sim.core.weights import BUNDLED_WEIGHTS_SHA256, load_weights, sha256_file
+from nedo_sim.core.weights import BUNDLED_CHECKSUMS, BUNDLED_WEIGHTS_SHA256, load_weights, sha256_file
 from convert_weights import UnsafeCheckpointError, load_pt_checkpoint_safe
 
 
@@ -28,10 +28,11 @@ def _make_fake_pt(path: Path, pkl_bytes: bytes, storages: dict[str, bytes] | Non
 
 
 def test_bundled_weights_integrity() -> None:
-    weights, cfg = load_weights(verify_bundled_checksum=True)
-    assert cfg["width"] == 96 and cfg["depth"] == 1
-    assert len(weights) == 24
-    print("[SEC] Bundled weights SHA-256 verified OK")
+    for checkpoint in sorted(BUNDLED_CHECKSUMS):
+        weights, cfg = load_weights(checkpoint=checkpoint, verify_bundled_checksum=True)
+        assert cfg["width"] == 96 and cfg["depth"] == 1
+        assert len(weights) == 24
+    print(f"[SEC] All {len(BUNDLED_CHECKSUMS)} bundled weights SHA-256 verified OK")
 
 
 def test_runtime_rejects_pt_files() -> None:
@@ -203,8 +204,12 @@ def test_numpy_release_zip_requires_no_native_wheel() -> None:
             manifest = tomllib.loads(bundle.read("blender_manifest.toml").decode())
             assert "platforms" not in manifest
             assert "wheels" not in manifest
-            assert not any(name.endswith(".whl") for name in bundle.namelist())
-    print("[SEC] NumPy package includes no platform or wheel restrictions")
+            names = set(bundle.namelist())
+            assert not any(name.endswith(".whl") for name in names)
+            for checkpoint in BUNDLED_CHECKSUMS:
+                expected = f"weights/nedo_{checkpoint.replace('-', '_')}.npz"
+                assert expected in names, f"Missing bundled checkpoint {expected} in ZIP"
+    print("[SEC] NumPy package includes all bundled checkpoints and no platform/wheel restrictions")
 
 
 if __name__ == "__main__":
