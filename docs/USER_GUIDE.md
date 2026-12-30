@@ -62,6 +62,7 @@ Click **`▸ Advanced`** to unlock full solver control:
 ### 5. Neural Solver & Engine
 - **Solver Iterations**: Number of NeDO neural iterations per substep (`5–8` for fast cloth, `10–20` for stiff/volumetric precision).
 - **Initialization**: `Adaptive` (NeDO default), `Inertial`, or `Gravity`.
+- **Scale Scope**: `Global` (default) shares one gradient normalization and 3-channel step-size controller across the entire mesh. `Per-Component` normalizes and scales each disconnected mesh island independently so high forces on one island do not shrink or inflate updates on unrelated islands within the same object (supported on NumPy, Native C99, Metal, and CUDA).
 - **Gradient Clip**: Limits each vertex gradient to this multiple of the object's median gradient before the neural optimizer. `0` (default) turns it off. Try `300` when a fast collider leaves cloth over-stretched; it acts in most iterations on a draped garment, so compare the result with the clip off.
 - **Auto** keeps meshes below 8,192 vertices on native CPU when available. Larger meshes get a one-time comparison of native CPU and GPU inference after warmup. The first step can take longer. Auto checks prediction agreement, chooses the lower median time and switches back to CPU after eight consecutive GPU predictions slower than the CPU baseline. Timings depend on power mode, concurrent workloads and mesh topology.
 - **Metal** runs FP32 neural inference on Apple Silicon using the macOS extension wheel. All bundled checkpoints work. Custom networks need width 96 and depth 1.

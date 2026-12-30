@@ -47,15 +47,26 @@ kernel void poolRows(device const float *x, device float *out, constant uint &n,
     for (uint j=row; j<min(n,row+128); ++j) sum += x[j*96+i%96];
     out[i] = sum;
 }
+kernel void poolOrder(device const float *x, device const uint *order,
+                      device const uint *starts, device const uint *ends,
+                      device float *out, uint i [[thread_position_in_grid]]) {
+    uint chunk = i/96, ch = i%96;
+    float sum = 0;
+    for (uint p=starts[chunk]; p<ends[chunk]; ++p) sum += x[order[p]*96+ch];
+    out[i] = sum;
+}
 );
 
 @interface NedoMetal : NSObject {
 @public
     int n;
+    int num_chunks;
+    BOOL use_order;
     id<MTLCommandQueue> queue;
     NSDictionary *pipelines;
     NSArray<id<MTLBuffer>> *params;
     id<MTLBuffer> input, hidden, norm, scratch, expanded, output, pooled;
+    id<MTLBuffer> pool_order, pool_starts, pool_ends;
     NSMutableDictionary *products;
 }
 @end
@@ -66,12 +77,14 @@ static void destroy_metal(PyObject *capsule) {
     CFRelease(PyCapsule_GetPointer(capsule, "nedo.metal"));
 }
 
-static PyObject *make_context(int n, KernelBuffer *buffers) {
+static PyObject *make_context(int n, KernelBuffer *buffers, int num_chunks, const KernelBuffer *order_bufs) {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     if (!device || !MPSSupportsMTLDevice(device))
         return PyErr_Format(PyExc_RuntimeError, "No Metal Performance Shaders device");
     NedoMetal *ctx = [NedoMetal new];
     ctx->n = n;
+    ctx->use_order = (order_bufs != NULL);
+    ctx->num_chunks = order_bufs ? num_chunks : (n + 127) / 128;
     ctx->queue = [device newCommandQueue];
     ctx->products = [NSMutableDictionary new];
     NSError *error = nil;
@@ -88,7 +101,7 @@ static PyObject *make_context(int n, KernelBuffer *buffers) {
     id<MTLLibrary> lib = [device newLibraryWithSource:source options:options error:&error];
     if (!lib) return PyErr_Format(PyExc_RuntimeError, "%s", error.localizedDescription.UTF8String);
     NSMutableDictionary *kernels = [NSMutableDictionary new];
-    for (NSString *name in @[@"activate", @"normalizeRow", @"gatherMean", @"direction", @"poolRows"]) {
+    for (NSString *name in @[@"activate", @"normalizeRow", @"gatherMean", @"direction", @"poolRows", @"poolOrder"]) {
         id<MTLComputePipelineState> ps = [device newComputePipelineStateWithFunction:
             [lib newFunctionWithName:name] error:&error];
         if (!ps || ps.threadExecutionWidth != 32)
@@ -104,10 +117,19 @@ static PyObject *make_context(int n, KernelBuffer *buffers) {
         [params addObject:p];
     }
     ctx->params = params;
+    if (order_bufs) {
+        ctx->pool_order = [device newBufferWithBytes:order_bufs[0].data length:(size_t)n*sizeof(int32_t)
+                                             options:MTLResourceStorageModeShared];
+        ctx->pool_starts = [device newBufferWithBytes:order_bufs[1].data length:(size_t)num_chunks*sizeof(int32_t)
+                                              options:MTLResourceStorageModeShared];
+        ctx->pool_ends = [device newBufferWithBytes:order_bufs[2].data length:(size_t)num_chunks*sizeof(int32_t)
+                                            options:MTLResourceStorageModeShared];
+        if (!ctx->pool_order || !ctx->pool_starts || !ctx->pool_ends) return PyErr_NoMemory();
+    }
     size_t rows = (size_t)n * sizeof(float);
     ctx->input = [device newBufferWithLength:rows*9 options:MTLResourceStorageModeShared];
     ctx->output = [device newBufferWithLength:rows*3 options:MTLResourceStorageModeShared];
-    ctx->pooled = [device newBufferWithLength:((n+127)/128)*96ul*4 options:MTLResourceStorageModeShared];
+    ctx->pooled = [device newBufferWithLength:(size_t)ctx->num_chunks*96ul*4 options:MTLResourceStorageModeShared];
     ctx->hidden = [device newBufferWithLength:rows*96 options:MTLResourceStorageModePrivate];
     ctx->norm = [device newBufferWithLength:rows*96 options:MTLResourceStorageModePrivate];
     ctx->scratch = [device newBufferWithLength:rows*96 options:MTLResourceStorageModePrivate];
@@ -122,14 +144,21 @@ static PyObject *make_context(int n, KernelBuffer *buffers) {
 static PyObject *metal_create(PyObject *self, PyObject *args) {
     int n;
     PyObject *arrays;
-    if (!PyArg_ParseTuple(args, "iO!", &n, &PyTuple_Type, &arrays)) return NULL;
+    PyObject *order_obj = Py_None, *starts_obj = Py_None, *ends_obj = Py_None;
+    if (!PyArg_ParseTuple(args, "iO!|OOO:metal_create", &n, &PyTuple_Type, &arrays,
+                          &order_obj, &starts_obj, &ends_obj)) return NULL;
     if (n < 1 || n > 1000000 || PyTuple_Size(arrays) != 22)
         return PyErr_Format(PyExc_ValueError, "Invalid Metal network dimensions");
+    bool has_order = (order_obj != Py_None || starts_obj != Py_None || ends_obj != Py_None);
+    if (has_order && (order_obj == Py_None || starts_obj == Py_None || ends_obj == Py_None))
+        return PyErr_Format(PyExc_ValueError, "Invalid Metal component pooling arguments");
     const int w=96;
     const int sizes[] = {9*w,w,w*w,w, w,w,w*w,w,w,w,4*w*w,4*w,4*w*w,w,
                          w,w,w*w,w,3*w,3,n,n+1};
     KernelBuffer buffers[22] = {0};
+    KernelBuffer order_bufs[3] = {0};
     PyObject *result = NULL;
+    int num_chunks = 0;
     for (int i=0; i<22; ++i)
         if (!read_buffer(&buffers[i], PyTuple_GetItem(arrays,i), i<20?'f':'i',
                          sizes[i], false, false, "Metal parameters")) goto done;
@@ -137,15 +166,30 @@ static PyObject *metal_create(PyObject *self, PyObject *args) {
     if (rows[0] || rows[n] < n || rows[n] > buffers[20].view.len/4) goto invalid;
     for (int i=0; i<n; ++i) if (rows[i]>=rows[i+1]) goto invalid;
     for (int i=0; i<rows[n]; ++i) if ((unsigned)neighbors[i]>=(unsigned)n) goto invalid;
+    if (has_order) {
+        if (!read_buffer(&order_bufs[0], order_obj, 'i', (size_t)n, false, false, "Metal pool order") ||
+            !read_buffer(&order_bufs[1], starts_obj, 'i', 1, false, false, "Metal pool starts") ||
+            !read_buffer(&order_bufs[2], ends_obj, 'i', 1, false, false, "Metal pool ends")) goto done;
+        size_t len_s = (size_t)order_bufs[1].view.len / sizeof(int32_t);
+        size_t len_e = (size_t)order_bufs[2].view.len / sizeof(int32_t);
+        if (len_s == 0 || len_s != len_e || len_s > (size_t)n) goto invalid;
+        num_chunks = (int)len_s;
+        const int32_t *ord = order_bufs[0].data;
+        const int32_t *st = order_bufs[1].data;
+        const int32_t *en = order_bufs[2].data;
+        for (int i=0; i<n; ++i) if ((unsigned)ord[i] >= (unsigned)n) goto invalid;
+        for (int k=0; k<num_chunks; ++k) if (st[k] < 0 || en[k] < st[k] || en[k] > n) goto invalid;
+    }
     @autoreleasepool {
-        @try { result = make_context(n, buffers); }
+        @try { result = make_context(n, buffers, num_chunks, has_order ? order_bufs : NULL); }
         @catch (NSException *exc) { PyErr_SetString(PyExc_RuntimeError, exc.reason.UTF8String); }
     }
     goto done;
 invalid:
     PyErr_SetString(PyExc_ValueError, "Invalid Metal adjacency");
 done:
-    release_buffers(buffers,22);
+    release_buffers(order_bufs, 3);
+    release_buffers(buffers, 22);
     return result;
 }
 
@@ -190,7 +234,12 @@ static NSString *encode_network(NedoMetal *ctx, KernelBuffer *io) {
     linear(ctx->norm,96,10,384,ctx->expanded,2,NO);
     linear(ctx->expanded,384,12,96,ctx->hidden,0,YES);
     kernel(@"normalizeRow", n*32, @[ctx->hidden,p[14],p[15],ctx->norm], -1);
-    kernel(@"poolRows", ((n+127)/128)*96, @[ctx->norm,ctx->pooled], n);
+    if (ctx->use_order) {
+        kernel(@"poolOrder", ctx->num_chunks*96,
+               @[ctx->norm, ctx->pool_order, ctx->pool_starts, ctx->pool_ends, ctx->pooled], -1);
+    } else {
+        kernel(@"poolRows", ((n+127)/128)*96, @[ctx->norm,ctx->pooled], n);
+    }
     linear(ctx->norm,96,16,96,ctx->scratch,1,NO);
     kernel(@"direction", n*32, @[ctx->scratch,p[18],p[19],ctx->output], -1);
     [cmd commit];
@@ -209,9 +258,9 @@ static PyObject *metal_forward(PyObject *self, PyObject *args) {
     if (!ctx) return NULL;
     KernelBuffer io[3] = {0};
     int n = ctx->n;
-    if (read_buffer(io,x,'f',n*9,false,false,"features") &&
-        read_buffer(io+1,out,'f',n*3,true,false,"direction") &&
-        read_buffer(io+2,pool,'f',((n+127)/128)*96,true,false,"pool")) {
+    if (read_buffer(io,x,'f',(size_t)n*9,false,false,"features") &&
+        read_buffer(io+1,out,'f',(size_t)n*3,true,false,"direction") &&
+        read_buffer(io+2,pool,'f',(size_t)ctx->num_chunks*96,true,false,"pool")) {
         @autoreleasepool {
             NSString *failure = nil;
             Py_BEGIN_ALLOW_THREADS

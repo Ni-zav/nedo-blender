@@ -327,9 +327,79 @@ def test_extended_features_fd_and_parity() -> None:
     )
 
 
+def test_per_component_scaling_parity() -> None:
+    native = get_native_backend()
+    assert native is not None and native.supports_component_scaling, "Native component scaling not available!"
+    rng = np.random.default_rng(2026)
+
+    # Three disconnected cloth patches with different vertex counts
+    v1, f1 = make_grid(4, 4, size=0.3)
+    v2, f2 = make_grid(6, 5, size=0.5)
+    v3, f3 = make_grid(3, 3, size=0.2)
+    v2[:, 0] += 1.0
+    v3[:, 0] -= 1.0
+    verts = np.concatenate([v1, v2, v3], axis=0)
+    faces = np.concatenate([f1, f2 + len(v1), f3 + len(v1) + len(v2)], axis=0)
+    model = build_cloth_model(verts, faces, filter_rings=1)
+    graph = MeshGraph.build(model.edges, len(verts), split_components=True)
+    assert graph.num_components == 3
+    assert graph.component_lengths.tolist() == [len(v1), len(v2), len(v3)]
+
+    weights, cfg = load_weights()
+    net = LearnedOptimizer(weights, cfg)
+    pinned = np.zeros(len(verts), dtype=bool)
+    pinned[[0, len(v1), len(v1) + len(v2)]] = True
+
+    hist_np = net.initial_history(len(verts), components=3)
+    hist_c = net.initial_history(len(verts), components=3)
+    for step in range(3):
+        grad = rng.normal(0.0, 1.0, (len(verts), 3)).astype(np.float32)
+        grad[:len(v1)] *= 50.0
+        grad[len(v1) + len(v2):] *= 0.05
+        u_np, hist_np = net.forward(grad, hist_np, pinned, graph)
+        u_c, hist_c = native.network_forward(net, grad, hist_c, pinned, graph)
+        diff_u = float(np.max(np.abs(u_np - u_c)))
+        diff_ls = float(np.max(np.abs(hist_np.log_scale - hist_c.log_scale)))
+        assert diff_u < 1e-5 and diff_ls < 1e-5, f"Step {step} comp parity mismatch: {diff_u}, {diff_ls}"
+
+        # Also check direct C network_features with component_ids
+        f_np, r_np = net.node_features(
+            grad, hist_np, pinned, component_ids=graph.component_ids, num_components=graph.num_components
+        )
+        f_c = np.empty_like(f_np)
+        r_c = np.empty_like(r_np)
+        native.lib.network_features(
+            len(verts),
+            (grad, hist_np.last_gradient, hist_np.last_update, hist_np.log_scale,
+             np.ascontiguousarray(pinned, dtype=np.uint8), r_c, f_c),
+            graph.num_components,
+            graph.component_ids,
+        )
+        assert float(np.max(np.abs(f_np - f_c))) < 1e-5
+        assert float(np.max(np.abs(r_np - r_c))) == 0.0
+
+    # Heap path (> 64 components): 70 disconnected triangles
+    n_tri = 70
+    tri_edges = np.concatenate([
+        np.array([[3 * i, 3 * i + 1], [3 * i + 1, 3 * i + 2], [3 * i + 2, 3 * i]], dtype=np.int32)
+        for i in range(n_tri)
+    ])
+    g70 = MeshGraph.build(tri_edges, n_tri * 3, split_components=True)
+    assert g70.num_components == n_tri
+    h70 = net.initial_history(n_tri * 3, components=n_tri)
+    p70 = np.zeros(n_tri * 3, dtype=bool)
+    grad70 = rng.normal(0.0, 1.0, (n_tri * 3, 3)).astype(np.float32)
+    u70_np, h70_np = net.forward(grad70, h70, p70, g70)
+    u70_c, h70_c = native.network_forward(net, grad70, h70, p70, g70)
+    assert float(np.max(np.abs(u70_np - u70_c))) < 1e-5
+    assert float(np.max(np.abs(h70_np.log_scale - h70_c.log_scale))) < 1e-5
+    print("[Parity] Per-component scaling C vs NumPy OK (C=3 & C=70)")
+
+
 if __name__ == "__main__":
     test_finite_difference_gradients()
     test_native_vs_numpy_parity()
     test_extended_features_fd_and_parity()
+    test_per_component_scaling_parity()
     test_simulation_and_benchmark()
     print("\nALL CORE VERIFICATION TESTS PASSED!")

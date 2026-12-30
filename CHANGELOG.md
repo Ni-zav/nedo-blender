@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+- Add **Per-Component Scaling** (`scale_scope = "component"`, ported from upstream `zhojyu/nedo` `a76da7a`) to decouple disconnected mesh islands across Pure NumPy, Native C99, Apple Metal, and PyTorch CUDA, exposed under **Advanced → Neural Solver & Engine → Scale Scope**.
+- Add verified v1.7.0 Apple M4 Metal and Windows RTX 3060 CUDA benchmark tables to `README.md` and `docs/BENCHMARKS.md`.
+- Upgrade GitHub Actions workflows (`checkout`, `setup-python`, `upload-artifact`, `download-artifact`) to Node 24 releases.
+
 ## [1.7.0] — GPU inference and model selection
 
 - Add native Metal inference on Apple Silicon and optional PyTorch CUDA inference on NVIDIA GPUs.

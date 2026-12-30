@@ -50,30 +50,77 @@ static bool valid_count(int value)
     return false;
 }
 
-static PyObject *py_network_features(PyObject *self, PyObject *args)
+static int32_t *copy_component_ids(PyObject *comp_obj, int n, int num_components)
 {
-    int n;
-    PyObject *arrays;
-    if (!PyArg_ParseTuple(args, "iO!", &n, &PyTuple_Type, &arrays)) return NULL;
-    if (n <= 0 || n > INT_MAX / 16 || PyTuple_Size(arrays) != 7)
-        return PyErr_Format(PyExc_ValueError, "Invalid feature dimensions");
-    KernelBuffer io[7] = {0};
-    const int sizes[] = {3*n, 3*n, 3*n, 3, n, 3*n, 9*n};
-    for (int i=0; i<7; ++i) {
-        if (!read_buffer(&io[i], PyTuple_GetItem(arrays, i), i == 4 ? 'B' : 'f',
-                         sizes[i], i >= 5, false, "feature buffer")) {
-            release_buffers(io, 7);
+    KernelBuffer comp_buf = {0};
+    int32_t *comp_ids = NULL;
+    if (!read_buffer(&comp_buf, comp_obj, 'i', (size_t)n, false, false, "component_ids")) {
+        release_buffers(&comp_buf, 1);
+        return NULL;
+    }
+    const size_t bytes = (size_t)n * sizeof(*comp_ids);
+    comp_ids = PyMem_Malloc(bytes);
+    if (!comp_ids) {
+        release_buffers(&comp_buf, 1);
+        PyErr_NoMemory();
+        return NULL;
+    }
+    memcpy(comp_ids, comp_buf.data, bytes);
+    release_buffers(&comp_buf, 1);
+    for (int i = 0; i < n; ++i) {
+        if (comp_ids[i] < 0 || comp_ids[i] >= num_components) {
+            PyMem_Free(comp_ids);
+            PyErr_SetString(PyExc_ValueError, "Invalid NeDO component id");
             return NULL;
         }
     }
+    return comp_ids;
+}
+
+static PyObject *py_network_features(PyObject *self, PyObject *args)
+{
+    int n, num_components = 1;
+    PyObject *arrays, *comp_obj = Py_None;
+    if (!PyArg_ParseTuple(args, "iO!|iO:network_features", &n, &PyTuple_Type, &arrays,
+                          &num_components, &comp_obj)) return NULL;
+    if (n <= 0 || n > INT_MAX / 16 || num_components < 1 || num_components > INT_MAX / 16 ||
+        PyTuple_Size(arrays) != 7)
+        return PyErr_Format(PyExc_ValueError, "Invalid feature dimensions");
+    if (num_components > 1 && comp_obj == Py_None)
+        return PyErr_Format(PyExc_ValueError, "component_ids required when num_components > 1");
+    KernelBuffer io[7] = {0};
+    const size_t sizes[] = {
+        3u * n, 3u * n, 3u * n, 3u * num_components, (size_t)n, 3u * n, 9u * n
+    };
+    int32_t *comp_ids = NULL;
+    PyObject *result = NULL;
+    for (int i = 0; i < 7; ++i) {
+        if (!read_buffer(&io[i], PyTuple_GetItem(arrays, i), i == 4 ? 'B' : 'f',
+                         sizes[i], i >= 5, false, "feature buffer")) goto done;
+    }
+    if (num_components > 1) {
+        comp_ids = copy_component_ids(comp_obj, n, num_components);
+        if (!comp_ids) goto done;
+    }
+    int status;
     Py_BEGIN_ALLOW_THREADS
     NEDO_LOCK(g_nn_lock);
-    network_features(n, io[0].data, io[1].data, io[2].data, io[3].data,
-                     io[4].data, io[5].data, io[6].data);
+    status = network_features_comp(
+        n, num_components, comp_ids,
+        io[0].data, io[1].data, io[2].data, io[3].data,
+        io[4].data, io[5].data, io[6].data
+    );
     NEDO_UNLOCK(g_nn_lock);
     Py_END_ALLOW_THREADS
+    if (status != 0) {
+        PyErr_SetString(PyExc_RuntimeError, "NeDO network feature extraction failed");
+        goto done;
+    }
+    result = Py_NewRef(Py_None);
+done:
+    PyMem_Free(comp_ids);
     release_buffers(io, 7);
-    Py_RETURN_NONE;
+    return result;
 }
 
 static PyObject *py_backend_info(PyObject *self, PyObject *unused)
@@ -488,14 +535,19 @@ done:
 
 static PyObject *py_network_forward(PyObject *self, PyObject *args)
 {
-    int n, width, depth;
-    PyObject *weights, *inputs;
-    if (!PyArg_ParseTuple(args, "iiiO!O!:network_forward", &n, &width, &depth,
-                         &PyTuple_Type, &weights, &PyTuple_Type, &inputs)) return NULL;
-    if (!valid_count(n)) return NULL;
-    if (n == 0 || width < 1 || width > 512 || depth < 1 || depth > MAX_NETWORK_DEPTH ||
+    int n, width, depth, num_components = 1;
+    PyObject *weights, *inputs, *comp_obj = Py_None;
+    if (!PyArg_ParseTuple(args, "iiiO!O!|iO:network_forward", &n, &width, &depth,
+                         &PyTuple_Type, &weights, &PyTuple_Type, &inputs,
+                         &num_components, &comp_obj)) return NULL;
+    if (!valid_count(n) || !valid_count(num_components)) return NULL;
+    if (n == 0 || num_components < 1 || width < 1 || width > 512 || depth < 1 || depth > MAX_NETWORK_DEPTH ||
         PyTuple_Size(weights) != NETWORK_ARRAY_COUNT || PyTuple_Size(inputs) != NETWORK_IO_COUNT) {
         PyErr_SetString(PyExc_ValueError, "Invalid NeDO network dimensions or argument count");
+        return NULL;
+    }
+    if (num_components > 1 && comp_obj == Py_None) {
+        PyErr_SetString(PyExc_ValueError, "component_ids required when num_components > 1");
         return NULL;
     }
 
@@ -506,7 +558,10 @@ static PyObject *py_network_forward(PyObject *self, PyObject *args)
         w, w,                                  /* output norm */
         w * w, w, 3 * w, 3, w * w, w, 3 * w, 3         /* direction and scale heads */
     };
-    const size_t io_sizes[] = {3u * n, 3u * n, 3u * n, 3, n, 0, n + 1u, 3u * n, 3u * n, 3};
+    const size_t io_sizes[] = {
+        3u * n, 3u * n, 3u * n, 3u * num_components, (size_t)n, 0, n + 1u,
+        3u * n, 3u * n, 3u * num_components
+    };
     const char io_formats[] = {'f', 'f', 'f', 'f', 'B', 'i', 'i', 'f', 'f', 'f'};
     KernelBuffer io[NETWORK_IO_COUNT] = {0};
     KernelBuffer weight_buffers[NETWORK_ARRAY_COUNT - BLOCK_ARRAY_COUNT +
@@ -515,10 +570,15 @@ static PyObject *py_network_forward(PyObject *self, PyObject *args)
     const float *blocks[BLOCK_ARRAY_COUNT][MAX_NETWORK_DEPTH];
     PyObject *result = NULL;
     int32_t *row_ptr = NULL;
+    int32_t *comp_ids = NULL;
     size_t buffer_index = 0;
     for (int index = 0; index < NETWORK_IO_COUNT; ++index) {
         if (!read_buffer(&io[index], PyTuple_GetItem(inputs, index), io_formats[index],
                          io_sizes[index], index >= 7, false, "network input/output")) goto done;
+    }
+    if (num_components > 1) {
+        comp_ids = copy_component_ids(comp_obj, n, num_components);
+        if (!comp_ids) goto done;
     }
     for (int index = 0; index < NETWORK_ARRAY_COUNT; ++index) {
         PyObject *weight = PyTuple_GetItem(weights, index);
@@ -567,7 +627,7 @@ static PyObject *py_network_forward(PyObject *self, PyObject *args)
 
     int status;
     Py_BEGIN_ALLOW_THREADS
-    status = nedo_network_forward_dn(
+    status = nedo_network_forward_comp(
         n, width, depth, io[0].data, io[1].data, io[2].data, io[3].data,
         io[4].data, io[5].data, row_ptr,
         parameters[0], parameters[1], parameters[2], parameters[3],
@@ -575,11 +635,13 @@ static PyObject *py_network_forward(PyObject *self, PyObject *args)
         blocks[5], blocks[6], blocks[7], blocks[8], blocks[9],
         parameters[14], parameters[15], parameters[16], parameters[17], parameters[18],
         parameters[19], parameters[20], parameters[21], parameters[22], parameters[23],
-        io[7].data, io[8].data, io[9].data);
+        io[7].data, io[8].data, io[9].data,
+        num_components, comp_ids);
     Py_END_ALLOW_THREADS
     result = PyLong_FromLong(status);
 
 done:
+    PyMem_Free(comp_ids);
     PyMem_Free(row_ptr);
     release_buffers(weight_buffers, buffer_index);
     release_buffers(io, NETWORK_IO_COUNT);
@@ -619,5 +681,11 @@ static struct PyModuleDef module = {
 
 PyMODINIT_FUNC PyInit__nedo_blender_native(void)
 {
-    return PyModule_Create(&module);
+    PyObject *m = PyModule_Create(&module);
+    if (!m) return NULL;
+    if (PyModule_AddIntConstant(m, "SUPPORTS_COMPONENT_SCALING", 1) < 0) {
+        Py_DECREF(m);
+        return NULL;
+    }
+    return m;
 }

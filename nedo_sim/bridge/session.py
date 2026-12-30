@@ -249,6 +249,7 @@ class SimulationSession:
             gradient_clip=s_props.gradient_clip,
             use_native=(s_props.backend != "NUMPY"),
             inference_device=s_props.backend,
+            scale_scope=s_props.scale_scope,
         )
 
     def has_active_scene(self, scene: bpy.types.Scene) -> bool:

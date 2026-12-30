@@ -40,15 +40,51 @@ def _soft_clip(value: np.ndarray) -> np.ndarray:
 class History:
     last_gradient: np.ndarray  # (N, 3) float32
     last_update: np.ndarray    # (N, 3) float32
-    log_scale: np.ndarray      # (1, 3) float32
+    log_scale: np.ndarray      # (C, 3) float32
 
     @classmethod
-    def zeros(cls, num_vertices: int, initial_scale: float = 1e-4) -> "History":
+    def zeros(cls, num_vertices: int, initial_scale: float = 1e-4, components: int = 1) -> "History":
+        n_comp = max(int(components), 1)
         return cls(
             last_gradient=np.zeros((num_vertices, 3), dtype=np.float32),
             last_update=np.zeros((num_vertices, 3), dtype=np.float32),
-            log_scale=np.full((1, 3), math.log(initial_scale), dtype=np.float32),
+            log_scale=np.full((n_comp, 3), math.log(initial_scale), dtype=np.float32),
         )
+
+
+def _graph_components_csr(
+    neighbors: np.ndarray, row_ptr: np.ndarray, num_vertices: int
+) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    """Find undirected connected components from CSR adjacency without external dependencies."""
+    if num_vertices <= 1:
+        return None, None, None, None
+    nbr = neighbors.tolist()
+    rp = row_ptr.tolist()
+    labels = [-1] * num_vertices
+    cid = 0
+    for start in range(num_vertices):
+        if labels[start] != -1:
+            continue
+        labels[start] = cid
+        stack = [start]
+        while stack:
+            u = stack.pop()
+            for pos in range(rp[u], rp[u + 1]):
+                v = nbr[pos]
+                if 0 <= v < num_vertices and labels[v] == -1:
+                    labels[v] = cid
+                    stack.append(v)
+        cid += 1
+    if cid <= 1:
+        return None, None, None, None
+    comp_ids = np.ascontiguousarray(labels, dtype=np.int32)
+    comp_lengths = np.ascontiguousarray(np.bincount(comp_ids, minlength=cid), dtype=np.int32)
+    comp_order = np.ascontiguousarray(np.argsort(comp_ids, kind="stable"), dtype=np.int32)
+    comp_offsets = np.empty(cid, dtype=np.int32)
+    comp_offsets[0] = 0
+    if cid > 1:
+        np.cumsum(comp_lengths[:-1], out=comp_offsets[1:])
+    return comp_ids, comp_lengths, comp_order, comp_offsets
 
 
 @dataclass(frozen=True)
@@ -59,9 +95,17 @@ class MeshGraph:
     inv_degree: np.ndarray # (N, 1) float32
     dst_indices: np.ndarray # (E_dir,) int32 (for fast vectorized segment sum)
     num_vertices: int
+    component_ids: np.ndarray | None = None      # (N,) int32
+    component_lengths: np.ndarray | None = None  # (C,) int32
+    component_order: np.ndarray | None = None    # (N,) int32 (vertices grouped by component)
+    component_offsets: np.ndarray | None = None  # (C,) int32 (start offset per component in order)
+
+    @property
+    def num_components(self) -> int:
+        return 1 if self.component_lengths is None else int(len(self.component_lengths))
 
     @classmethod
-    def build(cls, edges: np.ndarray, num_vertices: int) -> "MeshGraph":
+    def build(cls, edges: np.ndarray, num_vertices: int, *, split_components: bool = False) -> "MeshGraph":
         """Build undirected graph + self-loops from (E, 2) edge array."""
         edges = np.asarray(edges, dtype=np.int32).reshape(-1, 2)
         loops = np.arange(num_vertices, dtype=np.int32)
@@ -75,12 +119,77 @@ class MeshGraph:
         row_ptr[0] = 0
         np.cumsum(counts, out=row_ptr[1:])
         inv_degree = (1.0 / np.maximum(counts, 1).astype(np.float32))[:, None]
+        if split_components:
+            comp_ids, comp_lengths, comp_order, comp_offsets = _graph_components_csr(
+                neighbors, row_ptr, num_vertices
+            )
+        else:
+            comp_ids = comp_lengths = comp_order = comp_offsets = None
         return cls(
             neighbors=neighbors,
             row_ptr=row_ptr,
             inv_degree=np.ascontiguousarray(inv_degree, dtype=np.float32),
             dst_indices=dst_sorted,
             num_vertices=num_vertices,
+            component_ids=comp_ids,
+            component_lengths=comp_lengths,
+            component_order=comp_order,
+            component_offsets=comp_offsets,
+        )
+
+    def with_components(self) -> "MeshGraph":
+        if self.component_ids is not None:
+            return self
+        comp_ids, comp_lengths, comp_order, comp_offsets = _graph_components_csr(
+            self.neighbors, self.row_ptr, self.num_vertices
+        )
+        if comp_ids is None:
+            return self
+        return MeshGraph(
+            neighbors=self.neighbors,
+            row_ptr=self.row_ptr,
+            inv_degree=self.inv_degree,
+            dst_indices=self.dst_indices,
+            num_vertices=self.num_vertices,
+            component_ids=comp_ids,
+            component_lengths=comp_lengths,
+            component_order=comp_order,
+            component_offsets=comp_offsets,
+        )
+
+    def without_components(self) -> "MeshGraph":
+        if self.component_ids is None:
+            return self
+        return MeshGraph(
+            neighbors=self.neighbors,
+            row_ptr=self.row_ptr,
+            inv_degree=self.inv_degree,
+            dst_indices=self.dst_indices,
+            num_vertices=self.num_vertices,
+        )
+
+    def component_chunks(self, chunk_size: int = 128) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Build deterministic per-component reduction chunks over component_order."""
+        if self.component_ids is None or self.component_lengths is None or self.component_order is None or self.component_offsets is None:
+            raise ValueError("Graph has no component partition")
+        starts: list[int] = []
+        ends: list[int] = []
+        comp_chunk_starts: list[int] = []
+        for off, length in zip(self.component_offsets.tolist(), self.component_lengths.tolist()):
+            comp_chunk_starts.append(len(starts))
+            end = off + length
+            if length <= 0:
+                starts.append(off)
+                ends.append(off)
+            else:
+                for p in range(off, end, chunk_size):
+                    starts.append(p)
+                    ends.append(min(p + chunk_size, end))
+        return (
+            self.component_order,
+            np.ascontiguousarray(starts, dtype=np.int32),
+            np.ascontiguousarray(ends, dtype=np.int32),
+            np.ascontiguousarray(comp_chunk_starts, dtype=np.int32),
         )
 
     def neighbor_mean(self, values: np.ndarray) -> np.ndarray:
@@ -136,8 +245,8 @@ class LearnedOptimizer:
         self.scl_w2 = np.ascontiguousarray(weights["scale_head.2.weight"].T)
         self.scl_b2 = np.ascontiguousarray(weights["scale_head.2.bias"])
 
-    def initial_history(self, num_vertices: int) -> History:
-        return History.zeros(num_vertices, self.initial_scale)
+    def initial_history(self, num_vertices: int, components: int = 1) -> History:
+        return History.zeros(num_vertices, self.initial_scale, components=components)
 
     def forward(
         self,
@@ -147,7 +256,11 @@ class LearnedOptimizer:
         graph: MeshGraph,
     ) -> tuple[np.ndarray, History]:
         """Predict per-vertex displacement update (N, 3) and next History."""
-        features, raw_grad = self.node_features(gradient, history, pinned)
+        comp_ids = graph.component_ids
+        n_comp = graph.num_components
+        features, raw_grad = self.node_features(
+            gradient, history, pinned, component_ids=comp_ids, num_components=n_comp
+        )
 
         # Input encoder
         h = _silu(np.dot(features, self.enc_w0) + self.enc_b0)
@@ -168,26 +281,61 @@ class LearnedOptimizer:
         d = _silu(np.dot(normed, self.dir_w0) + self.dir_b0)
         direction = np.tanh(np.dot(d, self.dir_w2) + self.dir_b2)
 
-        # Global mean-pooled scale controller
-        pooled = normed.mean(axis=0, keepdims=True)
-        return self.finish(raw_grad, history, direction, pooled)
+        # Mean-pooled scale controller (global or per connected component)
+        if comp_ids is not None and n_comp > 1:
+            if graph.component_order is not None and graph.component_offsets is not None:
+                sums = np.add.reduceat(normed[graph.component_order], graph.component_offsets, axis=0)
+            else:
+                sums = np.zeros((n_comp, normed.shape[1]), dtype=np.float32)
+                np.add.at(sums, comp_ids, normed)
+            lengths = np.maximum(graph.component_lengths, 1).astype(np.float32)[:, None]
+            pooled = (sums / lengths).astype(np.float32, copy=False)
+        else:
+            pooled = normed.mean(axis=0, keepdims=True)
+        return self.finish(raw_grad, history, direction, pooled, component_ids=comp_ids)
 
     @staticmethod
-    def node_features(gradient, history, pinned):
+    def node_features(
+        gradient,
+        history,
+        pinned,
+        *,
+        component_ids: np.ndarray | None = None,
+        num_components: int = 1,
+    ):
         mask = pinned[:, None]
         raw_grad = np.where(mask, np.float32(0.0), gradient).astype(np.float32, copy=False)
-
-        # Free RMS (overflow-safe, exact match to nedo.nn.network.free_rms)
-        peak = float(np.max(np.abs(raw_grad))) if raw_grad.size else 0.0
-        denom_peak = peak if peak > 0.0 else 1.0
-        scaled = raw_grad / denom_peak
-        free_count = max(int(np.count_nonzero(~pinned)) * 3, 1)
-        mean_sq = float(np.sum(scaled * scaled)) / free_count
-        grad_rms = max(peak * math.sqrt(max(mean_sq, _TINY_F32)), _TINY_F32)
-
-        update_scale = np.maximum(np.exp(history.log_scale), _TINY_F32)
         last_grad_masked = np.where(mask, np.float32(0.0), history.last_gradient)
         last_upd_masked = np.where(mask, np.float32(0.0), history.last_update)
+
+        if component_ids is not None and num_components > 1:
+            if history.log_scale.shape[0] != num_components:
+                raise ValueError(
+                    f"history.log_scale has {history.log_scale.shape[0]} components, expected {num_components}"
+                )
+            abs_max = np.max(np.abs(raw_grad), axis=-1) if raw_grad.size else np.empty(0, dtype=np.float32)
+            peak = np.zeros(num_components, dtype=np.float32)
+            np.maximum.at(peak, component_ids, abs_max)
+            peak_v = peak[component_ids]
+            denom_peak = np.where(peak_v > 0.0, peak_v, np.float32(1.0))[:, None]
+            scaled = raw_grad / denom_peak
+            row_sq = np.sum(scaled.astype(np.float64) * scaled.astype(np.float64), axis=-1)
+            sq_sum = np.bincount(component_ids, weights=row_sq, minlength=num_components)
+            free_verts = np.bincount(component_ids, weights=(~pinned).astype(np.int64), minlength=num_components)
+            free_count = np.maximum(free_verts * 3, 1)
+            mean_sq = np.maximum(sq_sum / free_count, _TINY_F32)
+            rms = np.maximum(peak * np.sqrt(mean_sq).astype(np.float32), np.float32(_TINY_F32))
+            grad_rms = rms[component_ids, None]
+            update_scale = np.maximum(np.exp(history.log_scale), np.float32(_TINY_F32))[component_ids]
+        else:
+            # Free RMS (overflow-safe, exact match to nedo.nn.network.free_rms)
+            peak = float(np.max(np.abs(raw_grad))) if raw_grad.size else 0.0
+            denom_peak = peak if peak > 0.0 else 1.0
+            scaled = raw_grad / denom_peak
+            free_count = max(int(np.count_nonzero(~pinned)) * 3, 1)
+            mean_sq = float(np.sum(scaled * scaled)) / free_count
+            grad_rms = np.float32(max(peak * math.sqrt(max(mean_sq, _TINY_F32)), _TINY_F32))
+            update_scale = np.maximum(np.exp(history.log_scale), np.float32(_TINY_F32))
 
         features = np.empty((len(raw_grad), 9), dtype=np.float32)
         features[:, 0:3] = _soft_clip(raw_grad / grad_rms)
@@ -196,10 +344,25 @@ class LearnedOptimizer:
 
         return features, raw_grad
 
-    def finish(self, raw_grad, history, direction, pooled):
+    def finish(
+        self,
+        raw_grad,
+        history,
+        direction,
+        pooled,
+        *,
+        component_ids: np.ndarray | None = None,
+    ):
         s = _silu(np.dot(pooled, self.scl_w0) + self.scl_b0)
         controller = 2.0 * np.tanh((np.dot(s, self.scl_w2) + self.scl_b2) * 0.5) - 1.0
 
-        log_scale = np.maximum(history.log_scale + controller, np.float32(MIN_LOG_SCALE))
-        update = np.exp(log_scale) * direction
+        log_scale = np.ascontiguousarray(
+            np.maximum(history.log_scale + controller, np.float32(MIN_LOG_SCALE)),
+            dtype=np.float32,
+        )
+        exp_scale = np.exp(log_scale)
+        if component_ids is not None and len(log_scale) > 1:
+            update = exp_scale[component_ids] * direction
+        else:
+            update = exp_scale * direction
         return update.astype(np.float32, copy=False), History(raw_grad, update, log_scale)

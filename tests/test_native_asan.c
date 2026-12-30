@@ -267,12 +267,147 @@ static void test_surface_contacts_and_network_features(void) {
     printf("[ASan] surface-split contacts & network_features OK\n");
 }
 
+static void test_component_scaling_nn_and_features(void) {
+    /* Verify both stack (C=2) and heap (C=70 > 64) per-component paths, decoupling, and OOB rejection. */
+    const int W = 96;
+    float *enc_w0 = (float *)calloc((size_t)9 * W, sizeof(float));
+    float *enc_b0 = (float *)calloc((size_t)W, sizeof(float));
+    float *enc_w2 = (float *)calloc((size_t)W * W, sizeof(float));
+    float *enc_b2 = (float *)calloc((size_t)W, sizeof(float));
+    float *w_one = (float *)malloc((size_t)W * sizeof(float));
+    float *w_zero = (float *)calloc((size_t)W, sizeof(float));
+    float *proj_w = (float *)calloc((size_t)W * W, sizeof(float));
+    float *mlp_w0 = (float *)calloc((size_t)W * 4 * W, sizeof(float));
+    float *mlp_b0 = (float *)calloc((size_t)4 * W, sizeof(float));
+    float *mlp_w2 = (float *)calloc((size_t)4 * W * W, sizeof(float));
+    float *dir_w2 = (float *)calloc((size_t)W * 3, sizeof(float));
+    float dir_b2[3] = { 0.05f, -0.02f, 0.03f };
+    float *scl_w2 = (float *)calloc((size_t)W * 3, sizeof(float));
+    float scl_b2[3] = { 0.01f, -0.01f, 0.02f };
+    for (int j = 0; j < W; ++j) {
+        w_one[j] = 1.0f;
+        enc_w2[j * W + j] = 0.5f;
+        proj_w[j * W + j] = 0.25f;
+        mlp_w0[j * (4 * W) + j] = 0.1f;
+        mlp_w2[j * W + j] = 0.1f;
+    }
+    for (int j = 0; j < 9; ++j) enc_w0[j * W + j] = 0.25f;
+    dir_w2[0 * 3 + 0] = 0.4f; dir_w2[1 * 3 + 1] = -0.3f; dir_w2[2 * 3 + 2] = 0.2f;
+    scl_w2[0 * 3 + 0] = 0.2f; scl_w2[1 * 3 + 1] = 0.2f; scl_w2[2 * 3 + 2] = 0.2f;
+
+    const float *bn1_w[1] = { w_one };
+    const float *bn1_b[1] = { w_zero };
+    const float *bp_w[1] = { proj_w };
+    const float *bp_b[1] = { w_zero };
+    const float *bn2_w[1] = { w_one };
+    const float *bn2_b[1] = { w_zero };
+    const float *bm0_w[1] = { mlp_w0 };
+    const float *bm0_b[1] = { mlp_b0 };
+    const float *bm2_w[1] = { mlp_w2 };
+    const float *bm2_b[1] = { w_zero };
+
+    /* 1. Two disconnected components: perturbing comp 0 must not alter comp 1 */
+    const int N2 = 16;
+    float g_a[16 * 3], g_b[16 * 3], zeros2[16 * 3] = {0};
+    float ls_in2[2 * 3] = { -9.0f, -9.0f, -9.0f,  -8.5f, -8.5f, -8.5f };
+    uint8_t pin2[16] = {0};
+    pin2[0] = 1;
+    int32_t comp2[16], rp2[17], nb2[16];
+    for (int i = 0; i < N2; ++i) {
+        comp2[i] = i < 8 ? 0 : 1;
+        rp2[i] = i;
+        nb2[i] = i;
+        g_a[i * 3 + 0] = g_b[i * 3 + 0] = 0.1f * (float)(i + 1);
+        g_a[i * 3 + 1] = g_b[i * 3 + 1] = -0.2f * (float)(i + 1);
+        g_a[i * 3 + 2] = g_b[i * 3 + 2] = 0.05f * (float)(i + 1);
+    }
+    rp2[N2] = N2;
+    /* Huge perturbation on component 0 only */
+    for (int i = 1; i < 8; ++i) {
+        g_b[i * 3 + 0] *= 1e4f;
+        g_b[i * 3 + 1] *= -5e3f;
+    }
+    float raw_a[16 * 3], upd_a[16 * 3], ls_a[6];
+    float raw_b[16 * 3], upd_b[16 * 3], ls_b[6];
+    assert(nedo_network_forward_comp(
+        N2, W, 1, g_a, zeros2, zeros2, ls_in2, pin2, nb2, rp2,
+        enc_w0, enc_b0, enc_w2, enc_b2, bn1_w, bn1_b, bp_w, bp_b, bn2_w, bn2_b, bm0_w, bm0_b, bm2_w, bm2_b,
+        w_one, w_zero, proj_w, w_zero, dir_w2, dir_b2, proj_w, w_zero, scl_w2, scl_b2,
+        raw_a, upd_a, ls_a, 2, comp2
+    ) == 0);
+    assert(nedo_network_forward_comp(
+        N2, W, 1, g_b, zeros2, zeros2, ls_in2, pin2, nb2, rp2,
+        enc_w0, enc_b0, enc_w2, enc_b2, bn1_w, bn1_b, bp_w, bp_b, bn2_w, bn2_b, bm0_w, bm0_b, bm2_w, bm2_b,
+        w_one, w_zero, proj_w, w_zero, dir_w2, dir_b2, proj_w, w_zero, scl_w2, scl_b2,
+        raw_b, upd_b, ls_b, 2, comp2
+    ) == 0);
+    for (int i = 8; i < N2; ++i) {
+        for (int k = 0; k < 3; ++k) {
+            assert(fabsf(upd_a[i * 3 + k] - upd_b[i * 3 + k]) < 1e-6f);
+        }
+    }
+    for (int k = 0; k < 3; ++k) {
+        assert(fabsf(ls_a[3 + k] - ls_b[3 + k]) < 1e-6f);
+    }
+
+    /* 2. OOB component_ids rejected cleanly */
+    comp2[5] = 2;
+    assert(nedo_network_forward_comp(
+        N2, W, 1, g_a, zeros2, zeros2, ls_in2, pin2, nb2, rp2,
+        enc_w0, enc_b0, enc_w2, enc_b2, bn1_w, bn1_b, bp_w, bp_b, bn2_w, bn2_b, bm0_w, bm0_b, bm2_w, bm2_b,
+        w_one, w_zero, proj_w, w_zero, dir_w2, dir_b2, proj_w, w_zero, scl_w2, scl_b2,
+        raw_a, upd_a, ls_a, 2, comp2
+    ) == -1);
+    float feat_bad[16 * 9];
+    comp2[5] = -1;
+    assert(network_features_comp(N2, 2, comp2, g_a, zeros2, zeros2, ls_in2, pin2, raw_a, feat_bad) == -1);
+
+    /* 3. Heap path (> 64 components): C = 70, N = 140 */
+    const int C70 = 70, N70 = 140;
+    float *g70 = (float *)calloc((size_t)N70 * 3, sizeof(float));
+    float *z70 = (float *)calloc((size_t)N70 * 3, sizeof(float));
+    float *ls_in70 = (float *)malloc((size_t)C70 * 3 * sizeof(float));
+    float *raw70 = (float *)malloc((size_t)N70 * 3 * sizeof(float));
+    float *upd70 = (float *)malloc((size_t)N70 * 3 * sizeof(float));
+    float *ls_out70 = (float *)malloc((size_t)C70 * 3 * sizeof(float));
+    uint8_t *pin70 = (uint8_t *)calloc((size_t)N70, sizeof(uint8_t));
+    int32_t *comp70 = (int32_t *)malloc((size_t)N70 * sizeof(int32_t));
+    int32_t *rp70 = (int32_t *)malloc((size_t)(N70 + 1) * sizeof(int32_t));
+    int32_t *nb70 = (int32_t *)malloc((size_t)N70 * sizeof(int32_t));
+    for (int c = 0; c < C70 * 3; ++c) ls_in70[c] = -9.0f;
+    for (int i = 0; i < N70; ++i) {
+        comp70[i] = i / 2;
+        rp70[i] = i;
+        nb70[i] = i;
+        g70[i * 3 + 0] = 0.05f * (float)(i % 9 + 1);
+        g70[i * 3 + 1] = -0.03f * (float)(i % 7 + 1);
+        g70[i * 3 + 2] = 0.02f * (float)(i % 5 + 1);
+    }
+    rp70[N70] = N70;
+    assert(nedo_network_forward_comp(
+        N70, W, 1, g70, z70, z70, ls_in70, pin70, nb70, rp70,
+        enc_w0, enc_b0, enc_w2, enc_b2, bn1_w, bn1_b, bp_w, bp_b, bn2_w, bn2_b, bm0_w, bm0_b, bm2_w, bm2_b,
+        w_one, w_zero, proj_w, w_zero, dir_w2, dir_b2, proj_w, w_zero, scl_w2, scl_b2,
+        raw70, upd70, ls_out70, C70, comp70
+    ) == 0);
+    for (int i = 0; i < N70 * 3; ++i) assert(isfinite(upd70[i]));
+    for (int i = 0; i < C70 * 3; ++i) assert(isfinite(ls_out70[i]));
+
+    free(g70); free(z70); free(ls_in70); free(raw70); free(upd70); free(ls_out70);
+    free(pin70); free(comp70); free(rp70); free(nb70);
+    free(enc_w0); free(enc_b0); free(enc_w2); free(enc_b2);
+    free(w_one); free(w_zero); free(proj_w); free(mlp_w0); free(mlp_b0);
+    free(mlp_w2); free(dir_w2); free(scl_w2);
+    printf("[ASan] per-component NN & features (C=2, C=70, OOB guards) OK\n");
+}
+
 int main(void) {
     test_empty_and_null();
     test_oob_indices_and_degenerate();
     test_overflow_and_oversized_triangle();
     test_multithreaded_nn_and_gemm();
     test_surface_contacts_and_network_features();
+    test_component_scaling_nn_and_features();
     printf("ALL ASAN/UBSAN C MEMORY SAFETY TESTS PASSED!\n");
     return 0;
 }

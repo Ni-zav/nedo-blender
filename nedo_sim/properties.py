@@ -322,6 +322,15 @@ class NedoSceneProperties(bpy.types.PropertyGroup):
         ),
         default=0.0, min=0.0, soft_max=1000.0,
     )
+    scale_scope: EnumProperty(
+        name="Scale Scope",
+        description="Share optimizer step scale across the whole mesh or decouple disconnected mesh islands",
+        items=[
+            ("global", "Global", "Share one normalization and step-size controller across the entire mesh"),
+            ("component", "Per-Component", "Normalize and scale each disconnected mesh island independently"),
+        ],
+        default="global",
+    )
     backend: EnumProperty(
         name="Compute Backend",
         items=[
