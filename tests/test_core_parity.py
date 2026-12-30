@@ -328,6 +328,8 @@ def test_extended_features_fd_and_parity() -> None:
 
 
 def test_per_component_scaling_parity() -> None:
+    from unittest.mock import patch
+
     native = get_native_backend()
     assert native is not None and native.supports_component_scaling, "Native component scaling not available!"
     rng = np.random.default_rng(2026)
@@ -357,7 +359,8 @@ def test_per_component_scaling_parity() -> None:
         grad[:len(v1)] *= 50.0
         grad[len(v1) + len(v2):] *= 0.05
         u_np, hist_np = net.forward(grad, hist_np, pinned, graph)
-        u_c, hist_c = native.network_forward(net, grad, hist_c, pinned, graph)
+        with patch.object(net, "forward", side_effect=AssertionError("Native network_forward fell back to NumPy")):
+            u_c, hist_c = native.network_forward(net, grad, hist_c, pinned, graph)
         diff_u = float(np.max(np.abs(u_np - u_c)))
         diff_ls = float(np.max(np.abs(hist_np.log_scale - hist_c.log_scale)))
         assert diff_u < 1e-5 and diff_ls < 1e-5, f"Step {step} comp parity mismatch: {diff_u}, {diff_ls}"
@@ -390,7 +393,8 @@ def test_per_component_scaling_parity() -> None:
     p70 = np.zeros(n_tri * 3, dtype=bool)
     grad70 = rng.normal(0.0, 1.0, (n_tri * 3, 3)).astype(np.float32)
     u70_np, h70_np = net.forward(grad70, h70, p70, g70)
-    u70_c, h70_c = native.network_forward(net, grad70, h70, p70, g70)
+    with patch.object(net, "forward", side_effect=AssertionError("Native network_forward fell back to NumPy")):
+        u70_c, h70_c = native.network_forward(net, grad70, h70, p70, g70)
     assert float(np.max(np.abs(u70_np - u70_c))) < 1e-5
     assert float(np.max(np.abs(h70_np.log_scale - h70_c.log_scale))) < 1e-5
     print("[Parity] Per-component scaling C vs NumPy OK (C=3 & C=70)")

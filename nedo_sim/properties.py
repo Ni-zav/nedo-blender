@@ -317,8 +317,10 @@ class NedoSceneProperties(bpy.types.PropertyGroup):
     gradient_clip: FloatProperty(
         name="Gradient Clip",
         description=(
-            "Limit each vertex gradient to this multiple of the object's median gradient before the neural "
-            "optimizer (0 = off). Try 300 when a fast collider leaves cloth over-stretched"
+            "Limit each vertex gradient to this multiple of the unpinned, nonzero median gradient before the "
+            "neural optimizer (0 = off; uses the whole object under Global scope or each disconnected island "
+            "under Per-Component scope, so changing Scale Scope can alter the clip threshold). Try 300 when a "
+            "fast collider leaves cloth over-stretched"
         ),
         default=0.0, min=0.0, soft_max=1000.0,
     )

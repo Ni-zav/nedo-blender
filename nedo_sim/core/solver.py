@@ -707,17 +707,30 @@ class NedoSolver:
         norms = np.linalg.norm(grad.astype(np.float64), axis=1)
         comp_ids = self.graph.component_ids
         if comp_ids is not None and self.graph.num_components > 1:
-            free_mask = ~self.model.pinned
-            for cid in range(self.graph.num_components):
-                in_c = comp_ids == cid
-                free = norms[in_c & free_mask]
+            order = self.graph.component_order
+            offsets = self.graph.component_offsets
+            lengths = self.graph.component_lengths
+            if order is None or offsets is None or lengths is None:
+                order = np.argsort(comp_ids, kind="stable")
+                lengths = np.bincount(comp_ids, minlength=self.graph.num_components)
+                offsets = np.empty(self.graph.num_components, dtype=np.int32)
+                offsets[0] = 0
+                np.cumsum(lengths[:-1], out=offsets[1:])
+            pinned = self.model.pinned
+            for off, length in zip(offsets.tolist(), lengths.tolist()):
+                if length <= 0:
+                    continue
+                idx = order[off : off + length]
+                c_norms = norms[idx]
+                free = c_norms[~pinned[idx]]
                 free = free[free > 0.0]
                 if len(free) == 0:
                     continue
                 limit = ratio * float(np.median(free))
-                outliers = in_c & (norms > limit)
-                if np.any(outliers):
-                    grad[outliers] = (grad[outliers] * (limit / norms[outliers])[:, None]).astype(np.float32)
+                over = c_norms > limit
+                if np.any(over):
+                    out_idx = idx[over]
+                    grad[out_idx] = (grad[out_idx] * (limit / c_norms[over])[:, None]).astype(np.float32)
             return grad
         free = norms[~self.model.pinned]
         free = free[free > 0.0]

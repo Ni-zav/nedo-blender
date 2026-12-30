@@ -943,9 +943,23 @@ def test_per_component_scaling_decouples_islands() -> None:
         assert st_glob.history.log_scale.shape == (1, 3)
         assert np.all(np.isfinite(st_glob.positions))
 
+        # Per-component gradient clipping must isolate each island's median (excluding pins & zeros)
+        clip_slv = NedoSolver(
+            model_ab, net,
+            SimConfig(use_native=use_native, scale_scope="component", gradient_clip=10.0),
+        )
+        g_clip = np.zeros((len(verts), 3), dtype=np.float32)
+        g_clip[:n_a, 1] = 100.0  # Island A has median 100
+        g_clip[n_a:, 1] = 1.0    # Island B has median 1 -> clip limit = 10
+        g_clip[n_a + 10, 1] = 50.0  # Outlier on island B (> 10, would be unclipped under global median)
+        g_clip[n_a + 11] = 0.0      # Zero-norm vertex excluded from island B median
+        clipped = clip_slv._clip_gradient(g_clip.copy())
+        np.testing.assert_allclose(clipped[n_a + 10], (0.0, 10.0, 0.0), rtol=1e-5)
+        np.testing.assert_allclose(clipped[10], (0.0, 100.0, 0.0), rtol=1e-5)
+
         print(
             f"[Scaling] {slv_comp.backend_name}: A->B leak={diff_invariance:.2e}, "
-            f"vs solo={diff_comp:.2e} (global coupling={diff_glob:.2e}), live toggle OK"
+            f"vs solo={diff_comp:.2e} (global coupling={diff_glob:.2e}), live toggle & clip OK"
         )
 
 
