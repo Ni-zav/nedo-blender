@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- **Pure-C99 Collision Pipeline Upgrades (Phase 1)**:
+  - Add 16-bucket Voronoi distance sorting during broad-phase detection with drift-bounded early bucket cutoff in `nedo_cloth_contact_grad_bucketed` and `nedo_dat_project_bucketed` (plus zero-motion DAT skip).
+  - Add cached per-row 128-bit Bloom + compact CSR topological filter tables (`NedoFilterTable`) for VT and EE BVH queries, replacing global `int64` binary searches.
+  - Add static-topology refittable C99 collider BVH with Baerentzen-Aanaes angle-weighted vertex/edge pseudonormals (`NedoColliderBvh` / `NativeColliderBvh`), replacing per-substep Python `BVHTree.FromPolygons` rebuilds and vertex loops in `ColliderManager` (with automatic `BVHTree` fallback when the native wheel is absent).
 - Add **Per-Component Scaling** (`scale_scope = "component"`, ported from upstream `zhojyu/nedo` `a76da7a`) to decouple disconnected mesh islands across Pure NumPy, Native C99, Apple Metal, and PyTorch CUDA, exposed under **Advanced → Neural Solver & Engine → Scale Scope**.
 - Add verified v1.7.0 Apple M4 Metal and Windows RTX 3060 CUDA benchmark tables to `README.md` and `docs/BENCHMARKS.md`.
 - Upgrade GitHub Actions workflows (`checkout`, `setup-python`, `upload-artifact`, `download-artifact`) to Node 24 releases.

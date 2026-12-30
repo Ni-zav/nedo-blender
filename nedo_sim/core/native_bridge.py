@@ -11,6 +11,40 @@ from .collision import ContactPairs, ContactSnapshot
 from .network import History, LearnedOptimizer, MeshGraph
 
 
+class NativeColliderBvh:
+    """Refittable static-topology C99 collider BVH with Baerentzen-Aanaes pseudonormals."""
+
+    def __init__(self, lib: ModuleType, verts: np.ndarray, tris: np.ndarray):
+        self._lib = lib
+        v_c = np.ascontiguousarray(verts, dtype=np.float32).reshape(-1, 3)
+        t_c = np.ascontiguousarray(tris, dtype=np.int32).reshape(-1, 3)
+        self.num_verts = len(v_c)
+        self.num_tris = len(t_c)
+        self._capsule = lib.collider_bvh_create(self.num_verts, v_c, self.num_tris, t_c)
+
+    def refit(self, verts: np.ndarray) -> None:
+        v_c = np.ascontiguousarray(verts, dtype=np.float32).reshape(-1, 3)
+        if len(v_c) != self.num_verts:
+            raise ValueError(f"Expected {self.num_verts} vertices for refit, got {len(v_c)}")
+        self._lib.collider_bvh_refit(self._capsule, v_c)
+
+    def query(
+        self, query_pts: np.ndarray, reach: float
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        q_c = np.ascontiguousarray(query_pts, dtype=np.float32).reshape(-1, 3)
+        nq = len(q_c)
+        out_pts = np.empty((nq, 3), dtype=np.float32)
+        out_nrm = np.empty((nq, 3), dtype=np.float32)
+        out_faces = np.empty(nq, dtype=np.int32)
+        out_dist = np.empty(nq, dtype=np.float32)
+        if nq > 0:
+            self._lib.collider_bvh_query(
+                self._capsule, nq, q_c, float(reach),
+                out_pts, out_nrm, out_faces, out_dist,
+            )
+        return out_pts, out_nrm, out_faces, out_dist
+
+
 class NativeBackend:
     _REQUIRED_KERNELS = (
         "nedo_backend_info",
@@ -30,6 +64,8 @@ class NativeBackend:
         self.lib = module
         self._detect_surface_contacts = getattr(module, "nedo_detect_surface_contacts", None)
         self._supports_component_scaling = bool(getattr(module, "SUPPORTS_COMPONENT_SCALING", False))
+        self._supports_bucketed_contacts = bool(getattr(module, "SUPPORTS_BUCKETED_CONTACTS", False))
+        self._supports_collider_bvh = bool(getattr(module, "SUPPORTS_COLLIDER_BVH", False))
         self.name = module.nedo_backend_info()
         self._contact_lock = Lock()
 
@@ -41,6 +77,7 @@ class NativeBackend:
         self._ee_a_buf = np.empty(self._max_pairs, dtype=np.int32)
         self._ee_b_buf = np.empty(self._max_pairs, dtype=np.int32)
         self._counts_buf = np.zeros(4, dtype=np.int32)
+        self._bucket_ends_buf = np.zeros(32, dtype=np.int32)
         self.last_overflow_events = 0
 
     def supports_network(self, net: LearnedOptimizer) -> bool:
@@ -146,6 +183,19 @@ class NativeBackend:
     def supports_component_scaling(self) -> bool:
         return self._supports_component_scaling
 
+    @property
+    def supports_bucketed_contacts(self) -> bool:
+        return self._supports_bucketed_contacts
+
+    @property
+    def supports_collider_bvh(self) -> bool:
+        return self._supports_collider_bvh
+
+    def create_collider_bvh(self, verts: np.ndarray, tris: np.ndarray) -> NativeColliderBvh:
+        if not self._supports_collider_bvh:
+            raise AttributeError("Native accelerator does not support collider BVH")
+        return NativeColliderBvh(self.lib, verts, tris)
+
     def detect_self_contacts(
         self,
         positions: np.ndarray,
@@ -158,14 +208,20 @@ class NativeBackend:
         surface_split: tuple[int, int, int, bool] | None = None,
     ) -> ContactPairs:
         detect = self.lib.nedo_detect_self_contacts
-        extra: tuple[int, ...] = ()
+        extra: tuple = ()
         if surface_split is not None and self.supports_surface_contacts:
             detect = self._detect_surface_contacts
             dv, df, de, inc_self = surface_split
             extra = (int(dv), int(df), int(de), int(bool(inc_self)))
+        use_buckets = self._supports_bucketed_contacts
         with self._contact_lock:
             while True:
                 self._counts_buf[:] = 0
+                if use_buckets:
+                    self._bucket_ends_buf[:] = 0
+                    call_extra = (*extra, self._bucket_ends_buf)
+                else:
+                    call_extra = extra
                 detect(
                     len(positions), positions,
                     len(faces), faces,
@@ -176,7 +232,7 @@ class NativeBackend:
                     self._vt_v_buf, self._vt_f_buf,
                     self._ee_a_buf, self._ee_b_buf,
                     self._counts_buf,
-                    *extra,
+                    *call_extra,
                 )
                 vt_ov = int(self._counts_buf[2])
                 ee_ov = int(self._counts_buf[3])
@@ -193,6 +249,8 @@ class NativeBackend:
                 self._vt_f_buf[:n_vt].copy(),
                 self._ee_a_buf[:n_ee].copy(),
                 self._ee_b_buf[:n_ee].copy(),
+                bucket_ends=self._bucket_ends_buf.copy() if use_buckets else None,
+                bucket_radius=float(query_radius) if use_buckets else 0.0,
             )
 
     def cloth_contact_gradient(
@@ -209,7 +267,25 @@ class NativeBackend:
         dt: float,
         edge_eps: float,
         grad: np.ndarray,
+        *,
+        reference: np.ndarray | None = None,
     ) -> None:
+        if (
+            self._supports_bucketed_contacts
+            and reference is not None
+            and pairs.bucket_ends is not None
+            and pairs.bucket_radius > 0.0
+        ):
+            self.lib.nedo_cloth_contact_grad(
+                len(x), len(faces), len(edges),
+                x, current, faces, edges,
+                len(pairs.vertex_ids), pairs.vertex_ids, pairs.face_ids,
+                len(pairs.edge_a), pairs.edge_a, pairs.edge_b,
+                float(radius), float(stiffness), float(friction), float(friction_eps),
+                float(dt), float(edge_eps), grad,
+                reference, pairs.bucket_ends, float(pairs.bucket_radius),
+            )
+            return
         self.lib.nedo_cloth_contact_grad(
             len(x), len(faces), len(edges),
             x, current, faces, edges,
@@ -231,6 +307,21 @@ class NativeBackend:
     ) -> tuple[np.ndarray, bool]:
         out = np.empty_like(current, dtype=np.float32)
         pairs = snapshot.contacts
+        if (
+            self._supports_bucketed_contacts
+            and pairs.bucket_ends is not None
+            and pairs.bucket_radius > 0.0
+        ):
+            refresh = self.lib.nedo_dat_project(
+                len(current), len(faces), len(edges),
+                snapshot.reference, proposed, current,
+                faces, edges,
+                len(pairs.vertex_ids), pairs.vertex_ids, pairs.face_ids,
+                len(pairs.edge_a), pairs.edge_a, pairs.edge_b,
+                float(query_radius), float(gamma), out,
+                pairs.bucket_ends, float(pairs.bucket_radius),
+            )
+            return out, bool(refresh)
         refresh = self.lib.nedo_dat_project(
             len(current), len(faces), len(edges),
             snapshot.reference, proposed, current,

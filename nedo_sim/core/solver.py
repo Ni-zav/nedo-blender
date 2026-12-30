@@ -543,6 +543,7 @@ class NedoSolver:
         control: SimControl,
         pairs: ContactPairs,
         state: SimState,
+        contact_reference: np.ndarray | None = None,
     ) -> np.ndarray:
         cfg = self.config
         grad = self._grad_buf
@@ -665,6 +666,12 @@ class NedoSolver:
 
         if cfg.enable_self_collision and cfg.cloth_contact_stiffness > 0.0:
             if len(pairs.vertex_ids) > 0 or len(pairs.edge_a) > 0:
+                if (
+                    contact_reference is None
+                    and state.collision_snapshot is not None
+                    and pairs is state.collision_snapshot.contacts
+                ):
+                    contact_reference = state.collision_snapshot.reference
                 if native is not None:
                     native.cloth_contact_gradient(
                         candidate,
@@ -679,6 +686,7 @@ class NedoSolver:
                         cfg.dt,
                         cfg.edge_eps,
                         grad,
+                        reference=contact_reference,
                     )
                 else:
                     cloth_contact_gradient_numpy(
@@ -893,6 +901,7 @@ class NedoSolver:
                 control,
                 jdat.cloth_snapshot.contacts,
                 state,
+                contact_reference=jdat.cloth_snapshot.reference,
             )
             jdat.cross_contact_gradient(
                 candidate, body_curr, state.positions, body_prev,
@@ -999,6 +1008,7 @@ class NedoSolver:
                     control,
                     state.collision_snapshot.contacts,
                     state,
+                    contact_reference=state.collision_snapshot.reference,
                 )
                 grad = self._clip_gradient(grad)
 

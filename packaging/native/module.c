@@ -312,7 +312,8 @@ static PyObject *detect_contacts_impl(
     int num_edges, PyObject *edges, int num_vt_filter, PyObject *vt_filter,
     int num_ee_filter, PyObject *ee_filter, float query_radius, int max_pairs,
     PyObject *out_vt_v, PyObject *out_vt_f, PyObject *out_ee_a, PyObject *out_ee_b,
-    PyObject *out_counts, int deform_verts, int deform_faces, int deform_edges, int include_self)
+    PyObject *out_counts, PyObject *out_bucket_ends,
+    int deform_verts, int deform_faces, int deform_edges, int include_self)
 {
     if (!valid_count(num_verts)) return NULL;
     if (!valid_count(num_faces)) return NULL;
@@ -327,7 +328,7 @@ static PyObject *detect_contacts_impl(
         return NULL;
     }
 
-    KernelBuffer buffers[10] = {0};
+    KernelBuffer buffers[11] = {0};
     PyObject *result = NULL;
     if (!read_buffer(&buffers[0], pos, 'f', 3u * num_verts,
                      false, false, "pos")) goto done;
@@ -349,19 +350,22 @@ static PyObject *detect_contacts_impl(
                      true, false, "out_ee_b")) goto done;
     if (!read_buffer(&buffers[9], out_counts, 'i', 4,
                      true, false, "out_counts")) goto done;
+    if (!read_buffer(&buffers[10], out_bucket_ends, 'i', 32,
+                     true, true, "out_bucket_ends")) goto done;
 
     Py_BEGIN_ALLOW_THREADS
-    nedo_detect_surface_contacts(
+    nedo_detect_surface_contacts_bucketed(
         num_verts, buffers[0].data, num_faces, buffers[1].data,
         num_edges, buffers[2].data, num_vt_filter, buffers[3].data,
         num_ee_filter, buffers[4].data, query_radius, max_pairs,
         buffers[5].data, buffers[6].data, buffers[7].data, buffers[8].data,
-        buffers[9].data, deform_verts, deform_faces, deform_edges, include_self);
+        buffers[9].data, buffers[10].data,
+        deform_verts, deform_faces, deform_edges, include_self);
     Py_END_ALLOW_THREADS
     result = Py_NewRef(Py_None);
 
 done:
-    release_buffers(buffers, 10);
+    release_buffers(buffers, 11);
     return result;
 }
 
@@ -371,16 +375,17 @@ static PyObject *py_detect_self_contacts(PyObject *self, PyObject *args)
     float query_radius;
     PyObject *pos, *faces, *edges, *vt_filter, *ee_filter;
     PyObject *out_vt_v, *out_vt_f, *out_ee_a, *out_ee_b, *out_counts;
-    if (!PyArg_ParseTuple(args, "iOiOiOiOiOfiOOOOO:detect_self_contacts",
+    PyObject *out_bucket_ends = Py_None;
+    if (!PyArg_ParseTuple(args, "iOiOiOiOiOfiOOOOO|O:detect_self_contacts",
                           &num_verts, &pos, &num_faces, &faces, &num_edges,
                           &edges, &num_vt_filter, &vt_filter, &num_ee_filter, &ee_filter,
                           &query_radius, &max_pairs, &out_vt_v, &out_vt_f, &out_ee_a,
-                          &out_ee_b, &out_counts)) return NULL;
+                          &out_ee_b, &out_counts, &out_bucket_ends)) return NULL;
     return detect_contacts_impl(
         num_verts, pos, num_faces, faces, num_edges, edges,
         num_vt_filter, vt_filter, num_ee_filter, ee_filter,
         query_radius, max_pairs, out_vt_v, out_vt_f, out_ee_a, out_ee_b, out_counts,
-        num_verts, num_faces, num_edges, 1);
+        out_bucket_ends, num_verts, num_faces, num_edges, 1);
 }
 
 static PyObject *py_detect_surface_contacts(PyObject *self, PyObject *args)
@@ -390,44 +395,40 @@ static PyObject *py_detect_surface_contacts(PyObject *self, PyObject *args)
     float query_radius;
     PyObject *pos, *faces, *edges, *vt_filter, *ee_filter;
     PyObject *out_vt_v, *out_vt_f, *out_ee_a, *out_ee_b, *out_counts;
-    if (!PyArg_ParseTuple(args, "iOiOiOiOiOfiOOOOOiiii:detect_surface_contacts",
+    PyObject *out_bucket_ends = Py_None;
+    if (!PyArg_ParseTuple(args, "iOiOiOiOiOfiOOOOOiiii|O:detect_surface_contacts",
                           &num_verts, &pos, &num_faces, &faces, &num_edges,
                           &edges, &num_vt_filter, &vt_filter, &num_ee_filter, &ee_filter,
                           &query_radius, &max_pairs, &out_vt_v, &out_vt_f, &out_ee_a,
                           &out_ee_b, &out_counts, &deform_verts, &deform_faces,
-                          &deform_edges, &include_self)) return NULL;
+                          &deform_edges, &include_self, &out_bucket_ends)) return NULL;
     return detect_contacts_impl(
         num_verts, pos, num_faces, faces, num_edges, edges,
         num_vt_filter, vt_filter, num_ee_filter, ee_filter,
         query_radius, max_pairs, out_vt_v, out_vt_f, out_ee_a, out_ee_b, out_counts,
-        deform_verts, deform_faces, deform_edges, include_self);
+        out_bucket_ends, deform_verts, deform_faces, deform_edges, include_self);
 }
 
 static PyObject *py_cloth_contact_grad(PyObject *self, PyObject *args)
 {
     int num_verts, num_faces, num_edges, vt_count, ee_count;
-    float radius, stiffness, friction, friction_eps, dt, edge_eps;
-    PyObject *x;
-    PyObject *current;
-    PyObject *faces;
-    PyObject *edges;
-    PyObject *vt_v;
-    PyObject *vt_f;
-    PyObject *ee_a;
-    PyObject *ee_b;
-    PyObject *grad;
-    if (!PyArg_ParseTuple(args, "iiiOOOOiOOiOOffffffO:cloth_contact_grad",
+    float radius, stiffness, friction, friction_eps, dt, edge_eps, bucket_radius = 0.0f;
+    PyObject *x, *current, *faces, *edges;
+    PyObject *vt_v, *vt_f, *ee_a, *ee_b, *grad;
+    PyObject *reference = Py_None, *bucket_ends = Py_None;
+    if (!PyArg_ParseTuple(args, "iiiOOOOiOOiOOffffffO|OOf:cloth_contact_grad",
                           &num_verts, &num_faces, &num_edges, &x, &current,
                           &faces, &edges, &vt_count, &vt_v, &vt_f,
                           &ee_count, &ee_a, &ee_b, &radius, &stiffness,
-                          &friction, &friction_eps, &dt, &edge_eps, &grad)) return NULL;
+                          &friction, &friction_eps, &dt, &edge_eps, &grad,
+                          &reference, &bucket_ends, &bucket_radius)) return NULL;
     if (!valid_count(num_verts)) return NULL;
     if (!valid_count(num_faces)) return NULL;
     if (!valid_count(num_edges)) return NULL;
     if (!valid_count(vt_count)) return NULL;
     if (!valid_count(ee_count)) return NULL;
 
-    KernelBuffer buffers[9] = {0};
+    KernelBuffer buffers[11] = {0};
     PyObject *result = NULL;
     if (!read_buffer(&buffers[0], x, 'f', 3u * num_verts,
                      false, false, "x")) goto done;
@@ -447,48 +448,47 @@ static PyObject *py_cloth_contact_grad(PyObject *self, PyObject *args)
                      false, false, "ee_b")) goto done;
     if (!read_buffer(&buffers[8], grad, 'f', 3u * num_verts,
                      true, false, "grad")) goto done;
+    if (!read_buffer(&buffers[9], reference, 'f', 3u * num_verts,
+                     false, true, "reference")) goto done;
+    if (!read_buffer(&buffers[10], bucket_ends, 'i', 32,
+                     false, true, "bucket_ends")) goto done;
 
     Py_BEGIN_ALLOW_THREADS
-    nedo_cloth_contact_grad(
+    nedo_cloth_contact_grad_bucketed(
         num_verts, num_faces, num_edges, buffers[0].data,
         buffers[1].data, buffers[2].data, buffers[3].data, vt_count,
         buffers[4].data, buffers[5].data, ee_count, buffers[6].data,
         buffers[7].data, radius, stiffness, friction,
-        friction_eps, dt, edge_eps, buffers[8].data);
+        friction_eps, dt, edge_eps,
+        buffers[9].data, buffers[10].data, bucket_radius,
+        buffers[8].data);
     Py_END_ALLOW_THREADS
     result = Py_NewRef(Py_None);
 
 done:
-    release_buffers(buffers, 9);
+    release_buffers(buffers, 11);
     return result;
 }
 
 static PyObject *py_dat_project(PyObject *self, PyObject *args)
 {
     int N, num_faces, num_edges, vt_count, ee_count;
-    float query_radius, gamma;
-    PyObject *reference;
-    PyObject *proposed;
-    PyObject *current;
-    PyObject *faces;
-    PyObject *edges;
-    PyObject *vt_v;
-    PyObject *vt_f;
-    PyObject *ee_a;
-    PyObject *ee_b;
-    PyObject *out_positions;
-    if (!PyArg_ParseTuple(args, "iiiOOOOOiOOiOOffO:dat_project",
+    float query_radius, gamma, bucket_radius = 0.0f;
+    PyObject *reference, *proposed, *current, *faces, *edges;
+    PyObject *vt_v, *vt_f, *ee_a, *ee_b, *out_positions;
+    PyObject *bucket_ends = Py_None;
+    if (!PyArg_ParseTuple(args, "iiiOOOOOiOOiOOffO|Of:dat_project",
                           &N, &num_faces, &num_edges, &reference, &proposed,
                           &current, &faces, &edges, &vt_count, &vt_v,
                           &vt_f, &ee_count, &ee_a, &ee_b, &query_radius,
-                          &gamma, &out_positions)) return NULL;
+                          &gamma, &out_positions, &bucket_ends, &bucket_radius)) return NULL;
     if (!valid_count(N)) return NULL;
     if (!valid_count(num_faces)) return NULL;
     if (!valid_count(num_edges)) return NULL;
     if (!valid_count(vt_count)) return NULL;
     if (!valid_count(ee_count)) return NULL;
 
-    KernelBuffer buffers[10] = {0};
+    KernelBuffer buffers[11] = {0};
     PyObject *result = NULL;
     if (!read_buffer(&buffers[0], reference, 'f', 3u * N,
                      false, false, "reference")) goto done;
@@ -510,20 +510,140 @@ static PyObject *py_dat_project(PyObject *self, PyObject *args)
                      false, false, "ee_b")) goto done;
     if (!read_buffer(&buffers[9], out_positions, 'f', 3u * N,
                      true, false, "out_positions")) goto done;
+    if (!read_buffer(&buffers[10], bucket_ends, 'i', 32,
+                     false, true, "bucket_ends")) goto done;
 
     int status;
     Py_BEGIN_ALLOW_THREADS
-    status = nedo_dat_project(
+    status = nedo_dat_project_bucketed(
         N, num_faces, num_edges, buffers[0].data,
         buffers[1].data, buffers[2].data, buffers[3].data, buffers[4].data,
         vt_count, buffers[5].data, buffers[6].data, ee_count,
         buffers[7].data, buffers[8].data, query_radius, gamma,
+        buffers[10].data, bucket_radius,
         buffers[9].data);
     Py_END_ALLOW_THREADS
     result = PyLong_FromLong(status);
 
 done:
-    release_buffers(buffers, 10);
+    release_buffers(buffers, 11);
+    return result;
+}
+
+static void destroy_collider_bvh_capsule(PyObject *capsule)
+{
+    NedoColliderBvh *bvh = (NedoColliderBvh *)PyCapsule_GetPointer(capsule, "nedo.collider_bvh");
+    if (bvh) nedo_collider_bvh_destroy(bvh);
+}
+
+static PyObject *py_collider_bvh_create(PyObject *self, PyObject *args)
+{
+    int num_verts, num_tris;
+    PyObject *verts_obj, *tris_obj;
+    if (!PyArg_ParseTuple(args, "iOiO:collider_bvh_create",
+                          &num_verts, &verts_obj, &num_tris, &tris_obj)) return NULL;
+    if (!valid_count(num_verts) || !valid_count(num_tris)) return NULL;
+
+    KernelBuffer buffers[2] = {0};
+    PyObject *result = NULL;
+    float *verts_copy = NULL;
+    int32_t *tris_copy = NULL;
+    if (!read_buffer(&buffers[0], verts_obj, 'f', 3u * num_verts, false, num_verts == 0, "verts")) goto done;
+    if (!read_buffer(&buffers[1], tris_obj, 'i', 3u * num_tris, false, num_tris == 0, "tris")) goto done;
+
+    if (num_verts > 0 && num_tris > 0) {
+        size_t vb = (size_t)num_verts * 3u * sizeof(float);
+        size_t tb = (size_t)num_tris * 3u * sizeof(int32_t);
+        verts_copy = PyMem_Malloc(vb);
+        tris_copy = PyMem_Malloc(tb);
+        if (!verts_copy || !tris_copy) {
+            PyErr_NoMemory();
+            goto done;
+        }
+        memcpy(verts_copy, buffers[0].data, vb);
+        memcpy(tris_copy, buffers[1].data, tb);
+    }
+
+    NedoColliderBvh *bvh = NULL;
+    Py_BEGIN_ALLOW_THREADS
+    bvh = nedo_collider_bvh_create(num_verts, verts_copy, num_tris, tris_copy);
+    Py_END_ALLOW_THREADS
+    if (!bvh) {
+        PyErr_NoMemory();
+        goto done;
+    }
+    result = PyCapsule_New(bvh, "nedo.collider_bvh", destroy_collider_bvh_capsule);
+    if (!result) nedo_collider_bvh_destroy(bvh);
+
+done:
+    PyMem_Free(verts_copy);
+    PyMem_Free(tris_copy);
+    release_buffers(buffers, 2);
+    return result;
+}
+
+static PyObject *py_collider_bvh_refit(PyObject *self, PyObject *args)
+{
+    PyObject *capsule, *verts_obj;
+    if (!PyArg_ParseTuple(args, "OO:collider_bvh_refit", &capsule, &verts_obj)) return NULL;
+    NedoColliderBvh *bvh = (NedoColliderBvh *)PyCapsule_GetPointer(capsule, "nedo.collider_bvh");
+    if (!bvh) return NULL;
+    KernelBuffer vbuf = {0};
+    PyObject *result = NULL;
+    float *verts_copy = NULL;
+    if (!read_buffer(&vbuf, verts_obj, 'f', 3u * (size_t)bvh->num_verts,
+                     false, bvh->num_verts == 0, "verts")) goto done;
+    if (bvh->num_verts > 0) {
+        size_t vb = (size_t)bvh->num_verts * 3u * sizeof(float);
+        verts_copy = PyMem_Malloc(vb);
+        if (!verts_copy) {
+            PyErr_NoMemory();
+            goto done;
+        }
+        memcpy(verts_copy, vbuf.data, vb);
+    }
+    int status;
+    Py_BEGIN_ALLOW_THREADS
+    status = nedo_collider_bvh_refit(bvh, verts_copy);
+    Py_END_ALLOW_THREADS
+    if (status != 0) {
+        PyErr_SetString(PyExc_RuntimeError, "NeDO collider BVH refit failed");
+        goto done;
+    }
+    result = Py_NewRef(Py_None);
+done:
+    PyMem_Free(verts_copy);
+    release_buffers(&vbuf, 1);
+    return result;
+}
+
+static PyObject *py_collider_bvh_query(PyObject *self, PyObject *args)
+{
+    PyObject *capsule, *qpts_obj, *out_pts_obj, *out_nrm_obj, *out_faces_obj, *out_dist_obj;
+    int num_queries;
+    float reach;
+    if (!PyArg_ParseTuple(args, "OiOfOOOO:collider_bvh_query",
+                          &capsule, &num_queries, &qpts_obj, &reach,
+                          &out_pts_obj, &out_nrm_obj, &out_faces_obj, &out_dist_obj)) return NULL;
+    if (!valid_count(num_queries)) return NULL;
+    NedoColliderBvh *bvh = (NedoColliderBvh *)PyCapsule_GetPointer(capsule, "nedo.collider_bvh");
+    if (!bvh) return NULL;
+    KernelBuffer buffers[5] = {0};
+    PyObject *result = NULL;
+    if (!read_buffer(&buffers[0], qpts_obj, 'f', 3u * num_queries, false, num_queries == 0, "query_pts")) goto done;
+    if (!read_buffer(&buffers[1], out_pts_obj, 'f', 3u * num_queries, true, num_queries == 0, "out_pts")) goto done;
+    if (!read_buffer(&buffers[2], out_nrm_obj, 'f', 3u * num_queries, true, num_queries == 0, "out_nrm")) goto done;
+    if (!read_buffer(&buffers[3], out_faces_obj, 'i', num_queries, true, num_queries == 0, "out_faces")) goto done;
+    if (!read_buffer(&buffers[4], out_dist_obj, 'f', num_queries, true, num_queries == 0, "out_dist")) goto done;
+
+    Py_BEGIN_ALLOW_THREADS
+    nedo_collider_bvh_query(
+        bvh, num_queries, buffers[0].data, reach,
+        buffers[1].data, buffers[2].data, buffers[3].data, buffers[4].data);
+    Py_END_ALLOW_THREADS
+    result = Py_NewRef(Py_None);
+done:
+    release_buffers(buffers, 5);
     return result;
 }
 
@@ -666,6 +786,9 @@ static PyMethodDef methods[] = {
     {"nedo_detect_surface_contacts", py_detect_surface_contacts, METH_VARARGS, NULL},
     {"nedo_cloth_contact_grad", py_cloth_contact_grad, METH_VARARGS, NULL},
     {"nedo_dat_project", py_dat_project, METH_VARARGS, NULL},
+    {"collider_bvh_create", py_collider_bvh_create, METH_VARARGS, NULL},
+    {"collider_bvh_refit", py_collider_bvh_refit, METH_VARARGS, NULL},
+    {"collider_bvh_query", py_collider_bvh_query, METH_VARARGS, NULL},
     {"network_features", py_network_features, METH_VARARGS, NULL},
     {"network_forward", py_network_forward, METH_VARARGS, NULL},
     {NULL, NULL, 0, NULL}
@@ -683,7 +806,9 @@ PyMODINIT_FUNC PyInit__nedo_blender_native(void)
 {
     PyObject *m = PyModule_Create(&module);
     if (!m) return NULL;
-    if (PyModule_AddIntConstant(m, "SUPPORTS_COMPONENT_SCALING", 1) < 0) {
+    if (PyModule_AddIntConstant(m, "SUPPORTS_COMPONENT_SCALING", 1) < 0 ||
+        PyModule_AddIntConstant(m, "SUPPORTS_BUCKETED_CONTACTS", 1) < 0 ||
+        PyModule_AddIntConstant(m, "SUPPORTS_COLLIDER_BVH", 1) < 0) {
         Py_DECREF(m);
         return NULL;
     }

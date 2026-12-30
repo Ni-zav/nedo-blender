@@ -11,6 +11,7 @@ from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
 from ..core.geometry import ClothModel, TetModel, build_cloth_model, build_tet_model
+from ..core.native_bridge import NativeColliderBvh, get_native_backend
 
 
 NO_TEAR_FRAME = np.iinfo(np.int32).max
@@ -1074,17 +1075,22 @@ def _carry_normals(normals: np.ndarray, start: np.ndarray, end: np.ndarray) -> n
 
 
 class ColliderManager:
-    """Manages Blender C++ BVHTree colliders with static caching and substep linear interpolation."""
+    """Manages refittable native C99 or Blender BVHTree colliders with substep interpolation."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, use_native: bool = True) -> None:
+        self._use_native = bool(use_native)
         self._prev_verts: dict[str, np.ndarray] = {}
         self._static_cache: dict[str, tuple[np.ndarray, np.ndarray, BVHTree, np.ndarray, np.ndarray]] = {}
+        self._native_bvh_cache: dict[str, tuple[np.ndarray, int, NativeColliderBvh, np.ndarray | None]] = {}
         self._tris_list_cache: dict[str, tuple[np.ndarray, list[list[int]]]] = {}
-        self._frame_data: list[tuple[str, np.ndarray, np.ndarray, np.ndarray, list[list[int]], bool, BVHTree | None]] = []
+        self._frame_data: list[
+            tuple[str, np.ndarray, np.ndarray, np.ndarray, list[list[int]] | None, bool, BVHTree | NativeColliderBvh | None]
+        ] = []
 
     def reset(self) -> None:
         self._prev_verts.clear()
         self._static_cache.clear()
+        self._native_bvh_cache.clear()
         self._tris_list_cache.clear()
         self._frame_data.clear()
 
@@ -1099,7 +1105,12 @@ class ColliderManager:
         for name in self._prev_verts.keys() - active_names:
             del self._prev_verts[name]
             self._static_cache.pop(name, None)
+            self._native_bvh_cache.pop(name, None)
             self._tris_list_cache.pop(name, None)
+
+        native = get_native_backend() if self._use_native else None
+        use_native_bvh = native is not None and native.supports_collider_bvh
+
         for col_obj in collider_objects:
             eval_obj = col_obj.evaluated_get(depsgraph) if depsgraph is not None else col_obj
             eval_mesh = eval_obj.to_mesh()
@@ -1114,6 +1125,49 @@ class ColliderManager:
             finally:
                 eval_obj.to_mesh_clear()
 
+            prev_y = self._prev_verts.get(col_obj.name)
+            if prev_y is None or prev_y.shape != verts_y.shape:
+                prev_y = verts_y.copy()
+                is_static = True
+            else:
+                is_static = bool(np.max(np.abs(verts_y - prev_y)) < 1e-6) if len(verts_y) else True
+            self._prev_verts[col_obj.name] = verts_y.copy()
+
+            if use_native_bvh:
+                self._static_cache.pop(col_obj.name, None)
+                cached_bvh: BVHTree | NativeColliderBvh | None = None
+                if len(tris) > 0:
+                    nc = self._native_bvh_cache.get(col_obj.name)
+                    if (
+                        nc is not None
+                        and nc[0].shape == tris.shape
+                        and nc[1] == len(verts_y)
+                        and np.array_equal(nc[0], tris)
+                    ):
+                        cached_bvh = nc[2]
+                        last_static = nc[3]
+                        if is_static:
+                            if last_static is None or bool(np.max(np.abs(last_static - verts_y)) >= 1e-6):
+                                cached_bvh.refit(verts_y)
+                                self._native_bvh_cache[col_obj.name] = (
+                                    nc[0], nc[1], cached_bvh, verts_y.copy()
+                                )
+                        elif last_static is not None:
+                            self._native_bvh_cache[col_obj.name] = (nc[0], nc[1], cached_bvh, None)
+                    else:
+                        cached_bvh = native.create_collider_bvh(verts_y, tris)
+                        self._native_bvh_cache[col_obj.name] = (
+                            tris.copy(),
+                            len(verts_y),
+                            cached_bvh,
+                            verts_y.copy() if is_static else None,
+                        )
+                else:
+                    self._native_bvh_cache.pop(col_obj.name, None)
+                self._frame_data.append((col_obj.name, prev_y, verts_y, tris, None, is_static, cached_bvh))
+                continue
+
+            self._native_bvh_cache.pop(col_obj.name, None)
             cached_tris = self._tris_list_cache.get(col_obj.name)
             if (
                 cached_tris is not None
@@ -1124,14 +1178,6 @@ class ColliderManager:
             else:
                 tris_list = tris.tolist()
                 self._tris_list_cache[col_obj.name] = (tris.copy(), tris_list)
-
-            prev_y = self._prev_verts.get(col_obj.name)
-            if prev_y is None or prev_y.shape != verts_y.shape:
-                prev_y = verts_y.copy()
-                is_static = True
-            else:
-                is_static = bool(np.max(np.abs(verts_y - prev_y)) < 1e-6) if len(verts_y) else True
-            self._prev_verts[col_obj.name] = verts_y.copy()
 
             cached_bvh = None
             if is_static and len(tris) > 0:
@@ -1179,11 +1225,72 @@ class ColliderManager:
         up_vec = np.array([0.0, 1.0, 0.0], dtype=np.float32)
 
         for c_idx, (_name, prev_y, curr_y, tris, tris_list, is_static, cached_bvh) in enumerate(self._frame_data):
+            if len(tris) == 0:
+                out_pts[:, c_idx, :] = sim_verts_y - far_offset
+                out_nrm[:, c_idx, :] = up_vec
+                continue
+
+            if isinstance(cached_bvh, NativeColliderBvh):
+                if is_static:
+                    verts_y = curr_y
+                    reach = cull_radius
+                else:
+                    delta = curr_y - prev_y
+                    end_y = prev_y + np.float32(substep_alpha) * delta
+                    verts_y = prev_y + np.float32(max(substep_alpha - inv_substeps, 0.0)) * delta
+                    cached_bvh.refit(verts_y)
+                    reach = cull_radius + float(np.linalg.norm(end_y - verts_y, axis=1).max())
+
+                q_pts, q_nrm, q_faces, q_dist = cached_bvh.query(sim_verts_y, reach)
+                out_pts[:, c_idx, :] = q_pts
+                out_nrm[:, c_idx, :] = q_nrm
+
+                if not is_static:
+                    ids = np.flatnonzero(q_faces >= 0)
+                    if len(ids) > 0:
+                        hit_faces_arr = q_faces[ids]
+                        hit_dist_arr = q_dist[ids]
+                        corners = tris[hit_faces_arr]
+                        start = verts_y[corners].astype(np.float64)
+                        end = end_y[corners].astype(np.float64)
+                        weights, reliable = _tri_barycentric_batch(out_pts[ids, c_idx].astype(np.float64), start)
+                        carried = np.einsum("ij,ijk->ik", weights, end)
+                        normal = _carry_normals(out_nrm[ids, c_idx].astype(np.float64), start, end)
+                        offset = sim_verts_y[ids].astype(np.float64) - carried
+                        face = _tri_edge_frames(end)[:, :, 2]
+                        face_gap = np.einsum("ij,ij->i", offset, face)
+                        flatten = (face_gap >= 0.0) & (np.einsum("ij,ij->i", offset, normal) < face_gap)
+                        normal[flatten] = face[flatten]
+                        gap = np.einsum("ij,ij->i", offset, normal)
+                        out_nrm[ids, c_idx] = normal
+                        out_disp[ids, c_idx] = carried - out_pts[ids, c_idx]
+                        out_pts[ids, c_idx] = carried
+
+                        apart = np.linalg.norm(offset, axis=1)
+                        departed = (apart > cull_radius) & ((gap > 0.0) | (hit_dist_arr > cull_radius))
+                        recheck = np.flatnonzero(departed | ~reliable)
+                        if len(recheck) > 0:
+                            cached_bvh.refit(end_y)
+                            step = delta * np.float32(inv_substeps)
+                            re_vids = ids[recheck]
+                            r_pts, r_nrm, r_faces, _r_dist = cached_bvh.query(sim_verts_y[re_vids], cull_radius)
+                            missed = r_faces < 0
+                            if np.any(missed):
+                                m_vids = re_vids[missed]
+                                out_pts[m_vids, c_idx] = sim_verts_y[m_vids] - far_offset
+                                out_disp[m_vids, c_idx] = 0.0
+                                out_nrm[m_vids, c_idx] = up_vec
+                            take = (~missed) & ((~reliable[recheck]) | (r_faces != hit_faces_arr[recheck]))
+                            if np.any(take):
+                                t_vids = re_vids[take]
+                                t_faces = r_faces[take]
+                                out_pts[t_vids, c_idx] = r_pts[take]
+                                out_nrm[t_vids, c_idx] = r_nrm[take]
+                                out_disp[t_vids, c_idx] = step[tris[t_faces]].mean(axis=1)
+                continue
+
             out_pts[:, c_idx, :] = sim_verts_y - far_offset
             out_nrm[:, c_idx, :] = up_vec
-
-            if len(tris) == 0:
-                continue
 
             if is_static:
                 verts_y = curr_y
@@ -1195,6 +1302,8 @@ class ColliderManager:
                 delta = curr_y - prev_y
                 end_y = prev_y + np.float32(substep_alpha) * delta
                 verts_y = prev_y + np.float32(max(substep_alpha - inv_substeps, 0.0)) * delta
+                if tris_list is None:
+                    tris_list = tris.tolist()
                 bvh = BVHTree.FromPolygons(verts_y.tolist(), tris_list)
                 # A surface that starts out of range can still arrive within it by the end of the substep.
                 reach = cull_radius + float(np.linalg.norm(end_y - verts_y, axis=1).max())

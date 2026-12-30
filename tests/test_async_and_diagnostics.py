@@ -1082,7 +1082,40 @@ def test_blender_collider_bvh_refreshes_after_diagonal_change_if_available() -> 
     expected, _, _ = fresh.query(probe, [collider], cull_radius=1.0)
     assert not np.allclose(original, expected)
     np.testing.assert_allclose(updated, expected, atol=1e-7, rtol=0)
-    print("[Blender] Point contacts use the changed collider triangles")
+
+    # Verify NativeColliderBvh matches Blender BVHTree fallback on static & animated collider queries
+    native = get_native_backend()
+    if native is None or not native.supports_collider_bvh:
+        print("[Blender] Point contacts use the changed collider triangles (BVHTree only; native collider BVH unavailable)")
+        return
+
+    from nedo_sim.core.native_bridge import NativeColliderBvh
+
+    native_mgr = ColliderManager(use_native=True)
+    bvh_mgr = ColliderManager(use_native=False)
+    native_mgr.begin_frame([collider], depsgraph)
+    bvh_mgr.begin_frame([collider], depsgraph)
+    assert isinstance(native_mgr._frame_data[0][6], NativeColliderBvh), "Expected NativeColliderBvh backend"
+    assert not isinstance(bvh_mgr._frame_data[0][6], NativeColliderBvh), "Expected Blender BVHTree fallback"
+    p_nat, d_nat, n_nat = native_mgr.query(probe, [collider], cull_radius=1.0)
+    p_bvh, d_bvh, n_bvh = bvh_mgr.query(probe, [collider], cull_radius=1.0)
+    np.testing.assert_allclose(p_nat, p_bvh, atol=1e-5)
+    np.testing.assert_allclose(d_nat, d_bvh, atol=1e-5)
+    np.testing.assert_allclose(n_nat, n_bvh, atol=1e-5)
+
+    # Animated collider translation: both backends carry the contact identically
+    collider.location.z += 0.08
+    ctx.view_layer.update()
+    depsgraph = ctx.evaluated_depsgraph_get()
+    native_mgr.begin_frame([collider], depsgraph)
+    bvh_mgr.begin_frame([collider], depsgraph)
+    assert isinstance(native_mgr._frame_data[0][6], NativeColliderBvh)
+    p_nat2, d_nat2, n_nat2 = native_mgr.query(probe, [collider], cull_radius=1.0, substep_alpha=0.5, inv_substeps=0.5)
+    p_bvh2, d_bvh2, n_bvh2 = bvh_mgr.query(probe, [collider], cull_radius=1.0, substep_alpha=0.5, inv_substeps=0.5)
+    np.testing.assert_allclose(p_nat2, p_bvh2, atol=1e-5)
+    np.testing.assert_allclose(d_nat2, d_bvh2, atol=1e-5)
+    np.testing.assert_allclose(n_nat2, n_bvh2, atol=1e-5)
+    print("[Blender] Point contacts use the changed collider triangles (Native & BVHTree parity OK)")
 
 
 def test_bvh_exact_contact_parity() -> None:

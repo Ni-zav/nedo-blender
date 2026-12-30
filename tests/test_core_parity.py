@@ -400,10 +400,215 @@ def test_per_component_scaling_parity() -> None:
     print("[Parity] Per-component scaling C vs NumPy OK (C=3 & C=70)")
 
 
+def test_phase1_bucketed_contacts_and_collider_bvh_parity() -> None:
+    from nedo_sim.core.collision import (
+        ContactPairs,
+        ContactSnapshot,
+        JointBodyDAT,
+        cloth_contact_gradient_numpy,
+        dat_project_numpy,
+        triangle_closest_point_batch,
+    )
+
+    native = get_native_backend()
+    assert native is not None
+    assert native.supports_bucketed_contacts, "Native bucketed contacts not enabled!"
+    assert native.supports_collider_bvh, "Native collider BVH not enabled!"
+
+    rng = np.random.default_rng(77)
+    v0, f0 = make_grid(12, 12, size=0.35)
+    v1 = v0.copy()
+    v1[:, 1] += 0.0025
+    verts = np.concatenate([v0, v1], axis=0)
+    faces = np.concatenate([f0, f0 + len(v0)], axis=0)
+    model = build_cloth_model(verts, faces, filter_rings=2)
+
+    qrad = 0.024
+    pairs = native.detect_self_contacts(
+        model.rest, model.faces, model.edges, model.vt_filter, model.ee_filter, qrad
+    )
+    assert pairs.bucket_ends is not None and pairs.bucket_ends.shape == (32,)
+    assert abs(pairs.bucket_radius - qrad) < 1e-7
+    assert np.all(np.diff(pairs.bucket_ends[:16]) >= 0) and int(pairs.bucket_ends[15]) <= len(pairs.vertex_ids)
+    assert np.all(np.diff(pairs.bucket_ends[16:32]) >= 0) and int(pairs.bucket_ends[31]) <= len(pairs.edge_a)
+
+    pairs_nobkt = ContactPairs(pairs.vertex_ids, pairs.face_ids, pairs.edge_a, pairs.edge_b)
+    snap_bkt = ContactSnapshot(model.rest.copy(), pairs)
+    snap_full = ContactSnapshot(model.rest.copy(), pairs_nobkt)
+
+    # Check exact parity across zero drift, small drift, moderate drift, and >query_radius drift
+    for drift in (0.0, 0.001, 0.004, 0.030):
+        x = (model.rest + rng.uniform(-drift, drift, model.rest.shape)).astype(np.float32)
+        g_bkt = np.zeros_like(x)
+        g_full = np.zeros_like(x)
+        g_np = np.zeros_like(x)
+        native.cloth_contact_gradient(
+            x, model.rest, model.faces, model.edges, pairs,
+            0.004, 1500.0, 0.5, 0.01, 1.0 / 120.0, 1e-5, g_bkt, reference=model.rest,
+        )
+        native.cloth_contact_gradient(
+            x, model.rest, model.faces, model.edges, pairs_nobkt,
+            0.004, 1500.0, 0.5, 0.01, 1.0 / 120.0, 1e-5, g_full,
+        )
+        cloth_contact_gradient_numpy(
+            x, model.rest, model.faces, model.edges, pairs_nobkt,
+            0.004, 1500.0, 0.5, 0.01, 1.0 / 120.0, 1e-5, g_np,
+        )
+        max_g = float(np.max(np.abs(g_full))) if len(g_full) else 0.0
+        diff_cf = float(np.max(np.abs(g_bkt - g_full)))
+        diff_np = float(np.max(np.abs(g_bkt - g_np)))
+        assert diff_cf <= 1e-5 * (1.0 + max_g), f"Bucketed vs full contact_grad mismatch at drift={drift}: {diff_cf}"
+        assert diff_np <= 1e-3 * (1.0 + max_g), f"Bucketed vs NumPy contact_grad mismatch at drift={drift}: {diff_np}"
+
+        for step_mag in (0.0, 0.0008, 0.004, 0.030):
+            prop = (x + rng.uniform(-step_mag, step_mag, x.shape)).astype(np.float32) if step_mag > 0 else x.copy()
+            p_bkt, r_bkt = native.dat_project(snap_bkt, prop, x, model.faces, model.edges, qrad, 0.85)
+            p_full, r_full = native.dat_project(snap_full, prop, x, model.faces, model.edges, qrad, 0.85)
+            p_np, r_np = dat_project_numpy(snap_full, prop, x, model.faces, model.edges, qrad, 0.85)
+            assert r_bkt == r_full == r_np, f"DAT refresh mismatch at drift={drift}, step={step_mag}"
+            assert float(np.max(np.abs(p_bkt - p_full))) < 1e-6
+            assert float(np.max(np.abs(p_bkt - p_np))) < 1e-4
+
+    # JointBodyDAT bucket preservation & cross_contact_gradient parity
+    body_v, body_f = make_grid(6, 6, size=0.35)
+    body_v[:, 1] -= 0.003
+    jdat = JointBodyDAT(
+        model.rest, model.faces, model.edges, model.vt_filter, model.ee_filter,
+        body_v, body_f, query_radius=qrad,
+    )
+    comb = np.concatenate([model.rest, body_v], axis=0)
+    jdat.detect(comb, native=native)
+    for subset in (jdat.snapshot.contacts, jdat.cloth_snapshot.contacts, jdat.cross_pairs):
+        assert subset.bucket_ends is not None and subset.bucket_radius == qrad
+        assert np.all(np.diff(subset.bucket_ends[:16]) >= 0)
+        assert np.all(np.diff(subset.bucket_ends[16:32]) >= 0)
+    g_j_c = np.zeros_like(model.rest)
+    g_j_np = np.zeros_like(model.rest)
+    jdat.cross_contact_gradient(
+        model.rest, body_v, model.rest, body_v, 0.005, 1000.0, 0.5, 0.01, 1.0 / 120.0, g_j_c, native=native
+    )
+    jdat.cross_contact_gradient(
+        model.rest, body_v, model.rest, body_v, 0.005, 1000.0, 0.5, 0.01, 1.0 / 120.0, g_j_np, native=None
+    )
+    assert float(np.max(np.abs(g_j_c - g_j_np))) < 1e-3
+
+    # NativeColliderBvh vs brute-force triangle closest point oracle (outside, inside, edge, corner, refit)
+    cube_v = np.array([
+        [0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0],
+        [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1],
+    ], dtype=np.float32)
+    cube_t = np.array([
+        [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+        [0, 1, 5], [0, 5, 4], [2, 3, 7], [2, 7, 6],
+        [0, 4, 7], [0, 7, 3], [1, 2, 6], [1, 6, 5],
+    ], dtype=np.int32)
+    bvh = native.create_collider_bvh(cube_v, cube_t)
+    qpts = rng.uniform(-0.2, 1.2, (256, 3)).astype(np.float32)
+    reach = 0.25
+    pts, nrm, fids, dist = bvh.query(qpts, reach)
+    # Brute-force closest distance per query point
+    ta, tb, tc = cube_v[cube_t[:, 0]], cube_v[cube_t[:, 1]], cube_v[cube_t[:, 2]]
+    for i in range(len(qpts)):
+        p_rep = np.broadcast_to(qpts[i], (len(cube_t), 3))
+        cl_all, _ = triangle_closest_point_batch(ta, tb, tc, p_rep)
+        d_all = np.linalg.norm(p_rep - cl_all, axis=-1)
+        d_min = float(d_all.min())
+        if d_min <= reach - 1e-5:
+            assert fids[i] >= 0
+            assert abs(float(dist[i]) - d_min) < 1e-5
+            assert abs(float(np.linalg.norm(nrm[i])) - 1.0) < 1e-5
+            # Signed orientation: outside cube => dot(q - pt, n) >= 0; strictly inside => <= 0
+            inside = bool(np.all((qpts[i] > 1e-4) & (qpts[i] < 1.0 - 1e-4)))
+            outside = bool(np.any((qpts[i] < -1e-4) | (qpts[i] > 1.0 + 1e-4)))
+            signed = float(np.dot(qpts[i] - pts[i], nrm[i]))
+            if outside:
+                assert signed >= -1e-5, f"Outside normal flipped at {qpts[i]}: {signed}"
+            if inside:
+                assert signed <= 1e-5, f"Inside normal flipped at {qpts[i]}: {signed}"
+        elif d_min > reach + 1e-5:
+            assert fids[i] == -1
+
+    # Animated refit check
+    shift = np.array([0.35, -0.20, 0.15], dtype=np.float32)
+    bvh.refit(cube_v + shift)
+    pts2, nrm2, fids2, dist2 = bvh.query(qpts + shift, reach)
+    assert np.array_equal(fids >= 0, fids2 >= 0)
+    hit = fids >= 0
+    np.testing.assert_allclose(pts2[hit] - shift, pts[hit], atol=1e-5)
+    assert float(np.min(np.sum(nrm2[hit] * nrm[hit], axis=-1))) > 0.9999
+    away = hit & (dist > 1e-3)
+    np.testing.assert_allclose(nrm2[away], nrm[away], atol=2e-4)
+    np.testing.assert_allclose(dist2[hit], dist[hit], atol=1e-5)
+
+    # Regression: thin triangle (area^2 < 1e-12) bucketed DAT and collider BVH precision
+    thin_tri = np.array([[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.005, 0.0, 0.00005]], dtype=np.float32)
+    thin_pts = np.tile(np.array([[0.005, 0.00001, 0.000025]], dtype=np.float32), (65, 1))
+    thin_pos = np.concatenate([thin_tri, thin_pts], axis=0)
+    thin_faces = np.array([[0, 1, 2]], dtype=np.int32)
+    thin_edges = np.array([[0, 1], [1, 2], [0, 2]], dtype=np.int32)
+    thin_vtf = np.array([0, 1, 2], dtype=np.int64)
+    thin_eef = np.empty(0, dtype=np.int64)
+    thin_pairs = native.detect_self_contacts(thin_pos, thin_faces, thin_edges, thin_vtf, thin_eef, 0.012)
+    thin_prop = thin_pos.copy()
+    thin_prop[3:, 1] = -0.00001
+    thin_p_bkt, thin_r_bkt = native.dat_project(
+        ContactSnapshot(thin_pos.copy(), thin_pairs), thin_prop, thin_pos, thin_faces, thin_edges, 0.012, 0.85
+    )
+    thin_p_full, thin_r_full = native.dat_project(
+        ContactSnapshot(thin_pos.copy(), ContactPairs(thin_pairs.vertex_ids, thin_pairs.face_ids, thin_pairs.edge_a, thin_pairs.edge_b)),
+        thin_prop, thin_pos, thin_faces, thin_edges, 0.012, 0.85,
+    )
+    assert thin_r_bkt == thin_r_full
+    assert float(np.min(thin_p_bkt[3:, 1])) > 0.0, f"Thin-triangle bucketed DAT crossed plane: {thin_p_bkt[3, 1]}"
+    np.testing.assert_allclose(thin_p_bkt, thin_p_full, atol=1e-7)
+    thin_bvh = native.create_collider_bvh(thin_tri, thin_faces)
+    _, _, tfids, tdists = thin_bvh.query(thin_pts[:1], 0.012)
+    assert int(tfids[0]) == 0 and abs(float(tdists[0]) - 0.00001) < 1e-6
+
+    # Regression: large common translation from high-magnitude reference coordinates
+    tri_large = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.5], [0.0, 1.0, 0.25]], dtype=np.float32)
+    pts_large = np.tile(np.array([[0.3671875, 0.2890625, 0.2578125]], dtype=np.float32), (65, 1))
+    x_large = np.concatenate([tri_large, pts_large], axis=0)
+    ref_large = (x_large + np.float32(100000.0)).astype(np.float32)
+    p_large = native.detect_self_contacts(ref_large, thin_faces, thin_edges, thin_vtf, thin_eef, 0.012)
+    g_lb = np.zeros_like(x_large)
+    g_lf = np.zeros_like(x_large)
+    native.cloth_contact_gradient(
+        x_large, x_large, thin_faces, thin_edges, p_large,
+        0.004, 1000.0, 0.0, 0.01, 1.0 / 120.0, 1e-5, g_lb, reference=ref_large,
+    )
+    native.cloth_contact_gradient(
+        x_large, x_large, thin_faces, thin_edges,
+        ContactPairs(p_large.vertex_ids, p_large.face_ids, p_large.edge_a, p_large.edge_b),
+        0.004, 1000.0, 0.0, 0.01, 1.0 / 120.0, 1e-5, g_lf,
+    )
+    assert float(np.linalg.norm(g_lf[3:])) > 1e-2
+    np.testing.assert_allclose(g_lb, g_lf, atol=1e-5)
+
+    # Regression: in-place mutation of writable filter array (>128 keys) invalidates cached filter table
+    n_v_mut = 600
+    mut_pos = np.zeros((n_v_mut, 3), dtype=np.float32)
+    mut_pos[0] = (0.0, 0.0, 0.0)
+    mut_pos[1] = (0.01, 0.0, 0.0)
+    mut_pos[2] = (0.0, 0.0, 0.01)
+    mut_pos[3:] = (0.002, 0.001, 0.002)
+    mut_keys = np.arange(0, 512, 2, dtype=np.int64)
+    p_mut1 = native.detect_self_contacts(mut_pos, thin_faces, thin_edges, mut_keys, thin_eef, 0.02)
+    v_set1 = set(p_mut1.vertex_ids.tolist())
+    assert 2 not in v_set1 and 3 in v_set1
+    mut_keys[1] = 3
+    p_mut2 = native.detect_self_contacts(mut_pos, thin_faces, thin_edges, mut_keys, thin_eef, 0.02)
+    v_set2 = set(p_mut2.vertex_ids.tolist())
+    assert 2 in v_set2 and 3 not in v_set2
+
+    print("[Parity] Phase 1 16-bucket contacts, JointBodyDAT buckets & NativeColliderBvh OK")
+
+
 if __name__ == "__main__":
     test_finite_difference_gradients()
     test_native_vs_numpy_parity()
     test_extended_features_fd_and_parity()
     test_per_component_scaling_parity()
+    test_phase1_bucketed_contacts_and_collider_bvh_parity()
     test_simulation_and_benchmark()
     print("\nALL CORE VERIFICATION TESTS PASSED!")
