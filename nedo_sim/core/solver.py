@@ -89,6 +89,11 @@ class SimConfig:
     use_native: bool = True
     gradient_clip: float = 0.0  # clip vertex gradient norms at this multiple of their median (0 = off)
     inference_device: str = "CPU"
+    scale_scope: str = "global"  # global | component
+
+    def __post_init__(self) -> None:
+        if self.scale_scope not in ("global", "component"):
+            raise ValueError(f"Unknown scale_scope: {self.scale_scope!r}")
 
 
 @dataclass
@@ -138,10 +143,19 @@ class NedoSolver:
         self.has_pins = len(self.pin_indices) > 0
 
         g_edges = model.graph_edges if self.is_volumetric else model.edges
-        self.graph = MeshGraph.build(g_edges, len(model.rest))
+        self._graph_global = MeshGraph.build(g_edges, len(model.rest))
+        self._graph_comp: MeshGraph | None = None
         # No single optimizer iteration should move a vertex farther than the object's own size.
         extent = float(np.linalg.norm(np.ptp(model.rest, axis=0))) if len(model.rest) else 0.0
-        self._max_log_scale = np.float32(math.log(extent)) if extent > 0.0 else None
+        self._global_extent = extent
+        self._global_max_log_scale: np.float32 | None = (
+            np.float32(math.log(extent)) if extent > 0.0 else None
+        )
+        self._comp_max_log_scale: np.ndarray | None = None
+        self._scale_scope_applied: str | None = None
+        self.graph = self._graph_global
+        self._max_log_scale: np.float32 | np.ndarray | None = self._global_max_log_scale
+        self._sync_scale_scope()
 
         # Precompute masses and bending weights
         self._update_derived_material()
@@ -175,6 +189,58 @@ class NedoSolver:
         from .native_bridge import numpy_backend_label
         return numpy_backend_label()
 
+    def _sync_scale_scope(self) -> None:
+        scope = self.config.scale_scope
+        if scope not in ("global", "component"):
+            raise ValueError(f"Unknown scale_scope: {scope!r}")
+        if scope == self._scale_scope_applied:
+            return
+        if scope == "component":
+            if self._graph_comp is None:
+                self._graph_comp = self._graph_global.with_components()
+                if self._graph_comp.component_ids is not None and self._graph_comp.num_components > 1:
+                    n_comp = self._graph_comp.num_components
+                    cids = self._graph_comp.component_ids
+                    rest = self.model.rest
+                    lo = np.full((n_comp, 3), np.inf, dtype=np.float64)
+                    hi = np.full((n_comp, 3), -np.inf, dtype=np.float64)
+                    np.minimum.at(lo, cids, rest)
+                    np.maximum.at(hi, cids, rest)
+                    extents = np.linalg.norm(np.maximum(hi - lo, 0.0), axis=-1)
+                    if self._global_extent > 0.0:
+                        extents = np.where(extents > 0.0, extents, self._global_extent)
+                    ceilings = np.where(extents > 0.0, np.log(np.maximum(extents, 1e-30)), np.inf)
+                    self._comp_max_log_scale = ceilings[:, None].astype(np.float32)
+            self.graph = self._graph_comp
+            self._max_log_scale = (
+                self._comp_max_log_scale
+                if self._graph_comp.num_components > 1
+                else self._global_max_log_scale
+            )
+        else:
+            self.graph = self._graph_global
+            self._max_log_scale = self._global_max_log_scale
+        self._scale_scope_applied = scope
+
+    def ensure_history(self, num_vertices: int, history: History | None) -> History:
+        n_comp = self.graph.num_components
+        if history is None:
+            return self.network.initial_history(num_vertices, components=n_comp)
+        cur_comp = int(history.log_scale.shape[0])
+        if cur_comp == n_comp:
+            return history
+        if cur_comp == 1 and n_comp > 1:
+            expanded = np.ascontiguousarray(
+                np.broadcast_to(history.log_scale, (n_comp, 3)), dtype=np.float32
+            )
+            return History(history.last_gradient, history.last_update, expanded)
+        if cur_comp > 1 and n_comp == 1:
+            reduced = np.ascontiguousarray(
+                history.log_scale.mean(axis=0, keepdims=True), dtype=np.float32
+            )
+            return History(history.last_gradient, history.last_update, reduced)
+        raise ValueError(f"history.log_scale has {cur_comp} components, expected {n_comp}")
+
     def _cpu_forward(self, grad, history, native):
         if native is not None and native.supports_network(self.network):
             return native.network_forward(self.network, grad, history, self.model.pinned,
@@ -182,16 +248,32 @@ class NedoSolver:
         return self.network.forward(grad, history, self.model.pinned, self.graph)
 
     def _gpu_forward(self, grad, history, native):
-        if native is not None and hasattr(native.lib, "network_features"):
+        comp_ids = self.graph.component_ids
+        n_comp = self.graph.num_components
+        use_comp = comp_ids is not None and n_comp > 1
+        if (
+            native is not None
+            and hasattr(native.lib, "network_features")
+            and (not use_comp or native.supports_component_scaling)
+        ):
             features = np.empty((len(grad), 9), dtype=np.float32)
             raw = np.empty_like(grad)
-            native.lib.network_features(len(grad), (
+            io_tuple = (
                 grad, history.last_gradient, history.last_update, history.log_scale,
                 self._pinned_u8, raw, features,
-            ))
+            )
+            if use_comp:
+                native.lib.network_features(len(grad), io_tuple, n_comp, comp_ids)
+            else:
+                native.lib.network_features(len(grad), io_tuple)
         else:
-            features, raw = self.network.node_features(grad, history, self.model.pinned)
-        update, result = self.network.finish(raw, history, *self._encoder.encode(features))
+            features, raw = self.network.node_features(
+                grad, history, self.model.pinned,
+                component_ids=comp_ids, num_components=n_comp,
+            )
+        update, result = self.network.finish(
+            raw, history, *self._encoder.encode(features), component_ids=comp_ids
+        )
         if not np.isfinite(update).all() or not np.isfinite(result.log_scale).all():
             raise FloatingPointError("Non-finite GPU result")
         return update, result
@@ -202,6 +284,8 @@ class NedoSolver:
         gpu = self._gpu_forward(grad, history, native)
         cpu = self._cpu_forward(grad, history, native)
         scale = np.exp(cpu[1].log_scale)
+        if self.graph.component_ids is not None and len(scale) > 1:
+            scale = scale[self.graph.component_ids]
         if (not np.allclose(cpu[1].log_scale, gpu[1].log_scale, atol=2e-4, rtol=0)
                 or not np.all(np.abs(cpu[0] - gpu[0]) <= scale * 1e-3)):
             raise ArithmeticError("GPU prediction differs from CPU")
@@ -222,7 +306,7 @@ class NedoSolver:
     def _forward(self, grad, history, native):
         # A device failure must leave the input history intact for the CPU retry.
         device = self.config.inference_device if self.config.use_native else "CPU"
-        key = (device, self.network)
+        key = (device, self.network, id(self.graph))
         try:
             if key != self._encoder_key:
                 from .gpu import create_encoder
@@ -291,6 +375,7 @@ class NedoSolver:
                 self._face_slope = None
 
     def create_state(self, initial_positions: np.ndarray | None = None) -> SimState:
+        self._sync_scale_scope()
         pos = (
             self.model.rest.copy()
             if initial_positions is None
@@ -322,7 +407,7 @@ class NedoSolver:
             positions=pos,
             velocity=vel,
             previous_velocity=vel.copy(),
-            history=self.network.initial_history(len(pos)),
+            history=self.network.initial_history(len(pos), components=self.graph.num_components),
             collision_snapshot=None,
             frame=0,
             active_faces=active_faces,
@@ -614,12 +699,39 @@ class NedoSolver:
         return grad
 
     def _clip_gradient(self, grad: np.ndarray) -> np.ndarray:
-        """Bound outlier vertex gradients before the optimizer normalizes by their object-wide RMS."""
+        """Bound outlier vertex gradients before the optimizer normalizes by their RMS."""
         ratio = self.config.gradient_clip
         if ratio <= 0.0:
             return grad
         # float64: a deep contact gradient can overflow a float32 norm.
         norms = np.linalg.norm(grad.astype(np.float64), axis=1)
+        comp_ids = self.graph.component_ids
+        if comp_ids is not None and self.graph.num_components > 1:
+            order = self.graph.component_order
+            offsets = self.graph.component_offsets
+            lengths = self.graph.component_lengths
+            if order is None or offsets is None or lengths is None:
+                order = np.argsort(comp_ids, kind="stable")
+                lengths = np.bincount(comp_ids, minlength=self.graph.num_components)
+                offsets = np.empty(self.graph.num_components, dtype=np.int32)
+                offsets[0] = 0
+                np.cumsum(lengths[:-1], out=offsets[1:])
+            pinned = self.model.pinned
+            for off, length in zip(offsets.tolist(), lengths.tolist()):
+                if length <= 0:
+                    continue
+                idx = order[off : off + length]
+                c_norms = norms[idx]
+                free = c_norms[~pinned[idx]]
+                free = free[free > 0.0]
+                if len(free) == 0:
+                    continue
+                limit = ratio * float(np.median(free))
+                over = c_norms > limit
+                if np.any(over):
+                    out_idx = idx[over]
+                    grad[out_idx] = (grad[out_idx] * (limit / c_norms[over])[:, None]).astype(np.float32)
+            return grad
         free = norms[~self.model.pinned]
         free = free[free > 0.0]
         if len(free) == 0:
@@ -771,8 +883,7 @@ class NedoSolver:
         )
 
         state.collision_snapshot = jdat.cloth_snapshot
-        if state.history is None:
-            state.history = self.network.initial_history(len(state.positions))
+        state.history = self.ensure_history(len(state.positions), state.history)
 
         for _ in range(max(1, int(cfg.iterations))):
             grad = self.compute_gradient(
@@ -808,17 +919,22 @@ class NedoSolver:
         return candidate
 
     def _limit_step(self, update: np.ndarray, history: History) -> tuple[np.ndarray, History]:
-        """Keep the optimizer's shared step size at or below the object's rest extent."""
+        """Keep each optimizer step scale at or below its mesh (or component) rest extent."""
         ceiling = self._max_log_scale
         if ceiling is None or not np.any(history.log_scale > ceiling):
             return update, history
-        log_scale = np.minimum(history.log_scale, ceiling)
-        update = (update * np.exp(log_scale - history.log_scale)).astype(np.float32, copy=False)
+        log_scale = np.ascontiguousarray(np.minimum(history.log_scale, ceiling), dtype=np.float32)
+        ratio = np.exp(log_scale - history.log_scale)
+        if self.graph.component_ids is not None and len(log_scale) > 1:
+            update = (update * ratio[self.graph.component_ids]).astype(np.float32, copy=False)
+        else:
+            update = (update * ratio).astype(np.float32, copy=False)
         return update, History(history.last_gradient, update, log_scale)
 
     def step(self, state: SimState, control: SimControl) -> None:
         """Advance simulation by one substep dt using the NeDO neural optimizer."""
         t0 = time.perf_counter()
+        self._sync_scale_scope()
         self._update_derived_material()
         cfg = self.config
         native = self._native if cfg.use_native else None
@@ -872,8 +988,7 @@ class NedoSolver:
                 state.collision_snapshot = self._detect_contacts(target)
                 candidate = target
 
-            if state.history is None:
-                state.history = self.network.initial_history(len(state.positions))
+            state.history = self.ensure_history(len(state.positions), state.history)
 
             # NeDO learned iterative optimization loop
             for _ in range(max(1, int(cfg.iterations))):
@@ -981,13 +1096,13 @@ class CoupledSolverGroup:
         curr_comb = np.empty((self.contacts.total_verts, 3), dtype=np.float32)
 
         for solver, st, ctrl, (v0, v1) in zip(self.solvers, states, controls, self.contacts.slices):
+            solver._sync_scale_scope()
             solver._update_derived_material()
             iner, tgt = solver._predict(st, ctrl)
             inerts.append(iner)
             targets[v0:v1] = tgt
             curr_comb[v0:v1] = st.positions
-            if st.history is None:
-                st.history = solver.network.initial_history(len(st.positions))
+            st.history = solver.ensure_history(len(st.positions), st.history)
 
         jdat = None
         body_prev = body_target = body_curr = None

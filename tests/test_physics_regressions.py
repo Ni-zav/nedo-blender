@@ -852,6 +852,117 @@ def test_ee_short_edge_crossing_and_dat_parity() -> None:
     print(f"[P1] Short-edge EE closest/DAT parity OK (s={s[0]:.3f}, t={t[0]:.3f}, diff={diff:.2e})")
 
 
+def test_per_component_scaling_decouples_islands() -> None:
+    """Two disconnected cloth islands must evolve identically to solo runs under scale_scope='component'."""
+    w, c = load_weights()
+    net = LearnedOptimizer(w, c)
+    v_a, f_a = make_grid(6, 6, size=0.4)
+    v_b, f_b = make_grid(6, 6, size=0.4)
+    v_b[:, 0] += 2.0  # Far apart so zero interaction
+    n_a = len(v_a)
+
+    # Island B solo reference (pinned at two corners)
+    pin_b = np.zeros(len(v_b), dtype=bool)
+    pin_b[[0, 5]] = True
+    model_b = build_cloth_model(v_b, f_b, pinned=pin_b, filter_rings=1)
+
+    # Combined disconnected mesh: island A pinned and stretched violently, island B same as solo
+    verts = np.concatenate([v_a, v_b], axis=0)
+    faces = np.concatenate([f_a, f_b + n_a], axis=0)
+    pin_ab = np.zeros(len(verts), dtype=bool)
+    pin_ab[:6] = True
+    pin_ab[n_a - 6:n_a] = True
+    pin_ab[n_a + 0] = True
+    pin_ab[n_a + 5] = True
+    model_ab = build_cloth_model(verts, faces, pinned=pin_ab, filter_rings=1)
+
+    pin_targets_b = v_b[pin_b].copy()
+    pin_targets_ab_calm = verts[pin_ab].copy()
+    pin_targets_ab = verts[pin_ab].copy()
+    # Pull one side of island A aggressively to create large gradients on component 0
+    pin_targets_ab[6:12, 0] += 0.35
+
+    for use_native in (False, True):
+        cfg_solo = SimConfig(
+            dt=1 / 240, iterations=6, enable_self_collision=False,
+            use_native=use_native, scale_scope="global",
+        )
+        slv_solo = NedoSolver(model_b, net, cfg_solo)
+        st_solo = slv_solo.create_state()
+        for _ in range(10):
+            slv_solo.step(st_solo, SimControl(pin_targets=pin_targets_b))
+
+        cfg_comp = SimConfig(
+            dt=1 / 240, iterations=6, enable_self_collision=False,
+            use_native=use_native, scale_scope="component",
+        )
+        slv_comp = NedoSolver(model_ab, net, cfg_comp)
+        assert slv_comp.graph.num_components == 2
+        st_comp = slv_comp.create_state()
+        assert st_comp.history.log_scale.shape == (2, 3)
+        for _ in range(10):
+            slv_comp.step(st_comp, SimControl(pin_targets=pin_targets_ab))
+
+        slv_comp_calm = NedoSolver(model_ab, net, cfg_comp)
+        st_comp_calm = slv_comp_calm.create_state()
+        for _ in range(10):
+            slv_comp_calm.step(st_comp_calm, SimControl(pin_targets=pin_targets_ab_calm))
+
+        # Same-shape A/B check proves zero cross-component leakage down to float32 precision
+        diff_invariance = float(np.max(np.abs(st_comp.positions[n_a:] - st_comp_calm.positions[n_a:])))
+        assert diff_invariance < 1e-6, (
+            f"{slv_comp.backend_name}: perturbing island A altered island B (diff={diff_invariance:.2e})"
+        )
+        # Solo-mesh comparison (allows tiny BLAS M=36 vs M=72 GEMM rounding drift over 60 iters)
+        diff_comp = float(np.max(np.abs(st_comp.positions[n_a:] - st_solo.positions)))
+        assert diff_comp < 5e-5, (
+            f"{slv_comp.backend_name}: component scope diverged from solo island B (diff={diff_comp:.2e})"
+        )
+
+        # Compare with global scope to confirm island A actually perturbs island B when coupled globally
+        cfg_glob = SimConfig(
+            dt=1 / 240, iterations=6, enable_self_collision=False,
+            use_native=use_native, scale_scope="global",
+        )
+        slv_glob = NedoSolver(model_ab, net, cfg_glob)
+        st_glob = slv_glob.create_state()
+        for _ in range(10):
+            slv_glob.step(st_glob, SimControl(pin_targets=pin_targets_ab))
+        diff_glob = float(np.max(np.abs(st_glob.positions[n_a:] - st_solo.positions)))
+        assert diff_glob > 1e-3 and diff_glob > diff_comp * 20.0, (
+            f"Expected global scope to couple islands, got diff_glob={diff_glob:.2e}, diff_comp={diff_comp:.2e}"
+        )
+
+        # Live scale_scope toggling mid-simulation: global -> component -> global
+        slv_glob.config.scale_scope = "component"
+        slv_glob.step(st_glob, SimControl(pin_targets=pin_targets_ab))
+        assert st_glob.history.log_scale.shape == (2, 3)
+        assert np.all(np.isfinite(st_glob.positions))
+        slv_glob.config.scale_scope = "global"
+        slv_glob.step(st_glob, SimControl(pin_targets=pin_targets_ab))
+        assert st_glob.history.log_scale.shape == (1, 3)
+        assert np.all(np.isfinite(st_glob.positions))
+
+        # Per-component gradient clipping must isolate each island's median (excluding pins & zeros)
+        clip_slv = NedoSolver(
+            model_ab, net,
+            SimConfig(use_native=use_native, scale_scope="component", gradient_clip=10.0),
+        )
+        g_clip = np.zeros((len(verts), 3), dtype=np.float32)
+        g_clip[:n_a, 1] = 100.0  # Island A has median 100
+        g_clip[n_a:, 1] = 1.0    # Island B has median 1 -> clip limit = 10
+        g_clip[n_a + 10, 1] = 50.0  # Outlier on island B (> 10, would be unclipped under global median)
+        g_clip[n_a + 11] = 0.0      # Zero-norm vertex excluded from island B median
+        clipped = clip_slv._clip_gradient(g_clip.copy())
+        np.testing.assert_allclose(clipped[n_a + 10], (0.0, 10.0, 0.0), rtol=1e-5)
+        np.testing.assert_allclose(clipped[10], (0.0, 100.0, 0.0), rtol=1e-5)
+
+        print(
+            f"[Scaling] {slv_comp.backend_name}: A->B leak={diff_invariance:.2e}, "
+            f"vs solo={diff_comp:.2e} (global coupling={diff_glob:.2e}), live toggle & clip OK"
+        )
+
+
 if __name__ == "__main__":
     test_collision_and_dat_c_vs_numpy_parity()
     test_numpy_dat_finds_oversized_edge_in_both_orders()
@@ -875,4 +986,5 @@ if __name__ == "__main__":
     test_coupled_heterogeneous_cloth_and_softbody()
     test_morton_reordering_parity()
     test_pc2_point_cache_roundtrip()
+    test_per_component_scaling_decouples_islands()
     print("\nALL P1 PHYSICS REGRESSION TESTS PASSED!")

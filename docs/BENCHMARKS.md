@@ -84,3 +84,45 @@ Measured in headless **Blender 5.3.0** on the same Apple M4 MacBook Air (AC powe
 
 - Over the **168-frame animated sphere twist & sway stress test** (`MULTI_LAYER` 1,682v + `SC + DAT` + `Subsurf L2`), v1.6.0 averaged **79.3 ms/frame (`12.6 FPS`)** with **`0` simulated cloth-cloth overlaps** and `+11.03 mm` minimum sphere clearance.
 - Async vs. Sync vertex positions verified bit-exact (`max diff = 0.00e+00`) in `tests/test_async_and_diagnostics.py` under Blender 5.3.0.
+
+---
+
+## 5. Apple M4 MacBook Air — Metal vs. Native CPU & Auto (v1.7.0)
+
+- **Hardware**: Apple M4 (10-core, arm64, AC power)
+- **OS**: macOS 27.2.1 (`arm64`)
+- **Python / NumPy**: Python 3.13.18 / NumPy 2.6.0 (CI wheel `nedo_blender_native-1.7.0-cp311-abi3-macosx_11_0_arm64.whl`)
+- **Checkpoint**: `2026-12-28` (`dt = 1/240`, `5` iterations, `10` measured substeps after warmup, Self-Col OFF)
+- **Commands**:
+  - `python scripts/benchmark.py --compare METAL --checkpoint 2026-12-28`
+  - `python scripts/benchmark.py --compare AUTO --checkpoint 2026-12-28`
+
+| Verts | Tris | `--compare METAL`: CPU Mean (P95) | `--compare METAL`: Metal Mean (P95) | Metal vs CPU | `--compare AUTO`: CPU Mean (P95) | `--compare AUTO`: Auto Mean (P95) | Auto Selected Backend | Finite |
+|---:|---:|---:|---:|---:|---:|---:|---|:---:|
+| 1,024 | 1,922 | 5.41 ms (6.07) | **5.00 ms** (7.46) | 1.08× | 5.46 ms (6.10) | **4.93 ms** (5.16) | Native C99 + Accelerate + GCD | Yes |
+| 5,041 | 9,800 | 17.66 ms (18.30) | **10.36 ms** (12.33) | **1.70×** | 17.44 ms (17.76) | 17.35 ms (18.00) | Native C99 + Accelerate + GCD | Yes |
+| 10,000 | 19,602 | 30.45 ms (31.08) | **16.68 ms** (18.30) | **1.83×** | 30.38 ms (30.95) | **16.41 ms** (16.91) | Metal + CPU physics (**1.85×**) | Yes |
+| 24,964 | 49,298 | 73.64 ms (79.40) | **48.05 ms** (53.15) | **1.53×** | 76.74 ms (87.67) | **47.03 ms** (60.57) | Metal + CPU physics (**1.63×**) | Yes |
+| 50,176 | 99,458 | **154.02 ms** (175.27) | 192.44 ms (235.82) | 0.80× | **151.14 ms** (168.56) | 176.68 ms (218.13) | Native C99 + Accelerate + GCD *(auto fallback)* | Yes |
+
+*Note*: At `50,176` vertices on Apple M4, Metal inference became slower than Accelerate CPU and `AUTO` automatically detected the slowdown and switched back to Native CPU with zero warnings.
+
+---
+
+## 6. Windows x64 — RTX 3060 CUDA vs. Native CPU & Auto (v1.7.0)
+
+- **Hardware**: AMD Ryzen 7 1700 (8C/16T) + NVIDIA GeForce RTX 3060 12 GB
+- **OS**: Windows-10-10.0.19045-SP0 (AMD64)
+- **Python / NumPy / PyTorch**: Python 3.12.10 / NumPy 2.6.0 / PyTorch `2.6.0+cu124` (CI wheel `nedo_blender_native-1.7.0-cp311-abi3-win_amd64.whl`)
+- **Checkpoint**: `2026-12-28` (`dt = 1/240`, `5` iterations, `10` measured substeps after warmup, Self-Col OFF)
+- **Commands**:
+  - `python scripts/benchmark.py --compare CUDA --checkpoint 2026-12-28`
+  - `python scripts/benchmark.py --compare AUTO --checkpoint 2026-12-28`
+
+| Verts | Tris | `--compare CUDA`: CPU Mean (P95) | `--compare CUDA`: CUDA Mean (P95) | CUDA vs CPU | `--compare AUTO`: CPU Mean (P95) | `--compare AUTO`: Auto Mean (P95) | Auto Selected Backend | Finite |
+|---:|---:|---:|---:|---:|---:|---:|---|:---:|
+| 1,024 | 1,922 | 20.43 ms (22.29) | **10.05 ms** (11.40) | **2.03×** | 20.62 ms (21.51) | 20.74 ms (23.17) | Native C99 + Win32 TP + AVX2/FMA | Yes |
+| 5,041 | 9,800 | 73.21 ms (77.25) | **16.45 ms** (17.57) | **4.45×** | 82.62 ms (88.18) | 83.40 ms (87.86) | Native C99 + Win32 TP + AVX2/FMA | Yes |
+| 10,000 | 19,602 | 131.16 ms (146.03) | **22.69 ms** (23.21) | **5.78×** | 161.67 ms (184.85) | **26.52 ms** (30.01) | CUDA + CPU physics (**6.10×**) | Yes |
+| 24,964 | 49,298 | 375.38 ms (399.43) | **40.99 ms** (43.87) | **9.16×** | 477.63 ms (546.63) | **44.31 ms** (49.20) | CUDA + CPU physics (**10.78×**) | Yes |
+| 50,176 | 99,458 | 808.00 ms (854.53) | **86.48 ms** (95.41) | **9.34×** | 773.31 ms (793.90) | **87.83 ms** (97.64) | CUDA + CPU physics (**8.80×**) | Yes |

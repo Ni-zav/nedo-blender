@@ -317,10 +317,21 @@ class NedoSceneProperties(bpy.types.PropertyGroup):
     gradient_clip: FloatProperty(
         name="Gradient Clip",
         description=(
-            "Limit each vertex gradient to this multiple of the object's median gradient before the neural "
-            "optimizer (0 = off). Try 300 when a fast collider leaves cloth over-stretched"
+            "Limit each vertex gradient to this multiple of the unpinned, nonzero median gradient before the "
+            "neural optimizer (0 = off; uses the whole object under Global scope or each disconnected island "
+            "under Per-Component scope, so changing Scale Scope can alter the clip threshold). Try 300 when a "
+            "fast collider leaves cloth over-stretched"
         ),
         default=0.0, min=0.0, soft_max=1000.0,
+    )
+    scale_scope: EnumProperty(
+        name="Scale Scope",
+        description="Share optimizer step scale across the whole mesh or decouple disconnected mesh islands",
+        items=[
+            ("global", "Global", "Share one normalization and step-size controller across the entire mesh"),
+            ("component", "Per-Component", "Normalize and scale each disconnected mesh island independently"),
+        ],
+        default="global",
     )
     backend: EnumProperty(
         name="Compute Backend",

@@ -37,6 +37,30 @@ The **Bundled Model** menu includes the December 8 and December 28 upstream chec
 
 ## Verified Benchmarks
 
+### GPU Inference vs. Native CPU (v1.7.0, `2026-12-28` Checkpoint)
+
+Core solver substep timings (`dt = 1/240`, `5` NeDO iterations, Self-Col OFF, `scripts/benchmark.py --compare <DEVICE> --checkpoint 2026-12-28`; full tables in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)):
+
+#### Windows x64 — AMD Ryzen 7 1700 + NVIDIA GeForce RTX 3060 12 GB (`PyTorch 2.6.0+cu124`)
+
+| Vertices | Native CPU Mean (P95) | CUDA Mean (P95) | CUDA Speedup | Auto Backend & Mean |
+|---:|---:|---:|---:|---|
+| 1,024 | 20.43 ms (22.29) | **10.05 ms** (11.40) | **2.03×** | Native CPU (`20.74 ms`, `< 8,192v`) |
+| 5,041 | 73.21 ms (77.25) | **16.45 ms** (17.57) | **4.45×** | Native CPU (`83.40 ms`, `< 8,192v`) |
+| 10,000 | 131.16 ms (146.03) | **22.69 ms** (23.21) | **5.78×** | CUDA + CPU physics (**26.52 ms**) |
+| 24,964 | 375.38 ms (399.43) | **40.99 ms** (43.87) | **9.16×** | CUDA + CPU physics (**44.31 ms**) |
+| 50,176 | 808.00 ms (854.53) | **86.48 ms** (95.41) | **9.34×** | CUDA + CPU physics (**87.83 ms**) |
+
+#### macOS arm64 — Apple M4 MacBook Air (`macOS 27.2.1`, bundled Metal wheel)
+
+| Vertices | Native CPU Mean (P95) | Metal Mean (P95) | Metal Speedup | Auto Backend & Mean |
+|---:|---:|---:|---:|---|
+| 1,024 | 5.41 ms (6.07) | **5.00 ms** (7.46) | 1.08× | Native CPU (`4.93 ms`, `< 8,192v`) |
+| 5,041 | 17.66 ms (18.30) | **10.36 ms** (12.33) | **1.70×** | Native CPU (`17.35 ms`, `< 8,192v`) |
+| 10,000 | 30.45 ms (31.08) | **16.68 ms** (18.30) | **1.83×** | Metal + CPU physics (**16.41 ms**) |
+| 24,964 | 73.64 ms (79.40) | **48.05 ms** (53.15) | **1.53×** | Metal + CPU physics (**47.03 ms**) |
+| 50,176 | **154.02 ms** (175.27) | 192.44 ms (235.82) | 0.80× | Native CPU (`176.68 ms`, auto fallback) |
+
 ### Apple M4 MacBook Air (macOS arm64 — v1.6.0)
 
 Core solver timings (`dt = 1/240`, `5` NeDO iterations, AC power, `scripts/benchmark.py`; full report in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)):

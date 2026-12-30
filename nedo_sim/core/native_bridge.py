@@ -29,6 +29,7 @@ class NativeBackend:
                 raise AttributeError(f"Missing callable kernel {kernel}")
         self.lib = module
         self._detect_surface_contacts = getattr(module, "nedo_detect_surface_contacts", None)
+        self._supports_component_scaling = bool(getattr(module, "SUPPORTS_COMPONENT_SCALING", False))
         self.name = module.nedo_backend_info()
         self._contact_lock = Lock()
 
@@ -140,6 +141,10 @@ class NativeBackend:
     @property
     def supports_surface_contacts(self) -> bool:
         return callable(self._detect_surface_contacts)
+
+    @property
+    def supports_component_scaling(self) -> bool:
+        return self._supports_component_scaling
 
     def detect_self_contacts(
         self,
@@ -260,21 +265,28 @@ class NativeBackend:
         pinned_u8: np.ndarray | None = None,
     ) -> tuple[np.ndarray, History]:
         n = len(grad)
+        n_comp = graph.num_components
+        use_comp = graph.component_ids is not None and n_comp > 1
+        if n == 0 or not self.supports_network(net) or (use_comp and not self.supports_component_scaling):
+            return net.forward(grad, history, pinned, graph)
         raw_grad = np.empty((n, 3), dtype=np.float32)
         update = np.empty((n, 3), dtype=np.float32)
-        log_scale = np.empty((1, 3), dtype=np.float32)
+        log_scale = np.empty((n_comp, 3), dtype=np.float32)
         pin_u8 = pinned_u8 if pinned_u8 is not None else np.ascontiguousarray(pinned, dtype=np.uint8)
-
-        if n == 0 or not self.supports_network(net):
-            return net.forward(grad, history, pinned, graph)
+        io_tuple = (
+            grad, history.last_gradient, history.last_update, history.log_scale,
+            pin_u8, graph.neighbors, graph.row_ptr, raw_grad, update, log_scale,
+        )
         try:
-            rc = self.lib.network_forward(
-                n, net.width, net.depth, self._network_weights(net),
-                (
-                    grad, history.last_gradient, history.last_update, history.log_scale,
-                    pin_u8, graph.neighbors, graph.row_ptr, raw_grad, update, log_scale,
-                ),
-            )
+            if use_comp:
+                rc = self.lib.network_forward(
+                    n, net.width, net.depth, self._network_weights(net),
+                    io_tuple, n_comp, graph.component_ids,
+                )
+            else:
+                rc = self.lib.network_forward(
+                    n, net.width, net.depth, self._network_weights(net), io_tuple,
+                )
         except MemoryError:
             rc = -1
         if rc != 0:
