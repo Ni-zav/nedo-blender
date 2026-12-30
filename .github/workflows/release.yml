@@ -14,8 +14,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
       - name: Download published wheels from PyPI
@@ -27,7 +27,7 @@ jobs:
         run: |
           python scripts/package_addon.py --platform all macos-arm64 windows-x64 linux-x64 numpy
           cd dist && sha256sum -c SHA256SUMS.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: nedo-sim-release-bundle
           path: dist/
