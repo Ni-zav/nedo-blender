@@ -415,7 +415,7 @@ static void test_bloom_filter_buckets_and_collider_bvh(void) {
     }
     assert(n_keys > 128);
     assert(ensure_filter_table(&ft, keys, n_keys, n_rows, n_cols) == 1);
-    /* Second call exercises fingerprint cache hit */
+    /* Second call exercises cache hit; in-place edit between sampled indices must invalidate */
     assert(ensure_filter_table(&ft, keys, n_keys, n_rows, n_cols) == 1);
     for (int r = 0; r < n_rows; ++r) {
         for (int c = 0; c < n_cols; ++c) {
@@ -423,6 +423,12 @@ static void test_bloom_filter_buckets_and_collider_bvh(void) {
             assert(filter_table_contains(&ft, r, c) == binary_search_i64(keys, n_keys, k));
         }
     }
+    int64_t old_k1 = keys[1];
+    keys[1] = old_k1 + 1;
+    assert(ensure_filter_table(&ft, keys, n_keys, n_rows, n_cols) == 1);
+    assert(filter_table_contains(&ft, (int)(old_k1 / n_cols), (int)(old_k1 % n_cols)) == 0);
+    assert(filter_table_contains(&ft, (int)((old_k1 + 1) / n_cols), (int)((old_k1 + 1) % n_cols)) == 1);
+    keys[1] = old_k1;
     /* Out-of-range row/col queries are safe */
     assert(filter_table_contains(&ft, -1, 0) == 0);
     assert(filter_table_contains(&ft, n_rows, 0) == 0);
@@ -614,6 +620,16 @@ static void test_bloom_filter_buckets_and_collider_bvh(void) {
     nedo_collider_bvh_query(cbvh, 1, q_moved, 0.25f, op0, on0, &of0, &od0);
     assert(of0 >= 0 && fabsf(op0[0] - 1.5f) < 1e-5f && fabsf(on0[0] - 1.0f) < 1e-5f && fabsf(od0 - 0.1f) < 1e-5f);
     nedo_collider_bvh_destroy(cbvh);
+
+    /* 4. Thin triangle precision in tri_closest_voronoi, bucketed DAT, and collider BVH */
+    float thin_v[3 * 3] = { 0.0f, 0.0f, 0.0f,  0.01f, 0.0f, 0.0f,  0.005f, 0.0f, 0.00005f };
+    int32_t thin_t[3] = { 0, 1, 2 };
+    NedoColliderBvh *tbvh = nedo_collider_bvh_create(3, thin_v, 1, thin_t);
+    assert(tbvh != NULL);
+    float tq[3] = { 0.005f, 0.00001f, 0.000025f };
+    nedo_collider_bvh_query(tbvh, 1, tq, 0.012f, op0, on0, &of0, &od0);
+    assert(of0 == 0 && fabsf(od0 - 0.00001f) < 1e-6f);
+    nedo_collider_bvh_destroy(tbvh);
     printf("[ASan] Bloom filter, 16-bucket contacts & refittable collider BVH OK\n");
 }
 

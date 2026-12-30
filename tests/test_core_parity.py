@@ -535,8 +535,72 @@ def test_phase1_bucketed_contacts_and_collider_bvh_parity() -> None:
     assert np.array_equal(fids >= 0, fids2 >= 0)
     hit = fids >= 0
     np.testing.assert_allclose(pts2[hit] - shift, pts[hit], atol=1e-5)
-    np.testing.assert_allclose(nrm2[hit], nrm[hit], atol=5e-5)
+    assert float(np.min(np.sum(nrm2[hit] * nrm[hit], axis=-1))) > 0.9999
+    away = hit & (dist > 1e-3)
+    np.testing.assert_allclose(nrm2[away], nrm[away], atol=2e-4)
     np.testing.assert_allclose(dist2[hit], dist[hit], atol=1e-5)
+
+    # Regression: thin triangle (area^2 < 1e-12) bucketed DAT and collider BVH precision
+    thin_tri = np.array([[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.005, 0.0, 0.00005]], dtype=np.float32)
+    thin_pts = np.tile(np.array([[0.005, 0.00001, 0.000025]], dtype=np.float32), (65, 1))
+    thin_pos = np.concatenate([thin_tri, thin_pts], axis=0)
+    thin_faces = np.array([[0, 1, 2]], dtype=np.int32)
+    thin_edges = np.array([[0, 1], [1, 2], [0, 2]], dtype=np.int32)
+    thin_vtf = np.array([0, 1, 2], dtype=np.int64)
+    thin_eef = np.empty(0, dtype=np.int64)
+    thin_pairs = native.detect_self_contacts(thin_pos, thin_faces, thin_edges, thin_vtf, thin_eef, 0.012)
+    thin_prop = thin_pos.copy()
+    thin_prop[3:, 1] = -0.00001
+    thin_p_bkt, thin_r_bkt = native.dat_project(
+        ContactSnapshot(thin_pos.copy(), thin_pairs), thin_prop, thin_pos, thin_faces, thin_edges, 0.012, 0.85
+    )
+    thin_p_full, thin_r_full = native.dat_project(
+        ContactSnapshot(thin_pos.copy(), ContactPairs(thin_pairs.vertex_ids, thin_pairs.face_ids, thin_pairs.edge_a, thin_pairs.edge_b)),
+        thin_prop, thin_pos, thin_faces, thin_edges, 0.012, 0.85,
+    )
+    assert thin_r_bkt == thin_r_full
+    assert float(np.min(thin_p_bkt[3:, 1])) > 0.0, f"Thin-triangle bucketed DAT crossed plane: {thin_p_bkt[3, 1]}"
+    np.testing.assert_allclose(thin_p_bkt, thin_p_full, atol=1e-7)
+    thin_bvh = native.create_collider_bvh(thin_tri, thin_faces)
+    _, _, tfids, tdists = thin_bvh.query(thin_pts[:1], 0.012)
+    assert int(tfids[0]) == 0 and abs(float(tdists[0]) - 0.00001) < 1e-6
+
+    # Regression: large common translation from high-magnitude reference coordinates
+    tri_large = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.5], [0.0, 1.0, 0.25]], dtype=np.float32)
+    pts_large = np.tile(np.array([[0.3671875, 0.2890625, 0.2578125]], dtype=np.float32), (65, 1))
+    x_large = np.concatenate([tri_large, pts_large], axis=0)
+    ref_large = (x_large + np.float32(100000.0)).astype(np.float32)
+    p_large = native.detect_self_contacts(ref_large, thin_faces, thin_edges, thin_vtf, thin_eef, 0.012)
+    g_lb = np.zeros_like(x_large)
+    g_lf = np.zeros_like(x_large)
+    native.cloth_contact_gradient(
+        x_large, x_large, thin_faces, thin_edges, p_large,
+        0.004, 1000.0, 0.0, 0.01, 1.0 / 120.0, 1e-5, g_lb, reference=ref_large,
+    )
+    native.cloth_contact_gradient(
+        x_large, x_large, thin_faces, thin_edges,
+        ContactPairs(p_large.vertex_ids, p_large.face_ids, p_large.edge_a, p_large.edge_b),
+        0.004, 1000.0, 0.0, 0.01, 1.0 / 120.0, 1e-5, g_lf,
+    )
+    assert float(np.linalg.norm(g_lf[3:])) > 1e-2
+    np.testing.assert_allclose(g_lb, g_lf, atol=1e-5)
+
+    # Regression: in-place mutation of writable filter array (>128 keys) invalidates cached filter table
+    n_v_mut = 600
+    mut_pos = np.zeros((n_v_mut, 3), dtype=np.float32)
+    mut_pos[0] = (0.0, 0.0, 0.0)
+    mut_pos[1] = (0.01, 0.0, 0.0)
+    mut_pos[2] = (0.0, 0.0, 0.01)
+    mut_pos[3:] = (0.002, 0.001, 0.002)
+    mut_keys = np.arange(0, 512, 2, dtype=np.int64)
+    p_mut1 = native.detect_self_contacts(mut_pos, thin_faces, thin_edges, mut_keys, thin_eef, 0.02)
+    v_set1 = set(p_mut1.vertex_ids.tolist())
+    assert 2 not in v_set1 and 3 in v_set1
+    mut_keys[1] = 3
+    p_mut2 = native.detect_self_contacts(mut_pos, thin_faces, thin_edges, mut_keys, thin_eef, 0.02)
+    v_set2 = set(p_mut2.vertex_ids.tolist())
+    assert 2 in v_set2 and 3 not in v_set2
+
     print("[Parity] Phase 1 16-bucket contacts, JointBodyDAT buckets & NativeColliderBvh OK")
 
 

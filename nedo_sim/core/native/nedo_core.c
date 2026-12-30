@@ -1417,12 +1417,12 @@ static inline void bucket_push(NedoPairBucket *bk, int32_t va, int32_t vb, uint8
 
 /* Cached per-row 128-bit Bloom + compact CSR topological filter (exact match to binary_search_i64). */
 typedef struct {
-    const int64_t *src_ptr;
     int n_filt;
     int num_rows;
     int num_cols;
-    uint64_t fingerprint;
     int valid;
+    int64_t *cached_keys;
+    size_t cached_keys_cap;
     int32_t *row_off;
     size_t row_off_cap;
     uint64_t *bloom0;
@@ -1432,34 +1432,24 @@ typedef struct {
     size_t cols_cap;
 } NedoFilterTable;
 
-static uint64_t filter_fingerprint(const int64_t *filt, int n_filt, int num_rows, int num_cols) {
-    uint64_t h = 14695981039346656037ULL;
-    h = (h ^ (uint64_t)(uint32_t)n_filt) * 1099511628211ULL;
-    h = (h ^ (uint64_t)(uint32_t)num_rows) * 1099511628211ULL;
-    h = (h ^ (uint64_t)(uint32_t)num_cols) * 1099511628211ULL;
-    if (n_filt <= 128) {
-        for (int i = 0; i < n_filt; ++i) {
-            h = (h ^ (uint64_t)filt[i]) * 1099511628211ULL;
-        }
-    } else {
-        for (int s = 0; s < 128; ++s) {
-            int idx = (int)(((int64_t)s * (int64_t)(n_filt - 1)) / 127);
-            h = (h ^ (uint64_t)filt[idx]) * 1099511628211ULL;
-        }
-    }
-    return h;
-}
-
 static int ensure_filter_table(
     NedoFilterTable *ft, const int64_t *filt, int n_filt, int num_rows, int num_cols
 ) {
     if (!filt || n_filt <= 0 || num_rows <= 0 || num_cols <= 0) {
         return 0;
     }
-    uint64_t fp = filter_fingerprint(filt, n_filt, num_rows, num_cols);
-    if (ft->valid && ft->src_ptr == filt && ft->n_filt == n_filt &&
-        ft->num_rows == num_rows && ft->num_cols == num_cols && ft->fingerprint == fp) {
+    if (ft->valid && ft->n_filt == n_filt && ft->num_rows == num_rows &&
+        ft->num_cols == num_cols && ft->cached_keys &&
+        memcmp(ft->cached_keys, filt, (size_t)n_filt * sizeof(int64_t)) == 0) {
         return 1;
+    }
+    size_t need_keys = (size_t)n_filt;
+    if (need_keys > ft->cached_keys_cap) {
+        size_t nc = need_keys + (need_keys >> 2) + 256;
+        int64_t *pk = (int64_t *)realloc(ft->cached_keys, nc * sizeof(int64_t));
+        if (!pk) { ft->valid = 0; return 0; }
+        ft->cached_keys = pk;
+        ft->cached_keys_cap = nc;
     }
     size_t need_off = (size_t)num_rows + 1u;
     if (need_off > ft->row_off_cap) {
@@ -1529,17 +1519,17 @@ static int ensure_filter_table(
         if (k < 0 || k >= max_key) continue;
         ft->cols[pos++] = (int32_t)(k % num_cols);
     }
-    ft->src_ptr = filt;
+    memcpy(ft->cached_keys, filt, (size_t)n_filt * sizeof(int64_t));
     ft->n_filt = n_filt;
     ft->num_rows = num_rows;
     ft->num_cols = num_cols;
-    ft->fingerprint = fp;
     ft->valid = 1;
     return 1;
 }
 
 static void filter_table_free(NedoFilterTable *ft) {
     if (!ft) return;
+    free(ft->cached_keys);
     free(ft->row_off);
     free(ft->bloom0);
     free(ft->bloom1);
@@ -1605,61 +1595,131 @@ static inline int tri_closest_voronoi(
     const float a[3], const float b[3], const float c[3], const float p[3],
     float closest[3], float bary[3]
 ) {
-    float ab[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
-    float ac[3] = { c[0] - a[0], c[1] - a[1], c[2] - a[2] };
-    float ap[3] = { p[0] - a[0], p[1] - a[1], p[2] - a[2] };
-    float d1 = dot3(ab, ap), d2 = dot3(ac, ap);
-    if (d1 <= 0.0f && d2 <= 0.0f) {
+    double ax = (double)a[0], ay = (double)a[1], az = (double)a[2];
+    double bx = (double)b[0], by = (double)b[1], bz = (double)b[2];
+    double cx = (double)c[0], cy = (double)c[1], cz = (double)c[2];
+    double px = (double)p[0], py = (double)p[1], pz = (double)p[2];
+
+    double abx = bx - ax, aby = by - ay, abz = bz - az;
+    double acx = cx - ax, acy = cy - ay, acz = cz - az;
+    double apx = px - ax, apy = py - ay, apz = pz - az;
+    double d1 = abx * apx + aby * apy + abz * apz;
+    double d2 = acx * apx + acy * apy + acz * apz;
+    if (d1 <= 0.0 && d2 <= 0.0) {
         closest[0] = a[0]; closest[1] = a[1]; closest[2] = a[2];
         bary[0] = 1.0f; bary[1] = 0.0f; bary[2] = 0.0f;
         return 0;
     }
-    float bp[3] = { p[0] - b[0], p[1] - b[1], p[2] - b[2] };
-    float d3 = dot3(ab, bp), d4 = dot3(ac, bp);
-    if (d3 >= 0.0f && d4 <= d3) {
+
+    double bpx = px - bx, bpy = py - by, bpz = pz - bz;
+    double d3 = abx * bpx + aby * bpy + abz * bpz;
+    double d4 = acx * bpx + acy * bpy + acz * bpz;
+    if (d3 >= 0.0 && d4 <= d3) {
         closest[0] = b[0]; closest[1] = b[1]; closest[2] = b[2];
         bary[0] = 0.0f; bary[1] = 1.0f; bary[2] = 0.0f;
         return 1;
     }
-    float vc = d1 * d4 - d3 * d2;
-    if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
-        float v = d1 / (d1 - d3 > 1e-12f ? d1 - d3 : 1e-12f);
-        closest[0] = a[0] + v * ab[0]; closest[1] = a[1] + v * ab[1]; closest[2] = a[2] + v * ab[2];
-        bary[0] = 1.0f - v; bary[1] = v; bary[2] = 0.0f;
+
+    double vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
+        double e_den = d1 - d3;
+        double v = e_den > 0.0 ? clampd(d1 / e_den, 0.0, 1.0) : 0.0;
+        closest[0] = (float)(ax + v * abx);
+        closest[1] = (float)(ay + v * aby);
+        closest[2] = (float)(az + v * abz);
+        bary[0] = (float)(1.0 - v); bary[1] = (float)v; bary[2] = 0.0f;
         return 3;
     }
-    float cp[3] = { p[0] - c[0], p[1] - c[1], p[2] - c[2] };
-    float d5 = dot3(ab, cp), d6 = dot3(ac, cp);
-    if (d6 >= 0.0f && d5 <= d6) {
+
+    double cpx = px - cx, cpy = py - cy, cpz = pz - cz;
+    double d5 = abx * cpx + aby * cpy + abz * cpz;
+    double d6 = acx * cpx + acy * cpy + acz * cpz;
+    if (d6 >= 0.0 && d5 <= d6) {
         closest[0] = c[0]; closest[1] = c[1]; closest[2] = c[2];
         bary[0] = 0.0f; bary[1] = 0.0f; bary[2] = 1.0f;
         return 2;
     }
-    float vb = d5 * d2 - d1 * d6;
-    if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
-        float w = d2 / (d2 - d6 > 1e-12f ? d2 - d6 : 1e-12f);
-        closest[0] = a[0] + w * ac[0]; closest[1] = a[1] + w * ac[1]; closest[2] = a[2] + w * ac[2];
-        bary[0] = 1.0f - w; bary[1] = 0.0f; bary[2] = w;
+
+    double vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
+        double e_den = d2 - d6;
+        double w = e_den > 0.0 ? clampd(d2 / e_den, 0.0, 1.0) : 0.0;
+        closest[0] = (float)(ax + w * acx);
+        closest[1] = (float)(ay + w * acy);
+        closest[2] = (float)(az + w * acz);
+        bary[0] = (float)(1.0 - w); bary[1] = 0.0f; bary[2] = (float)w;
         return 5;
     }
-    float va = d3 * d6 - d5 * d4;
-    if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
-        float denom = (d4 - d3) + (d5 - d6);
-        float w = (d4 - d3) / (denom > 1e-12f ? denom : 1e-12f);
-        closest[0] = b[0] + w * (c[0] - b[0]);
-        closest[1] = b[1] + w * (c[1] - b[1]);
-        closest[2] = b[2] + w * (c[2] - b[2]);
-        bary[0] = 0.0f; bary[1] = 1.0f - w; bary[2] = w;
+
+    double va = d3 * d6 - d5 * d4;
+    if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
+        double e_den = (d4 - d3) + (d5 - d6);
+        double w = e_den > 0.0 ? clampd((d4 - d3) / e_den, 0.0, 1.0) : 0.0;
+        closest[0] = (float)(bx + w * (cx - bx));
+        closest[1] = (float)(by + w * (cy - by));
+        closest[2] = (float)(bz + w * (cz - bz));
+        bary[0] = 0.0f; bary[1] = (float)(1.0 - w); bary[2] = (float)w;
         return 4;
     }
-    float denom = va + vb + vc;
-    float inv_d = 1.0f / (denom > 1e-12f ? denom : 1e-12f);
-    float v = vb * inv_d, w = vc * inv_d, u = 1.0f - v - w;
-    closest[0] = u * a[0] + v * b[0] + w * c[0];
-    closest[1] = u * a[1] + v * b[1] + w * c[1];
-    closest[2] = u * a[2] + v * b[2] + w * c[2];
-    bary[0] = u; bary[1] = v; bary[2] = w;
-    return 6;
+
+    double ab2 = abx * abx + aby * aby + abz * abz;
+    double ac2 = acx * acx + acy * acy + acz * acz;
+    double e_scale = ab2 + ac2;
+    double denom = va + vb + vc;
+    if (denom > 1.0e-24 * e_scale * e_scale && denom > 1.0e-300) {
+        double inv_d = 1.0 / denom;
+        double v = vb * inv_d, w = vc * inv_d, u = 1.0 - v - w;
+        closest[0] = (float)(u * ax + v * bx + w * cx);
+        closest[1] = (float)(u * ay + v * by + w * cy);
+        closest[2] = (float)(u * az + v * bz + w * cz);
+        bary[0] = (float)u; bary[1] = (float)v; bary[2] = (float)w;
+        return 6;
+    }
+
+    /* Degenerate/collinear triangle fallback: pick closest point across the 3 edges. */
+    double best_d2 = apx * apx + apy * apy + apz * apz;
+    double best_p[3] = { ax, ay, az };
+    double best_b[3] = { 1.0, 0.0, 0.0 };
+    int best_reg = 0;
+
+    if (ab2 > 0.0) {
+        double t = clampd(d1 / ab2, 0.0, 1.0);
+        double qx = ax + t * abx, qy = ay + t * aby, qz = az + t * abz;
+        double d2_e = (px - qx) * (px - qx) + (py - qy) * (py - qy) + (pz - qz) * (pz - qz);
+        if (d2_e < best_d2) {
+            best_d2 = d2_e;
+            best_p[0] = qx; best_p[1] = qy; best_p[2] = qz;
+            best_b[0] = 1.0 - t; best_b[1] = t; best_b[2] = 0.0;
+            best_reg = (t <= 0.0) ? 0 : (t >= 1.0 ? 1 : 3);
+        }
+    }
+    if (ac2 > 0.0) {
+        double t = clampd(d2 / ac2, 0.0, 1.0);
+        double qx = ax + t * acx, qy = ay + t * acy, qz = az + t * acz;
+        double d2_e = (px - qx) * (px - qx) + (py - qy) * (py - qy) + (pz - qz) * (pz - qz);
+        if (d2_e < best_d2) {
+            best_d2 = d2_e;
+            best_p[0] = qx; best_p[1] = qy; best_p[2] = qz;
+            best_b[0] = 1.0 - t; best_b[1] = 0.0; best_b[2] = t;
+            best_reg = (t <= 0.0) ? 0 : (t >= 1.0 ? 2 : 5);
+        }
+    }
+    double bcx = cx - bx, bcy = cy - by, bcz = cz - bz;
+    double bc2 = bcx * bcx + bcy * bcy + bcz * bcz;
+    if (bc2 > 0.0) {
+        double t = clampd((bpx * bcx + bpy * bcy + bpz * bcz) / bc2, 0.0, 1.0);
+        double qx = bx + t * bcx, qy = by + t * bcy, qz = bz + t * bcz;
+        double d2_e = (px - qx) * (px - qx) + (py - qy) * (py - qy) + (pz - qz) * (pz - qz);
+        if (d2_e < best_d2) {
+            best_d2 = d2_e;
+            best_p[0] = qx; best_p[1] = qy; best_p[2] = qz;
+            best_b[0] = 0.0; best_b[1] = 1.0 - t; best_b[2] = t;
+            best_reg = (t <= 0.0) ? 1 : (t >= 1.0 ? 2 : 4);
+        }
+    }
+    closest[0] = (float)best_p[0]; closest[1] = (float)best_p[1]; closest[2] = (float)best_p[2];
+    bary[0] = (float)best_b[0]; bary[1] = (float)best_b[1]; bary[2] = (float)best_b[2];
+    return best_reg;
 }
 
 static inline void tri_closest_point(
@@ -1832,13 +1892,19 @@ static void vt_bvh_query_chunk(int cid, int s, int e, void *vctx) {
         float qlo0 = mn0 - r, qlo1 = mn1 - r, qlo2 = mn2 - r;
         float qhi0 = mx0 + r, qhi1 = mx1 + r, qhi2 = mx2 + r;
 
-        float fn[3] = { 0.0f, 0.0f, 0.0f };
-        float nn = 0.0f;
+        double fn[3] = { 0.0, 0.0, 0.0 };
+        double nn = 0.0;
         if (compute_buckets) {
-            float ab[3] = { p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2] };
-            float ac[3] = { p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2] };
-            cross3(ab, ac, fn);
-            nn = dot3(fn, fn);
+            double ab0 = (double)p1[0] - (double)p0[0];
+            double ab1 = (double)p1[1] - (double)p0[1];
+            double ab2 = (double)p1[2] - (double)p0[2];
+            double ac0 = (double)p2[0] - (double)p0[0];
+            double ac1 = (double)p2[1] - (double)p0[1];
+            double ac2 = (double)p2[2] - (double)p0[2];
+            fn[0] = ab1 * ac2 - ab2 * ac1;
+            fn[1] = ab2 * ac0 - ab0 * ac2;
+            fn[2] = ab0 * ac1 - ab1 * ac0;
+            nn = fn[0] * fn[0] + fn[1] * fn[1] + fn[2] * fn[2];
         }
 
         int sp = 0;
@@ -1872,9 +1938,10 @@ static void vt_bvh_query_chunk(int cid, int s, int e, void *vctx) {
                     }
                     uint8_t bkt = 0u;
                     if (compute_buckets) {
-                        float ap[3] = { pv[0] - p0[0], pv[1] - p0[1], pv[2] - p0[2] };
-                        float dp = dot3(ap, fn);
-                        if (nn > 0.0f && dp * dp >= r2_b16 * nn) {
+                        double dp = ((double)pv[0] - (double)p0[0]) * fn[0]
+                                  + ((double)pv[1] - (double)p0[1]) * fn[1]
+                                  + ((double)pv[2] - (double)p0[2]) * fn[2];
+                        if (nn > 1.0e-300 && dp * dp >= (double)r2_b16 * nn) {
                             bkt = 16u;
                         } else {
                             float cl[3], bary[3];
@@ -2541,7 +2608,12 @@ NEDO_EXPORT void nedo_cloth_contact_grad_bucketed(
             float ay = fabsf(xi[1]), az = fabsf(xi[2]);
             if (ay > sc) sc = ay;
             if (az > sc) sc = az;
-            if (!isfinite(d2) || !isfinite(sc)) { all_fin = 0; break; }
+            float sr = fabsf(ri[0]);
+            float ry_a = fabsf(ri[1]), rz_a = fabsf(ri[2]);
+            if (ry_a > sr) sr = ry_a;
+            if (rz_a > sr) sr = rz_a;
+            if (!isfinite(d2) || !isfinite(sc) || !isfinite(sr)) { all_fin = 0; break; }
+            if (sr > sc) sc = sr;
             if (d2 > max_d2) max_d2 = d2;
             if (sc > max_sc) max_sc = sc;
             if (rx < lo0) lo0 = rx; if (rx > hi0) hi0 = rx;
@@ -3017,9 +3089,13 @@ static void dat_init_chunk_worker(int cid, int s, int e, void *vctx) {
         float rx = p[0] - r[0], ry = p[1] - r[1], rz = p[2] - r[2];
         float d2 = rx * rx + ry * ry + rz * rz;
         float sc = max_abs3(p);
-        if (!isfinite(s2) || !isfinite(d2) || !isfinite(sc)) {
+        float sr = max_abs3(r);
+        float sq = max_abs3(q);
+        if (!isfinite(s2) || !isfinite(d2) || !isfinite(sc) || !isfinite(sr) || !isfinite(sq)) {
             all_fin = 0;
         } else {
+            if (sr > sc) sc = sr;
+            if (sq > sc) sc = sq;
             if (d2 > max_d2) max_d2 = d2;
             if (s2 > max_s2) max_s2 = s2;
             if (sc > max_sc) max_sc = sc;
@@ -3559,29 +3635,33 @@ static void col_face_geom_worker(int s, int e, void *vctx) {
         const float *pa = verts + (size_t)a * 3;
         const float *pb = verts + (size_t)b * 3;
         const float *pc = verts + (size_t)c * 3;
-        float ab[3] = { pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2] };
-        float ac[3] = { pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2] };
-        float bc[3] = { pc[0] - pb[0], pc[1] - pb[1], pc[2] - pb[2] };
-        float nr[3];
-        cross3(ab, ac, nr);
-        float n2 = dot3(nr, nr);
-        if (n2 > 1.0e-24f) {
-            float inv_n = 1.0f / sqrtf(n2);
-            fn_out[f * 3 + 0] = nr[0] * inv_n;
-            fn_out[f * 3 + 1] = nr[1] * inv_n;
-            fn_out[f * 3 + 2] = nr[2] * inv_n;
+        double ab0 = (double)pb[0] - (double)pa[0], ab1 = (double)pb[1] - (double)pa[1], ab2 = (double)pb[2] - (double)pa[2];
+        double ac0 = (double)pc[0] - (double)pa[0], ac1 = (double)pc[1] - (double)pa[1], ac2 = (double)pc[2] - (double)pa[2];
+        double bc0 = (double)pc[0] - (double)pb[0], bc1 = (double)pc[1] - (double)pb[1], bc2 = (double)pc[2] - (double)pb[2];
+        double nr0 = ab1 * ac2 - ab2 * ac1;
+        double nr1 = ab2 * ac0 - ab0 * ac2;
+        double nr2 = ab0 * ac1 - ab1 * ac0;
+        double n2 = nr0 * nr0 + nr1 * nr1 + nr2 * nr2;
+        double ab2_d = ab0 * ab0 + ab1 * ab1 + ab2 * ab2;
+        double ac2_d = ac0 * ac0 + ac1 * ac1 + ac2 * ac2;
+        double bc2_d = bc0 * bc0 + bc1 * bc1 + bc2 * bc2;
+        if (n2 > 1.0e-24 * ab2_d * ac2_d && n2 > 1.0e-300) {
+            double inv_n = 1.0 / sqrt(n2);
+            fn_out[f * 3 + 0] = (float)(nr0 * inv_n);
+            fn_out[f * 3 + 1] = (float)(nr1 * inv_n);
+            fn_out[f * 3 + 2] = (float)(nr2 * inv_n);
         } else {
             fn_out[f * 3 + 0] = 0.0f; fn_out[f * 3 + 1] = 0.0f; fn_out[f * 3 + 2] = 0.0f;
             ang_out[f * 3 + 0] = 0.0f; ang_out[f * 3 + 1] = 0.0f; ang_out[f * 3 + 2] = 0.0f;
             continue;
         }
-        float l_ab = sqrtf(dot3(ab, ab) > 1e-20f ? dot3(ab, ab) : 1e-20f);
-        float l_ac = sqrtf(dot3(ac, ac) > 1e-20f ? dot3(ac, ac) : 1e-20f);
-        float l_bc = sqrtf(dot3(bc, bc) > 1e-20f ? dot3(bc, bc) : 1e-20f);
-        float cos_a = clampf(dot3(ab, ac) / (l_ab * l_ac), -1.0f, 1.0f);
-        float cos_b = clampf(-dot3(ab, bc) / (l_ab * l_bc), -1.0f, 1.0f);
-        float ang_a = acosf(cos_a);
-        float ang_b = acosf(cos_b);
+        double l_ab = sqrt(ab2_d > 1.0e-300 ? ab2_d : 1.0e-300);
+        double l_ac = sqrt(ac2_d > 1.0e-300 ? ac2_d : 1.0e-300);
+        double l_bc = sqrt(bc2_d > 1.0e-300 ? bc2_d : 1.0e-300);
+        double cos_a = clampd((ab0 * ac0 + ab1 * ac1 + ab2 * ac2) / (l_ab * l_ac), -1.0, 1.0);
+        double cos_b = clampd(-(ab0 * bc0 + ab1 * bc1 + ab2 * bc2) / (l_ab * l_bc), -1.0, 1.0);
+        float ang_a = (float)acos(cos_a);
+        float ang_b = (float)acos(cos_b);
         float ang_c = pi_f - ang_a - ang_b;
         if (ang_c < 0.0f) ang_c = 0.0f;
         ang_out[f * 3 + 0] = ang_a;
