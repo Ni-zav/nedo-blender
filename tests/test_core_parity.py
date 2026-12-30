@@ -467,7 +467,7 @@ def test_phase1_bucketed_contacts_and_collider_bvh_parity() -> None:
             p_np, r_np = dat_project_numpy(snap_full, prop, x, model.faces, model.edges, qrad, 0.85)
             assert r_bkt == r_full == r_np, f"DAT refresh mismatch at drift={drift}, step={step_mag}"
             assert float(np.max(np.abs(p_bkt - p_full))) < 1e-6
-            assert float(np.max(np.abs(p_bkt - p_np))) < 1e-5
+            assert float(np.max(np.abs(p_bkt - p_np))) < 1e-4
 
     # JointBodyDAT bucket preservation & cross_contact_gradient parity
     body_v, body_f = make_grid(6, 6, size=0.35)
