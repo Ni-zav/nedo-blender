@@ -20,7 +20,7 @@ jobs:
       - name: Build and install the accelerator module
         run: |
           python -m pip install numpy pytest .
-          python -c "import _nedo_blender_native as native; print(native.nedo_backend_info()); assert hasattr(native, 'nedo_detect_surface_contacts') and hasattr(native, 'network_features') and getattr(native, 'SUPPORTS_COMPONENT_SCALING', 0)"
+          python -c "import _nedo_blender_native as native; print(native.nedo_backend_info()); assert hasattr(native, 'nedo_detect_surface_contacts') and hasattr(native, 'network_features') and getattr(native, 'SUPPORTS_COMPONENT_SCALING', 0) and getattr(native, 'SUPPORTS_BUCKETED_CONTACTS', 0) and getattr(native, 'SUPPORTS_COLLIDER_BVH', 0)"
       - name: Run C99 ASan + UBSan memory safety tests
         run: |
           cc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer tests/test_native_asan.c -lm -lpthread -o /tmp/test_native_asan
@@ -51,7 +51,7 @@ jobs:
       - name: Build and install the accelerator module
         run: |
           python -m pip install numpy pytest .
-          python -c "import _nedo_blender_native as native; print(native.nedo_backend_info()); assert hasattr(native, 'nedo_detect_surface_contacts') and hasattr(native, 'network_features') and getattr(native, 'SUPPORTS_COMPONENT_SCALING', 0)"
+          python -c "import _nedo_blender_native as native; print(native.nedo_backend_info()); assert hasattr(native, 'nedo_detect_surface_contacts') and hasattr(native, 'network_features') and getattr(native, 'SUPPORTS_COMPONENT_SCALING', 0) and getattr(native, 'SUPPORTS_BUCKETED_CONTACTS', 0) and getattr(native, 'SUPPORTS_COLLIDER_BVH', 0)"
       - name: Run security checkpoint regressions
         run: python tests/test_security_checkpoints.py
       - name: Run core parity and finite-difference gradient tests
@@ -73,7 +73,7 @@ jobs:
       - name: Build and install the accelerator module
         run: |
           python -m pip install numpy pytest .
-          python -c "import _nedo_blender_native as native; print(native.nedo_backend_info()); assert hasattr(native, 'nedo_detect_surface_contacts') and hasattr(native, 'network_features') and getattr(native, 'SUPPORTS_COMPONENT_SCALING', 0) and hasattr(native, 'metal_create') and hasattr(native, 'metal_forward')"
+          python -c "import _nedo_blender_native as native; print(native.nedo_backend_info()); assert hasattr(native, 'nedo_detect_surface_contacts') and hasattr(native, 'network_features') and getattr(native, 'SUPPORTS_COMPONENT_SCALING', 0) and getattr(native, 'SUPPORTS_BUCKETED_CONTACTS', 0) and getattr(native, 'SUPPORTS_COLLIDER_BVH', 0) and hasattr(native, 'metal_create') and hasattr(native, 'metal_forward')"
       - name: Run C99 UBSan tests (Accelerate + Portable Pthread/GEMM)
         run: |
           clang -O1 -g -fsanitize=undefined -fno-omit-frame-pointer -fblocks tests/test_native_asan.c -framework Accelerate -lm -o /tmp/test_native_ubsan

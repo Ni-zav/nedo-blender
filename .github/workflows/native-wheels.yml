@@ -43,7 +43,7 @@ jobs:
         run: |
           python -m pip install numpy pytest
           python -m pip install --no-index --find-links wheelhouse --no-deps --force-reinstall nedo-blender-native
-          python -c "from nedo_sim.core.native_bridge import get_native_backend; nb = get_native_backend(); assert nb is not None and nb.supports_surface_contacts and nb.supports_component_scaling and hasattr(nb.lib, 'network_features')"
+          python -c "from nedo_sim.core.native_bridge import get_native_backend; nb = get_native_backend(); assert nb is not None and nb.supports_surface_contacts and nb.supports_component_scaling and nb.supports_bucketed_contacts and nb.supports_collider_bvh and hasattr(nb.lib, 'network_features')"
           python tests/test_security_checkpoints.py
           python tests/test_core_parity.py
           python -m pytest tests/test_devices.py -v

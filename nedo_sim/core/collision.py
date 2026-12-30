@@ -14,6 +14,50 @@ class ContactPairs:
     face_ids: np.ndarray    # (M_vt,) int32
     edge_a: np.ndarray      # (M_ee,) int32
     edge_b: np.ndarray      # (M_ee,) int32
+    bucket_ends: np.ndarray | None = None  # optional (32,) int32 [16 VT, 16 EE]
+    bucket_radius: float = 0.0
+
+
+def _subset_bucket_ends(mask: np.ndarray, bends_16: np.ndarray) -> np.ndarray:
+    """Remap cumulative 16-bucket end indices across a boolean mask without disturbing bucket order."""
+    if len(mask) == 0:
+        return np.zeros(16, dtype=np.int32)
+    csum = np.cumsum(mask, dtype=np.int32)
+    ends = np.clip(bends_16, 0, len(mask))
+    return np.where(ends > 0, csum[np.maximum(ends - 1, 0)], 0).astype(np.int32)
+
+
+def _filter_contact_pairs(
+    pairs: ContactPairs,
+    vt_mask: np.ndarray,
+    ee_mask: np.ndarray | None = None,
+) -> ContactPairs:
+    v_ids = pairs.vertex_ids[vt_mask] if len(pairs.vertex_ids) else pairs.vertex_ids
+    f_ids = pairs.face_ids[vt_mask] if len(pairs.face_ids) else pairs.face_ids
+    if ee_mask is None:
+        ea, eb = pairs.edge_a, pairs.edge_b
+    else:
+        ea = pairs.edge_a[ee_mask] if len(pairs.edge_a) else pairs.edge_a
+        eb = pairs.edge_b[ee_mask] if len(pairs.edge_b) else pairs.edge_b
+    bends = None
+    brad = 0.0
+    if pairs.bucket_ends is not None and pairs.bucket_radius > 0.0:
+        vt_b = (
+            _subset_bucket_ends(vt_mask, pairs.bucket_ends[:16])
+            if len(pairs.vertex_ids)
+            else np.zeros(16, dtype=np.int32)
+        )
+        if ee_mask is None:
+            ee_b = pairs.bucket_ends[16:32].copy()
+        else:
+            ee_b = (
+                _subset_bucket_ends(ee_mask, pairs.bucket_ends[16:32])
+                if len(pairs.edge_a)
+                else np.zeros(16, dtype=np.int32)
+            )
+        bends = np.concatenate([vt_b, ee_b]).astype(np.int32)
+        brad = pairs.bucket_radius
+    return ContactPairs(v_ids, f_ids, ea, eb, bucket_ends=bends, bucket_radius=brad)
 
 
 @dataclass
@@ -1095,7 +1139,7 @@ class JointBodyDAT:
                 self.query_radius, surface_split=(self.nv, self.nf, self.ne, self.enable_self_collision),
             )
             surface = self.surface_vertices[pairs.vertex_ids]
-            pairs = ContactPairs(pairs.vertex_ids[surface], pairs.face_ids[surface], pairs.edge_a, pairs.edge_b)
+            pairs = _filter_contact_pairs(pairs, surface)
         else:
             pairs = self._detect_numpy(ref, native)
 
@@ -1103,18 +1147,12 @@ class JointBodyDAT:
         cloth_ee = (pairs.edge_a < self.ne) & (pairs.edge_b < self.ne) if len(pairs.edge_a) else np.empty(0, dtype=bool)
         self.cloth_snapshot = ContactSnapshot(
             ref[:self.nv].copy(),
-            ContactPairs(
-                pairs.vertex_ids[cloth_vt], pairs.face_ids[cloth_vt],
-                pairs.edge_a[cloth_ee], pairs.edge_b[cloth_ee],
-            ),
+            _filter_contact_pairs(pairs, cloth_vt, cloth_ee),
         )
         # Point contacts already cover cloth vertices against collider faces.
         cross_vt = (pairs.vertex_ids >= self.nv) & (pairs.face_ids < self.nf) if len(pairs.vertex_ids) else np.empty(0, dtype=bool)
         cross_ee = (pairs.edge_a < self.ne) ^ (pairs.edge_b < self.ne) if len(pairs.edge_a) else np.empty(0, dtype=bool)
-        self.cross_pairs = ContactPairs(
-            pairs.vertex_ids[cross_vt], pairs.face_ids[cross_vt],
-            pairs.edge_a[cross_ee], pairs.edge_b[cross_ee],
-        )
+        self.cross_pairs = _filter_contact_pairs(pairs, cross_vt, cross_ee)
         self.snapshot = ContactSnapshot(ref, pairs)
         return self.snapshot
 
@@ -1240,6 +1278,7 @@ class JointBodyDAT:
             native.cloth_contact_gradient(
                 x_comb, curr_comb, self.faces_comb, self.edges_comb, self.cross_pairs,
                 radius, stiffness, friction, friction_eps, dt, self.edge_eps, g_comb,
+                reference=self.snapshot.reference if self.snapshot is not None else None,
             )
         else:
             cloth_contact_gradient_numpy(
@@ -1337,6 +1376,7 @@ class CoupledSurfaceContacts:
             native.cloth_contact_gradient(
                 combined_x, combined_curr, self.faces, self.edges, pairs,
                 radius, stiffness, friction, friction_eps, dt, edge_eps, grad,
+                reference=snapshot.reference,
             )
         else:
             cloth_contact_gradient_numpy(

@@ -401,6 +401,222 @@ static void test_component_scaling_nn_and_features(void) {
     printf("[ASan] per-component NN & features (C=2, C=70, OOB guards) OK\n");
 }
 
+static void test_bloom_filter_buckets_and_collider_bvh(void) {
+    /* 1. NedoFilterTable parity vs binary_search_i64 (small, >128 Bloom, unsorted fallback) */
+    NedoFilterTable ft;
+    memset(&ft, 0, sizeof(ft));
+    const int n_rows = 32, n_cols = 40;
+    int64_t keys[256];
+    int n_keys = 0;
+    for (int r = 0; r < n_rows; ++r) {
+        for (int c = (r * 3) % 7; c < n_cols && n_keys < 256; c += 5) {
+            keys[n_keys++] = (int64_t)r * (int64_t)n_cols + (int64_t)c;
+        }
+    }
+    assert(n_keys > 128);
+    assert(ensure_filter_table(&ft, keys, n_keys, n_rows, n_cols) == 1);
+    /* Second call exercises fingerprint cache hit */
+    assert(ensure_filter_table(&ft, keys, n_keys, n_rows, n_cols) == 1);
+    for (int r = 0; r < n_rows; ++r) {
+        for (int c = 0; c < n_cols; ++c) {
+            int64_t k = (int64_t)r * (int64_t)n_cols + (int64_t)c;
+            assert(filter_table_contains(&ft, r, c) == binary_search_i64(keys, n_keys, k));
+        }
+    }
+    /* Out-of-range row/col queries are safe */
+    assert(filter_table_contains(&ft, -1, 0) == 0);
+    assert(filter_table_contains(&ft, n_rows, 0) == 0);
+    assert(filter_table_contains(&ft, 0, -1) == 0);
+    /* Unsorted input safely declines table build */
+    int64_t unsorted[4] = { 10, 5, 20, 30 };
+    assert(ensure_filter_table(&ft, unsorted, 4, n_rows, n_cols) == 0);
+    filter_table_free(&ft);
+
+    /* 2. Bucketed detect + contact grad + DAT exact parity vs unbucketed full scan */
+    const int side = 8;
+    const int nv_layer = side * side;
+    const int nv = nv_layer * 2;
+    const int nf_layer = (side - 1) * (side - 1) * 2;
+    const int nf = nf_layer * 2;
+    float *ref = (float *)malloc((size_t)nv * 3u * sizeof(float));
+    float *cur = (float *)malloc((size_t)nv * 3u * sizeof(float));
+    float *prop = (float *)malloc((size_t)nv * 3u * sizeof(float));
+    int32_t *faces = (int32_t *)malloc((size_t)nf * 3u * sizeof(int32_t));
+    int32_t *edges = (int32_t *)malloc((size_t)(nf * 3) * 2u * sizeof(int32_t));
+    assert(ref && cur && prop && faces && edges);
+
+    for (int layer = 0; layer < 2; ++layer) {
+        for (int r = 0; r < side; ++r) {
+            for (int c = 0; c < side; ++c) {
+                int i = layer * nv_layer + r * side + c;
+                ref[i * 3 + 0] = (float)c * 0.02f;
+                ref[i * 3 + 1] = layer == 0 ? 0.0f : (0.0025f + 0.001f * (float)(r % 3));
+                ref[i * 3 + 2] = (float)r * 0.02f;
+                cur[i * 3 + 0] = ref[i * 3 + 0] + (layer == 0 ? 0.0004f : -0.0003f);
+                cur[i * 3 + 1] = ref[i * 3 + 1] + (layer == 0 ? 0.0005f : -0.0006f);
+                cur[i * 3 + 2] = ref[i * 3 + 2];
+                prop[i * 3 + 0] = cur[i * 3 + 0];
+                prop[i * 3 + 1] = cur[i * 3 + 1] + (layer == 0 ? 0.0012f : -0.0012f);
+                prop[i * 3 + 2] = cur[i * 3 + 2];
+            }
+        }
+        int fi = layer * nf_layer;
+        for (int r = 0; r < side - 1; ++r) {
+            for (int c = 0; c < side - 1; ++c) {
+                int a = layer * nv_layer + r * side + c;
+                int b = a + 1, c0 = a + side, d = c0 + 1;
+                faces[fi * 3 + 0] = a; faces[fi * 3 + 1] = c0; faces[fi * 3 + 2] = b; fi++;
+                faces[fi * 3 + 0] = b; faces[fi * 3 + 1] = c0; faces[fi * 3 + 2] = d; fi++;
+            }
+        }
+    }
+    int ne = 0;
+    for (int f = 0; f < nf; ++f) {
+        int v0 = faces[f * 3 + 0], v1 = faces[f * 3 + 1], v2 = faces[f * 3 + 2];
+        edges[ne * 2 + 0] = v0 < v1 ? v0 : v1; edges[ne * 2 + 1] = v0 < v1 ? v1 : v0; ne++;
+        edges[ne * 2 + 0] = v1 < v2 ? v1 : v2; edges[ne * 2 + 1] = v1 < v2 ? v2 : v1; ne++;
+        edges[ne * 2 + 0] = v2 < v0 ? v2 : v0; edges[ne * 2 + 1] = v2 < v0 ? v0 : v2; ne++;
+    }
+
+    const int cap = 65536;
+    int32_t *vt_v = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
+    int32_t *vt_f = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
+    int32_t *ee_a = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
+    int32_t *ee_b = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
+    int32_t counts[4] = {0}, bends[32] = {0};
+    assert(vt_v && vt_f && ee_a && ee_b);
+
+    const float qrad = 0.025f;
+    nedo_detect_surface_contacts_bucketed(
+        nv, ref, nf, faces, ne, edges, 0, NULL, 0, NULL,
+        qrad, cap, vt_v, vt_f, ee_a, ee_b, counts, bends,
+        nv, nf, ne, 1
+    );
+    assert(counts[0] > 64 && counts[1] > 64 && counts[2] == 0 && counts[3] == 0);
+    for (int k = 1; k < 16; ++k) {
+        assert(bends[k] >= bends[k - 1] && bends[k] <= counts[0]);
+        assert(bends[16 + k] >= bends[16 + k - 1] && bends[16 + k] <= counts[1]);
+    }
+
+    float *g_bkt = (float *)calloc((size_t)nv * 3u, sizeof(float));
+    float *g_full = (float *)calloc((size_t)nv * 3u, sizeof(float));
+    nedo_cloth_contact_grad_bucketed(
+        nv, nf, ne, cur, ref, faces, edges,
+        counts[0], vt_v, vt_f, counts[1], ee_a, ee_b,
+        0.004f, 1000.0f, 0.4f, 0.01f, 1.0f / 120.0f, 1e-5f,
+        ref, bends, qrad, g_bkt
+    );
+    nedo_cloth_contact_grad(
+        nv, nf, ne, cur, ref, faces, edges,
+        counts[0], vt_v, vt_f, counts[1], ee_a, ee_b,
+        0.004f, 1000.0f, 0.4f, 0.01f, 1.0f / 120.0f, 1e-5f, g_full
+    );
+    for (int i = 0; i < nv * 3; ++i) {
+        float tol = 1e-5f * (1.0f + fabsf(g_full[i]));
+        assert(isfinite(g_bkt[i]) && fabsf(g_bkt[i] - g_full[i]) <= tol);
+    }
+
+    float *out_bkt = (float *)malloc((size_t)nv * 3u * sizeof(float));
+    float *out_full = (float *)malloc((size_t)nv * 3u * sizeof(float));
+    int r_bkt = nedo_dat_project_bucketed(
+        nv, nf, ne, ref, prop, cur, faces, edges,
+        counts[0], vt_v, vt_f, counts[1], ee_a, ee_b,
+        qrad, 0.85f, bends, qrad, out_bkt
+    );
+    int r_full = nedo_dat_project(
+        nv, nf, ne, ref, prop, cur, faces, edges,
+        counts[0], vt_v, vt_f, counts[1], ee_a, ee_b,
+        qrad, 0.85f, out_full
+    );
+    assert(r_bkt == r_full);
+    for (int i = 0; i < nv * 3; ++i) {
+        assert(isfinite(out_bkt[i]) && fabsf(out_bkt[i] - out_full[i]) < 1e-6f);
+    }
+
+    /* Zero-motion DAT early exit parity */
+    int rz_bkt = nedo_dat_project_bucketed(
+        nv, nf, ne, ref, cur, cur, faces, edges,
+        counts[0], vt_v, vt_f, counts[1], ee_a, ee_b,
+        qrad, 0.85f, bends, qrad, out_bkt
+    );
+    int rz_full = nedo_dat_project(
+        nv, nf, ne, ref, cur, cur, faces, edges,
+        counts[0], vt_v, vt_f, counts[1], ee_a, ee_b,
+        qrad, 0.85f, out_full
+    );
+    assert(rz_bkt == rz_full);
+    for (int i = 0; i < nv * 3; ++i) {
+        assert(fabsf(out_bkt[i] - out_full[i]) < 1e-7f);
+    }
+
+    free(ref); free(cur); free(prop); free(faces); free(edges);
+    free(vt_v); free(vt_f); free(ee_a); free(ee_b);
+    free(g_bkt); free(g_full); free(out_bkt); free(out_full);
+
+    /* 3. NedoColliderBvh: empty, OOB/degenerate, unit cube pseudonormals, animated refit */
+    NedoColliderBvh *empty_bvh = nedo_collider_bvh_create(0, NULL, 0, NULL);
+    assert(empty_bvh != NULL);
+    assert(nedo_collider_bvh_refit(empty_bvh, NULL) == 0);
+    float q0[3] = { 0.0f, 0.0f, 0.0f }, op0[3], on0[3], od0;
+    int32_t of0 = 99;
+    nedo_collider_bvh_query(empty_bvh, 1, q0, 1.0f, op0, on0, &of0, &od0);
+    assert(of0 == -1 && op0[1] < -1e5f);
+    nedo_collider_bvh_destroy(empty_bvh);
+
+    /* Unit cube [0,1]^3 with outward CCW triangles + 1 extra degenerate tri + 1 OOB tri */
+    float cube_v[8 * 3] = {
+        0,0,0, 1,0,0, 1,1,0, 0,1,0,
+        0,0,1, 1,0,1, 1,1,1, 0,1,1
+    };
+    int32_t cube_t[14 * 3] = {
+        0,2,1, 0,3,2, /* -Z */
+        4,5,6, 4,6,7, /* +Z */
+        0,1,5, 0,5,4, /* -Y */
+        2,3,7, 2,7,6, /* +Y */
+        0,4,7, 0,7,3, /* -X */
+        1,2,6, 1,6,5, /* +X */
+        0,0,1,        /* degenerate zero-area tri */
+        0,1,99        /* OOB vertex index */
+    };
+    NedoColliderBvh *cbvh = nedo_collider_bvh_create(8, cube_v, 14, cube_t);
+    assert(cbvh != NULL);
+
+    float qpts[5 * 3] = {
+        1.10f, 0.50f, 0.50f,  /* outside +X face */
+        0.95f, 0.50f, 0.50f,  /* inside near +X face */
+        1.05f, 1.05f, 0.50f,  /* outside +X/+Y edge */
+        1.05f, 1.05f, 1.05f,  /* outside (1,1,1) corner */
+        5.00f, 5.00f, 5.00f   /* out of reach */
+    };
+    float out_p[5 * 3], out_n[5 * 3], out_d[5];
+    int32_t out_f[5];
+    nedo_collider_bvh_query(cbvh, 5, qpts, 0.25f, out_p, out_n, out_f, out_d);
+    /* 0: outside +X face */
+    assert(out_f[0] >= 0 && fabsf(out_p[0] - 1.0f) < 1e-5f && fabsf(out_n[0] - 1.0f) < 1e-5f);
+    /* 1: inside near +X face -> outward +X normal */
+    assert(out_f[1] >= 0 && fabsf(out_p[3] - 1.0f) < 1e-5f && fabsf(out_n[3] - 1.0f) < 1e-5f);
+    /* 2: outside +X/+Y edge -> (1, 1, 0)/sqrt(2) */
+    assert(out_f[2] >= 0 && fabsf(out_n[6] - 0.70710678f) < 1e-4f && fabsf(out_n[7] - 0.70710678f) < 1e-4f);
+    /* 3: outside (1,1,1) corner -> (1, 1, 1)/sqrt(3) */
+    assert(out_f[3] >= 0 && fabsf(out_n[9] - 0.57735027f) < 1e-4f && fabsf(out_n[10] - 0.57735027f) < 1e-4f && fabsf(out_n[11] - 0.57735027f) < 1e-4f);
+    /* 4: miss */
+    assert(out_f[4] == -1 && out_p[4 * 3 + 1] < -1e5f);
+
+    /* Animated refit: translate cube by +0.5 along X */
+    float moved_v[8 * 3];
+    for (int i = 0; i < 8; ++i) {
+        moved_v[i * 3 + 0] = cube_v[i * 3 + 0] + 0.5f;
+        moved_v[i * 3 + 1] = cube_v[i * 3 + 1];
+        moved_v[i * 3 + 2] = cube_v[i * 3 + 2];
+    }
+    assert(nedo_collider_bvh_refit(cbvh, moved_v) == 0);
+    float q_moved[3] = { 1.60f, 0.50f, 0.50f };
+    nedo_collider_bvh_query(cbvh, 1, q_moved, 0.25f, op0, on0, &of0, &od0);
+    assert(of0 >= 0 && fabsf(op0[0] - 1.5f) < 1e-5f && fabsf(on0[0] - 1.0f) < 1e-5f && fabsf(od0 - 0.1f) < 1e-5f);
+    nedo_collider_bvh_destroy(cbvh);
+    printf("[ASan] Bloom filter, 16-bucket contacts & refittable collider BVH OK\n");
+}
+
 int main(void) {
     test_empty_and_null();
     test_oob_indices_and_degenerate();
@@ -408,6 +624,7 @@ int main(void) {
     test_multithreaded_nn_and_gemm();
     test_surface_contacts_and_network_features();
     test_component_scaling_nn_and_features();
+    test_bloom_filter_buckets_and_collider_bvh();
     printf("ALL ASAN/UBSAN C MEMORY SAFETY TESTS PASSED!\n");
     return 0;
 }
