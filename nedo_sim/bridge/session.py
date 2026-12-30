@@ -184,11 +184,13 @@ class SimulationSession:
             self._executor.shutdown(wait=True, cancel_futures=True)
             self._executor = None
 
-    def _get_network(self, weights_path: str) -> LearnedOptimizer:
-        key = weights_path.strip()
+    def _get_network(self, settings) -> LearnedOptimizer:
+        path = settings.weights_path.strip()
+        path = bpy.path.abspath(path) if path else None
+        key = path or settings.checkpoint
         if self._network_cache is not None and self._network_cache[0] == key:
             return self._network_cache[1]
-        weights, cfg = load_weights(key if key else None)
+        weights, cfg = load_weights(path, checkpoint=settings.checkpoint)
         net = LearnedOptimizer(weights, cfg)
         self._network_cache = (key, net)
         return net
@@ -245,7 +247,8 @@ class SimulationSession:
             reuse_contacts=s_props.reuse_contacts,
             initialization=s_props.initialization,
             gradient_clip=s_props.gradient_clip,
-            use_native=(s_props.backend == "AUTO"),
+            use_native=(s_props.backend != "NUMPY"),
+            inference_device=s_props.backend,
         )
 
     def has_active_scene(self, scene: bpy.types.Scene) -> bool:
@@ -379,7 +382,7 @@ class SimulationSession:
         self.reset(scene, restore_meshes=False)
         self._scene_id = scene.as_pointer()
         s_props = scene.nedo_scene
-        net = self._get_network(s_props.weights_path)
+        net = self._get_network(s_props)
         sim_objs = self._active_sim_objects(scene)
         colliders = self._active_colliders(scene)
 
@@ -631,7 +634,7 @@ class SimulationSession:
                         obj, entry.state.active_faces, entry.tri_to_poly, face_perm=entry.model.face_perm
                     )
                     entry.last_torn_count = torn_n
-            self.last_backend = entry.solver.backend_name
+        self.last_backend = " / ".join(dict.fromkeys(e.solver.backend_name for e in self.entries.values()))
 
         self.total_steps += 1
         if not self._seeking_timeline:
@@ -665,11 +668,13 @@ class SimulationSession:
         t0 = time.perf_counter()
         self.colliders.begin_frame(colliders, depsgraph)
 
+        net = self._get_network(scene.nedo_scene)
         active_items: list[tuple[ObjectSimEntry, bpy.types.Object]] = []
         for entry in list(self.entries.values()):
             obj = scene.objects.get(entry.obj_name)
             if obj is None or obj.type != "MESH" or obj.session_uid != entry.obj_uid:
                 continue
+            entry.solver.network = net
             self._update_entry_config(scene, obj, entry, has_colliders=bool(colliders))
             entry.pin_binding.begin_frame(scene, depsgraph)
             active_items.append((entry, obj))
@@ -737,9 +742,14 @@ class SimulationSession:
             ]
             group = self._coupled_group
             scene_cfg = plan.scene_cfg
+            body_mesh = (
+                self.colliders.combined_mesh_substep(prev_alpha, alpha)
+                if all(entry.solver.config.enable_joint_body_dat for entry, _ in items)
+                else None
+            )
 
             def _run_coupled() -> None:
-                group.step(states, controls, scene_cfg)
+                group.step(states, controls, scene_cfg, body_mesh=body_mesh)
 
             self.async_status = f"Substep {s + 1}/{plan.substeps}"
             self._inflight_future = self._get_executor().submit(_run_coupled)
@@ -827,11 +837,13 @@ class SimulationSession:
         t0 = time.perf_counter()
         self.colliders.begin_frame(colliders, depsgraph)
 
+        net = self._get_network(scene.nedo_scene)
         active_items: list[tuple[ObjectSimEntry, bpy.types.Object]] = []
         for entry in list(self.entries.values()):
             obj = scene.objects.get(entry.obj_name)
             if obj is None or obj.type != "MESH" or obj.session_uid != entry.obj_uid:
                 continue
+            entry.solver.network = net
             self._update_entry_config(scene, obj, entry, has_colliders=bool(colliders))
             entry.pin_binding.begin_frame(scene, depsgraph)
             active_items.append((entry, obj))
@@ -849,13 +861,16 @@ class SimulationSession:
         if use_coupled:
             scene_cfg = active_items[0][0].solver.config
             states = [entry.state for entry, _ in active_items]
+            use_body_dat = all(entry.solver.config.enable_joint_body_dat for entry, _ in active_items)
             for s in range(substeps):
+                prev_alpha = s * inv_substeps
                 alpha = (s + 1) * inv_substeps
                 controls = [
                     self._build_substep_control(entry, obj, colliders, depsgraph, alpha, inv_substeps, None)
                     for entry, obj in active_items
                 ]
-                self._coupled_group.step(states, controls, scene_cfg)
+                body_mesh = self.colliders.combined_mesh_substep(prev_alpha, alpha) if use_body_dat else None
+                self._coupled_group.step(states, controls, scene_cfg, body_mesh=body_mesh)
         else:
             for entry, obj in active_items:
                 for s in range(substeps):

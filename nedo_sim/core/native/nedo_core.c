@@ -1472,6 +1472,9 @@ typedef struct {
     const uint64_t *v_items;
     const NedoBvhNode *v_nodes;
     NedoPairBucket *buckets;
+    int deform_verts;
+    int deform_faces;
+    int include_self;
 } VtBvhQueryCtx;
 
 static void vt_bvh_query_chunk(int cid, int s, int e, void *vctx) {
@@ -1523,6 +1526,9 @@ static void vt_bvh_query_chunk(int cid, int s, int e, void *vctx) {
                 int cnt = -nd->right_or_count;
                 for (int k = 0; k < cnt; ++k) {
                     int v = (int)(uint32_t)(v_items[start + k] & 0xFFFFFFFFu);
+                    int deform_vertex = v < ctx->deform_verts;
+                    int deform_face = f < ctx->deform_faces;
+                    if (deform_vertex == deform_face && !(deform_vertex && ctx->include_self)) continue;
                     const float *pv = pos + (size_t)v * 3;
                     float gx = pv[0] < mn0 ? (mn0 - pv[0]) : (pv[0] > mx0 ? (pv[0] - mx0) : 0.0f);
                     float gy = pv[1] < mn1 ? (mn1 - pv[1]) : (pv[1] > mx1 ? (pv[1] - mx1) : 0.0f);
@@ -1557,6 +1563,8 @@ typedef struct {
     const uint64_t *e_items;
     const NedoBvhNode *e_nodes;
     NedoPairBucket *buckets;
+    int deform_edges;
+    int include_self;
 } EeBvhQueryCtx;
 
 static void ee_bvh_query_chunk(int cid, int s, int e_sub, void *vctx) {
@@ -1575,7 +1583,7 @@ static void ee_bvh_query_chunk(int cid, int s, int e_sub, void *vctx) {
 
     int stack[96];
     for (int sub = s; sub < e_sub; ++sub) {
-        for (int e = sub; e < num_edges; e += total_chunks) {
+        for (int e = sub; e < ctx->deform_edges; e += total_chunks) {
             if (bk->overflow) return;
             const float *ea = e_aabb + (size_t)e * 6;
             if (ea[0] > ea[3]) continue; /* marked invalid */
@@ -1590,6 +1598,7 @@ static void ee_bvh_query_chunk(int cid, int s, int e_sub, void *vctx) {
                 int ni = stack[--sp];
                 const NedoBvhNode *nd = &nodes[ni];
                 if (nd->max_id <= e) continue;
+                if (!ctx->include_self && nd->max_id < ctx->deform_edges) continue;
                 if (nd->mx[0] < qlo0 || nd->mn[0] > qhi0 ||
                     nd->mx[1] < qlo1 || nd->mn[1] > qhi1 ||
                     nd->mx[2] < qlo2 || nd->mn[2] > qhi2) {
@@ -1600,7 +1609,7 @@ static void ee_bvh_query_chunk(int cid, int s, int e_sub, void *vctx) {
                     int cnt = -nd->right_or_count;
                     for (int k = 0; k < cnt; ++k) {
                         int o = (int)(uint32_t)(e_items[start + k] & 0xFFFFFFFFu);
-                        if (o <= e) continue;
+                        if (o <= e || (!ctx->include_self && o < ctx->deform_edges)) continue;
                         const float *eb = e_aabb + (size_t)o * 6;
                         float gx = mn0 > eb[3] ? (mn0 - eb[3]) : (eb[0] > mx0 ? (eb[0] - mx0) : 0.0f);
                         float gy = mn1 > eb[4] ? (mn1 - eb[4]) : (eb[1] > mx1 ? (eb[1] - mx1) : 0.0f);
@@ -1737,7 +1746,7 @@ static inline void edge_edge_closest_st(
     *out_t = (float)t;
 }
 
-NEDO_EXPORT void nedo_detect_self_contacts(
+NEDO_EXPORT void nedo_detect_surface_contacts(
     int num_verts,
     const float *pos,
     int num_faces,
@@ -1754,13 +1763,23 @@ NEDO_EXPORT void nedo_detect_self_contacts(
     int32_t *out_vt_f,
     int32_t *out_ee_a,
     int32_t *out_ee_b,
-    int32_t *out_counts /* [vt_count, ee_count, vt_overflow, ee_overflow] */
+    int32_t *out_counts, /* [vt_count, ee_count, vt_overflow, ee_overflow] */
+    int deform_verts,
+    int deform_faces,
+    int deform_edges,
+    int include_self
 ) {
     out_counts[0] = 0;
     out_counts[1] = 0;
     out_counts[2] = 0;
     out_counts[3] = 0;
     if (num_verts <= 0 || num_faces <= 0 || !pos || !faces || query_radius <= 0.0f || max_pairs <= 0) return;
+    if (deform_verts < 0) deform_verts = 0;
+    if (deform_verts > num_verts) deform_verts = num_verts;
+    if (deform_faces < 0) deform_faces = 0;
+    if (deform_faces > num_faces) deform_faces = num_faces;
+    if (deform_edges < 0) deform_edges = 0;
+    if (deform_edges > num_edges) deform_edges = num_edges;
 
     NEDO_LOCK(g_bvh_lock);
     int max_prims = num_verts > num_edges ? num_verts : num_edges;
@@ -1815,7 +1834,8 @@ NEDO_EXPORT void nedo_detect_self_contacts(
 
     VtBvhQueryCtx vt_ctx = {
         num_verts, pos, num_faces, faces, num_vt_filter, vt_filter,
-        query_radius, r2_pad, max_pairs, g_bvh.items, g_bvh.nodes, g_bvh.buckets
+        query_radius, r2_pad, max_pairs, g_bvh.items, g_bvh.nodes, g_bvh.buckets,
+        deform_verts, deform_faces, include_self
     };
     int used_vt = nedo_parallel_chunks(num_faces, 256, max_bvh_chunks, vt_bvh_query_chunk, &vt_ctx);
     int vt_n = 0;
@@ -1897,7 +1917,7 @@ NEDO_EXPORT void nedo_detect_self_contacts(
             EeBvhQueryCtx ee_ctx = {
                 num_edges, g_bvh.e_aabb, num_ee_filter, ee_filter,
                 query_radius, r2_pad, max_pairs, ee_chunks,
-                g_bvh.items, g_bvh.nodes, g_bvh.buckets
+                g_bvh.items, g_bvh.nodes, g_bvh.buckets, deform_edges, include_self
             };
             int used_ee = nedo_parallel_chunks(ee_chunks, 1, ee_chunks, ee_bvh_query_chunk, &ee_ctx);
             int ee_n = 0;
@@ -1922,6 +1942,33 @@ NEDO_EXPORT void nedo_detect_self_contacts(
     }
 
     NEDO_UNLOCK(g_bvh_lock);
+}
+
+NEDO_EXPORT void nedo_detect_self_contacts(
+    int num_verts,
+    const float *pos,
+    int num_faces,
+    const int32_t *faces,
+    int num_edges,
+    const int32_t *edges,
+    int num_vt_filter,
+    const int64_t *vt_filter,
+    int num_ee_filter,
+    const int64_t *ee_filter,
+    float query_radius,
+    int max_pairs,
+    int32_t *out_vt_v,
+    int32_t *out_vt_f,
+    int32_t *out_ee_a,
+    int32_t *out_ee_b,
+    int32_t *out_counts
+) {
+    nedo_detect_surface_contacts(
+        num_verts, pos, num_faces, faces, num_edges, edges,
+        num_vt_filter, vt_filter, num_ee_filter, ee_filter,
+        query_radius, max_pairs, out_vt_v, out_vt_f, out_ee_a, out_ee_b, out_counts,
+        num_verts, num_faces, num_edges, 1
+    );
 }
 
 static inline void scatter_contact_force(
@@ -3463,6 +3510,57 @@ static void dir_scale_worker(int s, int e, void *vctx) {
 #endif
 }
 
+static void network_features(int N, const float *grad_in, const float *last_grad,
+                             const float *last_update, const float *log_scale_in,
+                             const uint8_t *pinned, float *raw_grad_out, float *feat) {
+    const float tiny = 1.17549435e-38f;
+    float peak = 0.0f;
+    int free_verts = 0;
+    for (int i = 0; i < N; ++i) {
+        if (pinned[i]) {
+            raw_grad_out[i * 3 + 0] = 0.0f;
+            raw_grad_out[i * 3 + 1] = 0.0f;
+            raw_grad_out[i * 3 + 2] = 0.0f;
+        } else {
+            free_verts++;
+            for (int c = 0; c < 3; ++c) {
+                float v = grad_in[i * 3 + c];
+                raw_grad_out[i * 3 + c] = v;
+                float av = fabsf(v);
+                if (av > peak) peak = av;
+            }
+        }
+    }
+
+    float denom_peak = peak > 0.0f ? peak : 1.0f;
+    float inv_denom_peak = 1.0f / denom_peak;
+    double sum_sq = 0.0;
+    for (int i = 0; i < N * 3; ++i) {
+        float s = raw_grad_out[i] * inv_denom_peak;
+        sum_sq += (double)s * (double)s;
+    }
+    int free_count = free_verts * 3;
+    if (free_count < 1) free_count = 1;
+    double mean_sq = sum_sq / (double)free_count;
+    if (mean_sq < (double)tiny) mean_sq = (double)tiny;
+    float grad_rms = peak * (float)sqrt(mean_sq);
+    if (grad_rms < tiny) grad_rms = tiny;
+    float inv_grms = 1.0f / grad_rms;
+
+    float inv_uscale[3];
+    for (int c = 0; c < 3; ++c) {
+        float us = expf(log_scale_in[c]);
+        if (us < tiny) us = tiny;
+        inv_uscale[c] = 1.0f / us;
+    }
+
+    BuildFeatCtx feat_ctx = {
+        raw_grad_out, last_grad, last_update, pinned, inv_grms,
+        { inv_uscale[0], inv_uscale[1], inv_uscale[2] }, feat
+    };
+    nedo_parallel_for(N, 512, build_feat_worker, &feat_ctx);
+}
+
 NEDO_EXPORT int nedo_network_forward_dn(
     int N, int W, int depth,
     const float *grad_in,
@@ -3509,47 +3607,6 @@ NEDO_EXPORT int nedo_network_forward_dn(
     if (num_edges_csr < 0) return -1;
 
     NEDO_LOCK(g_nn_lock);
-    const float tiny = 1.17549435e-38f;
-    float peak = 0.0f;
-    int free_verts = 0;
-    for (int i = 0; i < N; ++i) {
-        if (pinned[i]) {
-            raw_grad_out[i * 3 + 0] = 0.0f;
-            raw_grad_out[i * 3 + 1] = 0.0f;
-            raw_grad_out[i * 3 + 2] = 0.0f;
-        } else {
-            free_verts++;
-            for (int c = 0; c < 3; ++c) {
-                float v = grad_in[i * 3 + c];
-                raw_grad_out[i * 3 + c] = v;
-                float av = fabsf(v);
-                if (av > peak) peak = av;
-            }
-        }
-    }
-
-    float denom_peak = peak > 0.0f ? peak : 1.0f;
-    float inv_denom_peak = 1.0f / denom_peak;
-    double sum_sq = 0.0;
-    for (int i = 0; i < N * 3; ++i) {
-        float s = raw_grad_out[i] * inv_denom_peak;
-        sum_sq += (double)s * (double)s;
-    }
-    int free_count = free_verts * 3;
-    if (free_count < 1) free_count = 1;
-    double mean_sq = sum_sq / (double)free_count;
-    if (mean_sq < (double)tiny) mean_sq = (double)tiny;
-    float grad_rms = peak * (float)sqrt(mean_sq);
-    if (grad_rms < tiny) grad_rms = tiny;
-    float inv_grms = 1.0f / grad_rms;
-
-    float inv_uscale[3];
-    for (int c = 0; c < 3; ++c) {
-        float us = expf(log_scale_in[c]);
-        if (us < tiny) us = tiny;
-        inv_uscale[c] = 1.0f / us;
-    }
-
     const int mlp_tile = 4096;
     int tile_rows = N < mlp_tile ? N : mlp_tile;
     size_t sz_feat = (size_t)N * 9u;
@@ -3572,11 +3629,7 @@ NEDO_EXPORT int nedo_network_forward_dn(
     float *pooled = pooled_chunks + sz_pool_chunks;
     float *scl_mid = pooled + (size_t)W;
 
-    BuildFeatCtx feat_ctx = {
-        raw_grad_out, last_grad, last_update, pinned, inv_grms,
-        { inv_uscale[0], inv_uscale[1], inv_uscale[2] }, feat
-    };
-    nedo_parallel_for(N, 512, build_feat_worker, &feat_ctx);
+    network_features(N, grad_in, last_grad, last_update, log_scale_in, pinned, raw_grad_out, feat);
 
     /* Input encoder + fused add_bias + LN1(block 0) */
     sgemm_nn(N, W, 9, feat, enc_w0, tmp1);

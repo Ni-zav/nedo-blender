@@ -50,6 +50,32 @@ static bool valid_count(int value)
     return false;
 }
 
+static PyObject *py_network_features(PyObject *self, PyObject *args)
+{
+    int n;
+    PyObject *arrays;
+    if (!PyArg_ParseTuple(args, "iO!", &n, &PyTuple_Type, &arrays)) return NULL;
+    if (n <= 0 || n > INT_MAX / 16 || PyTuple_Size(arrays) != 7)
+        return PyErr_Format(PyExc_ValueError, "Invalid feature dimensions");
+    KernelBuffer io[7] = {0};
+    const int sizes[] = {3*n, 3*n, 3*n, 3, n, 3*n, 9*n};
+    for (int i=0; i<7; ++i) {
+        if (!read_buffer(&io[i], PyTuple_GetItem(arrays, i), i == 4 ? 'B' : 'f',
+                         sizes[i], i >= 5, false, "feature buffer")) {
+            release_buffers(io, 7);
+            return NULL;
+        }
+    }
+    Py_BEGIN_ALLOW_THREADS
+    NEDO_LOCK(g_nn_lock);
+    network_features(n, io[0].data, io[1].data, io[2].data, io[3].data,
+                     io[4].data, io[5].data, io[6].data);
+    NEDO_UNLOCK(g_nn_lock);
+    Py_END_ALLOW_THREADS
+    release_buffers(io, 7);
+    Py_RETURN_NONE;
+}
+
 static PyObject *py_backend_info(PyObject *self, PyObject *unused)
 {
     return PyUnicode_FromString(nedo_backend_info());
@@ -234,31 +260,25 @@ done:
     return result;
 }
 
-static PyObject *py_detect_self_contacts(PyObject *self, PyObject *args)
+static PyObject *detect_contacts_impl(
+    int num_verts, PyObject *pos, int num_faces, PyObject *faces,
+    int num_edges, PyObject *edges, int num_vt_filter, PyObject *vt_filter,
+    int num_ee_filter, PyObject *ee_filter, float query_radius, int max_pairs,
+    PyObject *out_vt_v, PyObject *out_vt_f, PyObject *out_ee_a, PyObject *out_ee_b,
+    PyObject *out_counts, int deform_verts, int deform_faces, int deform_edges, int include_self)
 {
-    int num_verts, num_faces, num_edges, num_vt_filter, num_ee_filter, max_pairs;
-    float query_radius;
-    PyObject *pos;
-    PyObject *faces;
-    PyObject *edges;
-    PyObject *vt_filter;
-    PyObject *ee_filter;
-    PyObject *out_vt_v;
-    PyObject *out_vt_f;
-    PyObject *out_ee_a;
-    PyObject *out_ee_b;
-    PyObject *out_counts;
-    if (!PyArg_ParseTuple(args, "iOiOiOiOiOfiOOOOO:detect_self_contacts",
-                          &num_verts, &pos, &num_faces, &faces, &num_edges,
-                          &edges, &num_vt_filter, &vt_filter, &num_ee_filter, &ee_filter,
-                          &query_radius, &max_pairs, &out_vt_v, &out_vt_f, &out_ee_a,
-                          &out_ee_b, &out_counts)) return NULL;
     if (!valid_count(num_verts)) return NULL;
     if (!valid_count(num_faces)) return NULL;
     if (!valid_count(num_edges)) return NULL;
     if (!valid_count(num_vt_filter)) return NULL;
     if (!valid_count(num_ee_filter)) return NULL;
     if (!valid_count(max_pairs)) return NULL;
+    if (deform_verts < 0 || deform_verts > num_verts ||
+        deform_faces < 0 || deform_faces > num_faces ||
+        deform_edges < 0 || deform_edges > num_edges) {
+        PyErr_SetString(PyExc_ValueError, "Invalid NeDO surface contact split");
+        return NULL;
+    }
 
     KernelBuffer buffers[10] = {0};
     PyObject *result = NULL;
@@ -284,18 +304,56 @@ static PyObject *py_detect_self_contacts(PyObject *self, PyObject *args)
                      true, false, "out_counts")) goto done;
 
     Py_BEGIN_ALLOW_THREADS
-    nedo_detect_self_contacts(
+    nedo_detect_surface_contacts(
         num_verts, buffers[0].data, num_faces, buffers[1].data,
         num_edges, buffers[2].data, num_vt_filter, buffers[3].data,
         num_ee_filter, buffers[4].data, query_radius, max_pairs,
         buffers[5].data, buffers[6].data, buffers[7].data, buffers[8].data,
-        buffers[9].data);
+        buffers[9].data, deform_verts, deform_faces, deform_edges, include_self);
     Py_END_ALLOW_THREADS
     result = Py_NewRef(Py_None);
 
 done:
     release_buffers(buffers, 10);
     return result;
+}
+
+static PyObject *py_detect_self_contacts(PyObject *self, PyObject *args)
+{
+    int num_verts, num_faces, num_edges, num_vt_filter, num_ee_filter, max_pairs;
+    float query_radius;
+    PyObject *pos, *faces, *edges, *vt_filter, *ee_filter;
+    PyObject *out_vt_v, *out_vt_f, *out_ee_a, *out_ee_b, *out_counts;
+    if (!PyArg_ParseTuple(args, "iOiOiOiOiOfiOOOOO:detect_self_contacts",
+                          &num_verts, &pos, &num_faces, &faces, &num_edges,
+                          &edges, &num_vt_filter, &vt_filter, &num_ee_filter, &ee_filter,
+                          &query_radius, &max_pairs, &out_vt_v, &out_vt_f, &out_ee_a,
+                          &out_ee_b, &out_counts)) return NULL;
+    return detect_contacts_impl(
+        num_verts, pos, num_faces, faces, num_edges, edges,
+        num_vt_filter, vt_filter, num_ee_filter, ee_filter,
+        query_radius, max_pairs, out_vt_v, out_vt_f, out_ee_a, out_ee_b, out_counts,
+        num_verts, num_faces, num_edges, 1);
+}
+
+static PyObject *py_detect_surface_contacts(PyObject *self, PyObject *args)
+{
+    int num_verts, num_faces, num_edges, num_vt_filter, num_ee_filter, max_pairs;
+    int deform_verts, deform_faces, deform_edges, include_self;
+    float query_radius;
+    PyObject *pos, *faces, *edges, *vt_filter, *ee_filter;
+    PyObject *out_vt_v, *out_vt_f, *out_ee_a, *out_ee_b, *out_counts;
+    if (!PyArg_ParseTuple(args, "iOiOiOiOiOfiOOOOOiiii:detect_surface_contacts",
+                          &num_verts, &pos, &num_faces, &faces, &num_edges,
+                          &edges, &num_vt_filter, &vt_filter, &num_ee_filter, &ee_filter,
+                          &query_radius, &max_pairs, &out_vt_v, &out_vt_f, &out_ee_a,
+                          &out_ee_b, &out_counts, &deform_verts, &deform_faces,
+                          &deform_edges, &include_self)) return NULL;
+    return detect_contacts_impl(
+        num_verts, pos, num_faces, faces, num_edges, edges,
+        num_vt_filter, vt_filter, num_ee_filter, ee_filter,
+        query_radius, max_pairs, out_vt_v, out_vt_f, out_ee_a, out_ee_b, out_counts,
+        deform_verts, deform_faces, deform_edges, include_self);
 }
 
 static PyObject *py_cloth_contact_grad(PyObject *self, PyObject *args)
@@ -528,14 +586,25 @@ done:
     return result;
 }
 
+#ifdef __OBJC__
+static PyObject *metal_create(PyObject *, PyObject *);
+static PyObject *metal_forward(PyObject *, PyObject *);
+#endif
+
 static PyMethodDef methods[] = {
+#ifdef __OBJC__
+    {"metal_create", metal_create, METH_VARARGS, NULL},
+    {"metal_forward", metal_forward, METH_VARARGS, NULL},
+#endif
     {"nedo_backend_info", py_backend_info, METH_NOARGS, NULL},
     {"nedo_vertex_grad", py_vertex_grad, METH_VARARGS, NULL},
     {"nedo_cloth_elasticity_grad_ex", py_cloth_elasticity_grad_ex, METH_VARARGS, NULL},
     {"nedo_tet_elasticity_grad_ex", py_tet_elasticity_grad_ex, METH_VARARGS, NULL},
     {"nedo_detect_self_contacts", py_detect_self_contacts, METH_VARARGS, NULL},
+    {"nedo_detect_surface_contacts", py_detect_surface_contacts, METH_VARARGS, NULL},
     {"nedo_cloth_contact_grad", py_cloth_contact_grad, METH_VARARGS, NULL},
     {"nedo_dat_project", py_dat_project, METH_VARARGS, NULL},
+    {"network_features", py_network_features, METH_VARARGS, NULL},
     {"network_forward", py_network_forward, METH_VARARGS, NULL},
     {NULL, NULL, 0, NULL}
 };

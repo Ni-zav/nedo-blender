@@ -205,11 +205,74 @@ static void test_multithreaded_nn_and_gemm(void) {
     printf("[ASan] multi-threaded NN & GEMM (%s) OK\n", nedo_backend_info());
 }
 
+static void test_surface_contacts_and_network_features(void) {
+    /* Two close triangles: face 0 (verts 0..2, edges 0..2) is deformable, face 1 (verts 3..5, edges 3..5) is collider */
+    float pos[18] = {
+        0.0f, 0.0f, 0.0f,   0.1f, 0.0f, 0.0f,   0.0f, 0.0f, 0.1f,
+        0.0f, 0.005f, 0.0f, 0.1f, 0.005f, 0.0f, 0.0f, 0.005f, 0.1f,
+    };
+    int32_t faces[6] = { 0, 1, 2,  3, 4, 5 };
+    int32_t edges[12] = { 0, 1,  1, 2,  2, 0,  3, 4,  4, 5,  5, 3 };
+    int32_t vt_v[64], vt_f[64], ee_a[64], ee_b[64], counts[4];
+
+    /* Cross-only (include_self = 0): only deform-vs-body pairs */
+    nedo_detect_surface_contacts(
+        6, pos, 2, faces, 6, edges, 0, NULL, 0, NULL,
+        0.02f, 64, vt_v, vt_f, ee_a, ee_b, counts,
+        3, 1, 3, 0
+    );
+    assert(counts[0] > 0 && counts[1] > 0 && counts[2] == 0 && counts[3] == 0);
+    for (int i = 0; i < counts[0]; ++i) {
+        assert((vt_v[i] < 3) != (vt_f[i] < 1));
+    }
+    for (int i = 0; i < counts[1]; ++i) {
+        assert(ee_a[i] < 3 && ee_b[i] >= 3);
+    }
+
+    /* Include-self (include_self = 1): never emits body-vs-body pairs */
+    nedo_detect_surface_contacts(
+        6, pos, 2, faces, 6, edges, 0, NULL, 0, NULL,
+        0.02f, 64, vt_v, vt_f, ee_a, ee_b, counts,
+        3, 1, 3, 1
+    );
+    assert(counts[0] > 0 && counts[1] > 0 && counts[2] == 0 && counts[3] == 0);
+    for (int i = 0; i < counts[0]; ++i) {
+        assert(!(vt_v[i] >= 3 && vt_f[i] >= 1));
+    }
+    for (int i = 0; i < counts[1]; ++i) {
+        assert(ee_a[i] < 3);
+    }
+
+    /* Clamped boundary splits must not OOB */
+    nedo_detect_surface_contacts(
+        6, pos, 2, faces, 6, edges, 0, NULL, 0, NULL,
+        0.02f, 64, vt_v, vt_f, ee_a, ee_b, counts,
+        -5, 99, -1, 0
+    );
+    assert(counts[1] == 0 && counts[2] == 0 && counts[3] == 0);
+
+    /* Direct network_features check for GPU feature extraction path */
+    float grad[9] = { 1.0f, -2.0f, 3.0f,  0.5f, 0.25f, -0.75f,  0.0f, 0.1f, -0.2f };
+    float last_grad[9] = { 0 };
+    float last_upd[9] = { 0 };
+    float log_scale[3] = { -9.0f, -9.0f, -9.0f };
+    uint8_t pinned[3] = { 1, 0, 0 };
+    float raw_out[9] = { 99.0f };
+    float feat[27] = { 0 };
+    network_features(3, grad, last_grad, last_upd, log_scale, pinned, raw_out, feat);
+    assert(raw_out[0] == 0.0f && raw_out[1] == 0.0f && raw_out[2] == 0.0f);
+    for (int i = 0; i < 27; ++i) {
+        assert(isfinite(feat[i]));
+    }
+    printf("[ASan] surface-split contacts & network_features OK\n");
+}
+
 int main(void) {
     test_empty_and_null();
     test_oob_indices_and_degenerate();
     test_overflow_and_oversized_triangle();
     test_multithreaded_nn_and_gemm();
+    test_surface_contacts_and_network_features();
     printf("ALL ASAN/UBSAN C MEMORY SAFETY TESTS PASSED!\n");
     return 0;
 }

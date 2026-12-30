@@ -24,6 +24,7 @@ from nedo_sim.core import (
 from nedo_sim.core.collision import (
     ContactPairs,
     ContactSnapshot,
+    JointBodyDAT,
     _query_aabb_pairs,
     closest_point_edge_edge_batch,
     cloth_contact_gradient_numpy,
@@ -513,6 +514,63 @@ def test_swept_broad_phase_matches_exhaustive_overlap() -> None:
     print("[DAT] Swept broad phase matches exhaustive overlap")
 
 
+def test_joint_body_dat_numpy_matches_native_euclidean_cutoff() -> None:
+    """NumPy cross-contact filtering must match the native squared Euclidean AABB cutoff."""
+    # Cloth triangle near (1, 0, 0); collider triangle starts at (1.0096, 0.0096, 0).
+    # Each axis gap is 0.0096 < 0.012, but sqrt(0.0096^2 + 0.0096^2) = 0.01358 > 0.012.
+    cloth_verts = np.array([[1.0, 0.0, 0.0], [0.9, 0.0, 0.0], [1.0, -0.1, 0.0]], dtype=np.float32)
+    cloth_faces = np.array([[0, 1, 2]], dtype=np.int32)
+    body_verts = np.array(
+        [[1.0096, 0.0096, 0.0], [1.1096, 0.0096, 0.0], [1.0096, 0.1096, 0.0]], dtype=np.float32
+    )
+    body_faces = np.array([[0, 1, 2]], dtype=np.int32)
+    model = build_cloth_model(cloth_verts, cloth_faces, filter_rings=1)
+    jdat = JointBodyDAT(
+        model.rest, model.faces, model.edges, model.vt_filter, model.ee_filter,
+        body_verts, body_faces, query_radius=0.012, enable_self_collision=False,
+    )
+    combined = np.concatenate([cloth_verts, body_verts], axis=0)
+    np_snap = jdat.detect(combined, native=None)
+    assert len(np_snap.contacts.vertex_ids) == 0 and len(np_snap.contacts.edge_a) == 0
+
+    native = get_native_backend()
+    if native is not None and native.supports_surface_contacts:
+        nat_snap = jdat.detect(combined, native=native)
+        assert len(nat_snap.contacts.vertex_ids) == 0 and len(nat_snap.contacts.edge_a) == 0
+
+        # Shift collider inside Euclidean cutoff (gap = (0.007, 0.007, 0) -> dist 0.0099 < 0.012)
+        body_close = body_verts - np.array([0.0026, 0.0026, 0.0], dtype=np.float32)
+        comb_close = np.concatenate([cloth_verts, body_close], axis=0)
+        np_close = jdat.detect(comb_close, native=None).contacts
+        nat_close = jdat.detect(comb_close, native=native).contacts
+        assert set(zip(np_close.vertex_ids.tolist(), np_close.face_ids.tolist())) == set(
+            zip(nat_close.vertex_ids.tolist(), nat_close.face_ids.tolist())
+        )
+        assert set(zip(np_close.edge_a.tolist(), np_close.edge_b.tolist())) == set(
+            zip(nat_close.edge_a.tolist(), nat_close.edge_b.tolist())
+        )
+        assert len(np_close.vertex_ids) > 0 and len(np_close.edge_a) > 0
+
+        # Exact float32 boundary cutoff (0.007^2 differs between float64->float32 and float32*float32)
+        body_exact = cloth_verts.copy()
+        body_exact[:, 1] += np.float32(0.007)
+        jdat_exact = JointBodyDAT(
+            model.rest, model.faces, model.edges, model.vt_filter, model.ee_filter,
+            body_exact, body_faces, query_radius=0.007, enable_self_collision=False,
+        )
+        comb_exact = np.concatenate([cloth_verts, body_exact], axis=0)
+        np_exact = jdat_exact.detect(comb_exact, native=None).contacts
+        nat_exact = jdat_exact.detect(comb_exact, native=native).contacts
+        assert len(np_exact.vertex_ids) > 0 and len(np_exact.edge_a) > 0
+        assert set(zip(np_exact.vertex_ids.tolist(), np_exact.face_ids.tolist())) == set(
+            zip(nat_exact.vertex_ids.tolist(), nat_exact.face_ids.tolist())
+        )
+        assert set(zip(np_exact.edge_a.tolist(), np_exact.edge_b.tolist())) == set(
+            zip(nat_exact.edge_a.tolist(), nat_exact.edge_b.tolist())
+        )
+    print("[DAT] NumPy cross-contact detection matches native squared Euclidean AABB cutoff")
+
+
 def test_joint_body_dat_preserves_swept_cloth_layers() -> None:
     w, c = load_weights()
     net = LearnedOptimizer(w, c)
@@ -538,11 +596,22 @@ def test_joint_body_dat_preserves_swept_cloth_layers() -> None:
                 solver.step(state, SimControl(
                     body_mesh_prev_verts=body_start, body_mesh_verts=body_end, body_mesh_faces=body_faces,
                 ))
-                lower = state.positions[:count, 1] * direction
-                upper = state.positions[count:, 1] * direction
-                assert lower.min() > 0.25 and upper.min() > lower.max(), (
-                    solver.backend_name, direction, top_height, lower, upper,
+                layers = [
+                    NedoSolver(build_cloth_model(vertices, faces, filter_rings=1), net, cfg)
+                    for vertices in (rest[:count], rest[count:])
+                ]
+                states = [layer.create_state() for layer in layers]
+                group = CoupledSolverGroup(layers)
+                group.step(
+                    states, [SimControl(), SimControl()], cfg,
+                    body_mesh=(body_start, body_end, body_faces),
                 )
+                for result in (state.positions, np.concatenate([st.positions for st in states])):
+                    lower = result[:count, 1] * direction
+                    upper = result[count:, 1] * direction
+                    assert lower.min() > 0.25 and upper.min() > lower.max(), (
+                        solver.backend_name, direction, top_height, lower, upper,
+                    )
     print("[DAT] Fast collider sweeps preserve cloth order and a positive gap")
 
 
@@ -800,6 +869,7 @@ if __name__ == "__main__":
     test_joint_body_dat_checks_prescribed_pin_sweeps()
     test_self_collision_refreshes_after_mode_change()
     test_swept_broad_phase_matches_exhaustive_overlap()
+    test_joint_body_dat_numpy_matches_native_euclidean_cutoff()
     test_joint_body_dat_preserves_swept_cloth_layers()
     test_cloth_first_guess_leaves_swept_collider_planes()
     test_coupled_heterogeneous_cloth_and_softbody()

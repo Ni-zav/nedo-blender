@@ -17,6 +17,12 @@ import numpy as np
 # Verified SHA-256 of bundled nedo_2026_12_05.npz (converted from zhojyu/nedo checkpoints/2026-12-05.pt)
 BUNDLED_WEIGHTS_SHA256 = "6665e3b9d8669491e8de8759cb71a579cd96b47b0b83cbb63806e889453727c1"
 
+BUNDLED_CHECKSUMS = {
+    "2026-12-05": BUNDLED_WEIGHTS_SHA256,
+    "2026-12-08": "f1252f1a0d71e7ddb4aa5246e161ed524d97d20b9a3e6fac110b3d69e4d1d666",
+    "2026-12-28": "31b9256f4461829b37678e5199d7372faa5de454179954a39d0541a5c2e8e6f4",
+}
+
 # Strict safety limits against malformed/zip-bomb weight files
 MAX_ARCHIVE_BYTES = 16 * 1024 * 1024        # 16 MB compressed
 MAX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024   # 64 MB decompressed total
@@ -25,8 +31,10 @@ MAX_NETWORK_WIDTH = 512
 MAX_NETWORK_DEPTH = 8
 
 
-def default_weights_path() -> Path:
-    return Path(__file__).resolve().parent.parent / "weights" / "nedo_2026_12_05.npz"
+def default_weights_path(checkpoint: str = "2026-12-05") -> Path:
+    if checkpoint not in BUNDLED_CHECKSUMS:
+        raise ValueError(f"Unknown bundled checkpoint {checkpoint!r}")
+    return Path(__file__).resolve().parent.parent / "weights" / f"nedo_{checkpoint.replace('-', '_')}.npz"
 
 
 def sha256_file(path: Path) -> str:
@@ -121,10 +129,11 @@ def load_weights(
     path: str | Path | None = None,
     *,
     verify_bundled_checksum: bool = True,
+    checkpoint: str = "2026-12-05",
 ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     """Load NeDO network weights strictly from a non-executable .npz file (allow_pickle=False)."""
     is_bundled = path is None or str(path).strip() == ""
-    target = default_weights_path() if is_bundled else Path(path).expanduser().resolve()
+    target = default_weights_path(checkpoint) if is_bundled else Path(path).expanduser().resolve()
     if not target.exists() or not target.is_file():
         raise FileNotFoundError(f"NeDO weights file not found: {target}")
 
@@ -137,12 +146,13 @@ def load_weights(
     if target.suffix.lower() != ".npz":
         raise ValueError(f"Unsupported weight format {target.suffix!r}; only .npz is accepted.")
 
-    if is_bundled and verify_bundled_checksum:
+    bundled = {default_weights_path(k): v for k, v in BUNDLED_CHECKSUMS.items()}
+    if target in bundled and verify_bundled_checksum:
         actual = sha256_file(target)
-        if actual != BUNDLED_WEIGHTS_SHA256:
+        if actual != bundled[target]:
             raise ValueError(
                 f"Bundled weights integrity check failed!\n"
-                f"  Expected SHA-256: {BUNDLED_WEIGHTS_SHA256}\n"
+                f"  Expected SHA-256: {bundled[target]}\n"
                 f"  Actual SHA-256:   {actual}"
             )
 

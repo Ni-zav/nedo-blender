@@ -88,6 +88,7 @@ class SimConfig:
     edge_eps: float = 1e-5
     use_native: bool = True
     gradient_clip: float = 0.0  # clip vertex gradient norms at this multiple of their median (0 = off)
+    inference_device: str = "CPU"
 
 
 @dataclass
@@ -152,14 +153,11 @@ class NedoSolver:
         self._g_vec_key: tuple[tuple[float, ...], float] | None = None
         self._g_vec = np.zeros(3, dtype=np.float32)
 
-        # Optional native C99/Accelerate backend
-        self._native = None
-        if self.config.use_native:
-            try:
-                from .native_bridge import get_native_backend
-                self._native = get_native_backend()
-            except Exception:
-                self._native = None
+        from .native_bridge import get_native_backend
+        self._native = get_native_backend()
+        self._encoder = None
+        self._encoder_key = None
+        self.device_warning = ""
 
         self._empty_pairs = ContactPairs(
             np.empty(0, dtype=np.int32),
@@ -170,10 +168,85 @@ class NedoSolver:
 
     @property
     def backend_name(self) -> str:
+        if self._encoder is not None and self.config.use_native:
+            return self._encoder.name + " + CPU physics"
         if self._native is not None and self.config.use_native:
             return self._native.name
         from .native_bridge import numpy_backend_label
         return numpy_backend_label()
+
+    def _cpu_forward(self, grad, history, native):
+        if native is not None and native.supports_network(self.network):
+            return native.network_forward(self.network, grad, history, self.model.pinned,
+                                          self.graph, pinned_u8=self._pinned_u8)
+        return self.network.forward(grad, history, self.model.pinned, self.graph)
+
+    def _gpu_forward(self, grad, history, native):
+        if native is not None and hasattr(native.lib, "network_features"):
+            features = np.empty((len(grad), 9), dtype=np.float32)
+            raw = np.empty_like(grad)
+            native.lib.network_features(len(grad), (
+                grad, history.last_gradient, history.last_update, history.log_scale,
+                self._pinned_u8, raw, features,
+            ))
+        else:
+            features, raw = self.network.node_features(grad, history, self.model.pinned)
+        update, result = self.network.finish(raw, history, *self._encoder.encode(features))
+        if not np.isfinite(update).all() or not np.isfinite(result.log_scale).all():
+            raise FloatingPointError("Non-finite GPU result")
+        return update, result
+
+    def _select_auto(self, grad, history, native):
+        # Warm up lazy GPU pipelines before measuring. Both paths read the same
+        # history without advancing the simulation. Keep the decision per mesh.
+        gpu = self._gpu_forward(grad, history, native)
+        cpu = self._cpu_forward(grad, history, native)
+        scale = np.exp(cpu[1].log_scale)
+        if (not np.allclose(cpu[1].log_scale, gpu[1].log_scale, atol=2e-4, rtol=0)
+                or not np.all(np.abs(cpu[0] - gpu[0]) <= scale * 1e-3)):
+            raise ArithmeticError("GPU prediction differs from CPU")
+        timings = []
+        for _ in range(3):
+            start = time.perf_counter()
+            gpu = self._gpu_forward(grad, history, native)
+            middle = time.perf_counter()
+            cpu = self._cpu_forward(grad, history, native)
+            timings.append((middle - start, time.perf_counter() - middle))
+        gpu_time, self._cpu_time = np.median(timings, axis=0)
+        self._slow_predictions = 0
+        if gpu_time >= self._cpu_time:
+            self._encoder = None
+            return cpu
+        return gpu
+
+    def _forward(self, grad, history, native):
+        # A device failure must leave the input history intact for the CPU retry.
+        device = self.config.inference_device if self.config.use_native else "CPU"
+        key = (device, self.network)
+        try:
+            if key != self._encoder_key:
+                from .gpu import create_encoder
+                self._encoder_key = key
+                self.device_warning = ""
+                self._encoder = create_encoder(device, self.network, self.graph, native)
+                if device == "AUTO" and self._encoder is not None:
+                    return self._select_auto(grad, history, native)
+            if self._encoder is not None:
+                if device != "AUTO":
+                    return self._gpu_forward(grad, history, native)
+                # A short calibration can miss sustained thermal throttling.
+                start = time.perf_counter()
+                result = self._gpu_forward(grad, history, native)
+                elapsed = time.perf_counter() - start
+                self._slow_predictions = self._slow_predictions + 1 if elapsed > self._cpu_time else 0
+                if self._slow_predictions >= 8:
+                    # Avoid repeated full calibration during a long bake.
+                    self._encoder = None
+                return result
+        except Exception as exc:
+            self._encoder = None
+            self.device_warning = f"{device} fell back to CPU: {exc}"
+        return self._cpu_forward(grad, history, native)
 
     def _update_derived_material(self) -> None:
         cfg = self.config
@@ -675,13 +748,8 @@ class NedoSolver:
         )
 
         jdat = state.joint_body_dat
-        if (
-            jdat is None
-            or jdat.enable_self_collision != cfg.enable_self_collision
-            or jdat.query_radius != cfg.query_radius
-            or jdat.gamma != cfg.dat_gamma
-            or jdat.edge_eps != cfg.edge_eps
-            or not jdat.matches_body(body_target, body_faces)
+        if jdat is None or not jdat.matches_body(
+            body_target, body_faces, cfg.query_radius, cfg.dat_gamma, cfg.edge_eps, cfg.enable_self_collision,
         ):
             jdat = JointBodyDAT(
                 self.model.rest, self.model.faces, self.model.edges,
@@ -692,40 +760,15 @@ class NedoSolver:
             )
             state.joint_body_dat = jdat
 
-        candidate = state.positions.copy()
-        # Blender commits collider animation independently of the cloth solver.
-        # Advance translating surfaces before DAT so the contact solve uses the
-        # prescribed pose instead of a truncated collider that won't be displayed.
-        advanced = jdat.advance_translating_body(
-            candidate, body_prev, body_target, self.model.pinned,
-            enable_self_collision=cfg.enable_self_collision,
+        pin_indices = (
+            self.pin_indices
+            if self.has_pins and control.pin_targets is not None
+            else np.empty(0, dtype=np.int32)
         )
-        body_curr = body_target.copy() if advanced else body_prev.copy()
-        pins_moving = self.has_pins and control.pin_targets is not None and not np.array_equal(
-            candidate[self.pin_indices], target[self.pin_indices],
+        candidate, body_curr = jdat.prepare(
+            state.positions, target, body_prev, body_target, self.model.pinned, pin_indices,
+            cfg.reuse_contacts, native=native,
         )
-        if pins_moving:
-            prescribed = candidate.copy()
-            prescribed[self.pin_indices] = target[self.pin_indices]
-            # A clear sweep can reach the full target. Let DAT limit any blocked motion.
-            if jdat.pin_sweep_is_clear(candidate, prescribed, body_curr):
-                candidate = prescribed
-                if not advanced:
-                    # The original pins may have blocked the collider carry.
-                    advanced = jdat.advance_translating_body(
-                        candidate, body_prev, body_target, self.model.pinned,
-                        enable_self_collision=cfg.enable_self_collision,
-                    )
-                    if advanced:
-                        body_curr = body_target.copy()
-
-        if pins_moving or advanced or jdat.snapshot is None or not cfg.reuse_contacts:
-            jdat.detect(np.concatenate([candidate, body_curr], axis=0), native=native)
-
-        for _ in range(8):
-            candidate, body_curr, _ = jdat.project(candidate, body_curr, target, body_target, native=native)
-            if not jdat.last_refreshed:
-                break
 
         state.collision_snapshot = jdat.cloth_snapshot
         if state.history is None:
@@ -747,15 +790,7 @@ class NedoSolver:
             )
             grad = self._clip_gradient(grad)
 
-            if native is not None and native.supports_network(self.network):
-                update, next_hist = native.network_forward(
-                    self.network, grad, state.history, self.model.pinned, self.graph,
-                    pinned_u8=self._pinned_u8,
-                )
-            else:
-                update, next_hist = self.network.forward(
-                    grad, state.history, self.model.pinned, self.graph
-                )
+            update, next_hist = self._forward(grad, state.history, native)
             update, next_hist = self._limit_step(update, next_hist)
 
             proposed = candidate + update
@@ -852,15 +887,7 @@ class NedoSolver:
                 )
                 grad = self._clip_gradient(grad)
 
-                if native is not None and native.supports_network(self.network):
-                    update, next_hist = native.network_forward(
-                        self.network, grad, state.history, self.model.pinned, self.graph,
-                        pinned_u8=self._pinned_u8,
-                    )
-                else:
-                    update, next_hist = self.network.forward(
-                        grad, state.history, self.model.pinned, self.graph
-                    )
+                update, next_hist = self._forward(grad, state.history, native)
                 update, next_hist = self._limit_step(update, next_hist)
 
                 proposed = candidate + update
@@ -928,13 +955,26 @@ class CoupledSolverGroup:
         self.solvers = solvers
         self.contacts = CoupledSurfaceContacts([s.model for s in solvers])
         self.snapshot: ContactSnapshot | None = None
+        self.joint_body_dat: JointBodyDAT | None = None
+        self._cloth_only = all(not s.is_volumetric for s in solvers)
+        if self._cloth_only and solvers:
+            self._rest = np.concatenate([s.model.rest for s in solvers])
+            self._pinned = np.concatenate([s.model.pinned for s in solvers])
 
-    def step(self, states: list[SimState], controls: list[SimControl], scene_cfg: SimConfig) -> None:
+    def step(
+        self,
+        states: list[SimState],
+        controls: list[SimControl],
+        scene_cfg: SimConfig,
+        *,
+        body_mesh: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+    ) -> None:
         t0 = time.perf_counter()
         n_obj = len(self.solvers)
         if n_obj == 0:
             return
         native = self.solvers[0]._native if scene_cfg.use_native else None
+        use_dat = scene_cfg.enable_dat and scene_cfg.enable_self_collision
 
         inerts: list[np.ndarray] = []
         targets = np.empty((self.contacts.total_verts, 3), dtype=np.float32)
@@ -949,7 +989,53 @@ class CoupledSolverGroup:
             if st.history is None:
                 st.history = solver.network.initial_history(len(st.positions))
 
-        if scene_cfg.enable_dat and scene_cfg.enable_self_collision:
+        jdat = None
+        body_prev = body_target = body_curr = None
+        if (
+            use_dat
+            and scene_cfg.enable_joint_body_dat
+            and self._cloth_only
+            and body_mesh is not None
+            and len(body_mesh[2]) > 0
+            and len(self.contacts.faces) > 0
+        ):
+            raw_prev, raw_target, raw_faces = body_mesh
+            body_target = np.ascontiguousarray(raw_target, dtype=np.float32)
+            body_faces = np.ascontiguousarray(raw_faces, dtype=np.int32)
+            body_prev = (
+                np.ascontiguousarray(raw_prev, dtype=np.float32)
+                if raw_prev is not None and len(raw_prev) == len(body_target)
+                else body_target
+            )
+            jdat = self.joint_body_dat
+            if jdat is None or not jdat.matches_body(
+                body_target, body_faces, scene_cfg.query_radius, scene_cfg.dat_gamma, scene_cfg.edge_eps, True,
+            ):
+                jdat = JointBodyDAT(
+                    self._rest, self.contacts.faces, self.contacts.edges,
+                    self.contacts.vt_filter, self.contacts.ee_filter, body_target, body_faces,
+                    query_radius=scene_cfg.query_radius, gamma=scene_cfg.dat_gamma, edge_eps=scene_cfg.edge_eps,
+                )
+                self.joint_body_dat = jdat
+            pin_ids_list = [
+                solver.pin_indices + v0
+                for solver, ctrl, (v0, _v1) in zip(self.solvers, controls, self.contacts.slices)
+                if solver.has_pins and ctrl.pin_targets is not None
+            ]
+            pin_indices = (
+                np.concatenate(pin_ids_list).astype(np.int32)
+                if pin_ids_list
+                else np.empty(0, dtype=np.int32)
+            )
+            candidate, body_curr = jdat.prepare(
+                curr_comb, targets, body_prev, body_target, self._pinned, pin_indices,
+                scene_cfg.reuse_contacts, native=native,
+            )
+            self.snapshot = jdat.cloth_snapshot
+        elif use_dat:
+            if self.joint_body_dat is not None:
+                self.joint_body_dat = None
+                self.snapshot = None
             if not scene_cfg.reuse_contacts or self.snapshot is None:
                 self.snapshot = self.contacts.detect(curr_comb, scene_cfg.query_radius, native=native)
             candidate = curr_comb.copy()
@@ -961,6 +1047,7 @@ class CoupledSolverGroup:
                     break
                 self.snapshot = self.contacts.detect(candidate, scene_cfg.query_radius, native=native)
         else:
+            self.joint_body_dat = None
             self.snapshot = self.contacts.detect(targets, scene_cfg.query_radius, native=native)
             candidate = targets
 
@@ -978,6 +1065,15 @@ class CoupledSolverGroup:
             else:
                 c_grad = None
 
+            if jdat is not None:
+                if c_grad is None:
+                    c_grad = np.zeros_like(candidate)
+                jdat.cross_contact_gradient(
+                    candidate, body_curr, curr_comb, body_prev,
+                    scene_cfg.body_contact_radius, scene_cfg.joint_pair_contact_stiffness,
+                    scene_cfg.friction, scene_cfg.friction_eps, scene_cfg.dt, c_grad, native=native,
+                )
+
             proposed = candidate.copy()
             next_hists: list[History] = []
             for solver, st, ctrl, iner, (v0, v1) in zip(
@@ -990,15 +1086,7 @@ class CoupledSolverGroup:
                     grad = grad + c_grad[v0:v1]
                 grad = solver._clip_gradient(grad)
 
-                if native is not None and native.supports_network(solver.network):
-                    upd, nh = native.network_forward(
-                        solver.network, grad, st.history, solver.model.pinned, solver.graph,
-                        pinned_u8=solver._pinned_u8,
-                    )
-                else:
-                    upd, nh = solver.network.forward(
-                        grad, st.history, solver.model.pinned, solver.graph
-                    )
+                upd, nh = solver._forward(grad, st.history, native)
                 upd, nh = solver._limit_step(upd, nh)
                 prop_i = candidate[v0:v1] + upd
                 if solver.has_pins and ctrl.pin_targets is not None:
@@ -1007,7 +1095,10 @@ class CoupledSolverGroup:
                 proposed[v0:v1] = prop_i
                 next_hists.append(nh)
 
-            if scene_cfg.enable_dat and scene_cfg.enable_self_collision:
+            if jdat is not None:
+                projected, body_curr, _ = jdat.project(candidate, body_curr, proposed, body_target, native=native)
+                self.snapshot = jdat.cloth_snapshot
+            elif use_dat:
                 projected, refresh = self.contacts.dat_project(
                     self.snapshot, proposed, candidate, scene_cfg.query_radius, scene_cfg.dat_gamma, native=native
                 )

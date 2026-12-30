@@ -16,7 +16,7 @@ Please report security issues privately via GitHub Security Advisories on https:
 1. **Non-Executable Checkpoint Loading**:
    - Inside Blender (`nedo_sim/core/weights.py`), only `.npz` files loaded with `allow_pickle=False` are accepted.
    - Direct PyTorch `.pt` loading is disabled in Blender. Offline conversion (`scripts/convert_weights.py`) uses a strict fail-closed pickle allowlist (`collections.OrderedDict`, `torch._utils._rebuild_tensor_v2`, and float storage classes only — zero `builtins`), strict zip/tensor size caps, and explicit bounds checking (no unchecked `as_strided`).
-   - Bundled weights (`nedo_sim/weights/nedo_2026_12_05.npz`) are verified on load against SHA-256 `6665e3b9d8669491e8de8759cb71a579cd96b47b0b83cbb63806e889453727c1`.
+   - All bundled checkpoints are verified on load against the SHA-256 values in [Third-party notices](THIRD_PARTY_NOTICES.md). CUDA inference imports optional PyTorch and uses the same validated NumPy weights.
 2. **Expected Filesystem & Network Behavior**:
    - **Network**: None. The add-on never makes network requests.
    - **Filesystem**: Loads bundled or user-selected `.npz` weights, imports the optional wheel installed by Blender, and writes point caches when selected for a bake.

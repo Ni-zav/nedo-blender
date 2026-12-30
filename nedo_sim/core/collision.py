@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .geometry import ClothModel, TetModel, build_contact_filter_keys, mesh_topology
+from .geometry import ClothModel, TetModel, mesh_topology
 
 
 @dataclass
@@ -753,75 +753,6 @@ def _remap_filter_keys(
     return (keys // old_cols + row_offset) * new_cols + (keys % old_cols + col_offset)
 
 
-def _primitive_extents(positions: np.ndarray, primitives: np.ndarray) -> np.ndarray:
-    if len(primitives) == 0:
-        return np.empty(0, dtype=np.float32)
-    pts = positions[primitives]
-    return np.max(pts.max(axis=1) - pts.min(axis=1), axis=1)
-
-
-def query_bipartite_numpy(
-    positions: np.ndarray,
-    num_cloth_verts: int,
-    cloth_edges: np.ndarray,
-    body_faces: np.ndarray,
-    body_edges: np.ndarray,
-    radius: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Vectorized bipartite AABB query between cloth primitives and oversized collider primitives."""
-    empty = np.empty(0, dtype=np.int32)
-    if radius <= 0.0:
-        return empty, empty, empty, empty
-
-    r2 = float(radius * radius)
-    lv, lf = empty, empty
-    if len(body_faces) > 0 and num_cloth_verts > 0:
-        cp = positions[:num_cloth_verts]  # (Nc, 3)
-        bt = positions[body_faces]        # (Fb, 3, 3)
-        bt_lo = bt.min(axis=1)            # (Fb, 3)
-        bt_hi = bt.max(axis=1)            # (Fb, 3)
-        # Vectorized (Nc, Fb, 3) check in manageable chunks if large
-        vt_v_list: list[np.ndarray] = []
-        vt_f_list: list[np.ndarray] = []
-        for f_start in range(0, len(body_faces), 256):
-            f_end = min(f_start + 256, len(body_faces))
-            gap = np.maximum(
-                np.maximum(bt_lo[None, f_start:f_end, :] - cp[:, None, :], cp[:, None, :] - bt_hi[None, f_start:f_end, :]),
-                0.0,
-            )
-            vi, fi = np.nonzero(np.sum(gap * gap, axis=-1) <= r2)
-            if len(vi):
-                vt_v_list.append(vi.astype(np.int32))
-                vt_f_list.append((fi + f_start).astype(np.int32))
-        if vt_v_list:
-            lv = np.concatenate(vt_v_list)
-            lf = np.concatenate(vt_f_list)
-
-    lea, leb = empty, empty
-    if len(body_edges) > 0 and len(cloth_edges) > 0:
-        ce = positions[cloth_edges]       # (Ec, 2, 3)
-        be = positions[body_edges]        # (Eb, 2, 3)
-        ce_lo, ce_hi = ce.min(axis=1), ce.max(axis=1)
-        be_lo, be_hi = be.min(axis=1), be.max(axis=1)
-        ee_a_list: list[np.ndarray] = []
-        ee_b_list: list[np.ndarray] = []
-        for b_start in range(0, len(body_edges), 256):
-            b_end = min(b_start + 256, len(body_edges))
-            gap = np.maximum(
-                np.maximum(ce_lo[:, None, :] - be_hi[None, b_start:b_end, :], be_lo[None, b_start:b_end, :] - ce_hi[:, None, :]),
-                0.0,
-            )
-            ea_i, eb_i = np.nonzero(np.sum(gap * gap, axis=-1) <= r2)
-            if len(ea_i):
-                ee_a_list.append(ea_i.astype(np.int32))
-                ee_b_list.append((eb_i + b_start).astype(np.int32))
-        if ee_a_list:
-            lea = np.concatenate(ee_a_list)
-            leb = np.concatenate(ee_b_list)
-
-    return lv, lf, lea, leb
-
-
 def _query_aabb_pairs(
     lo: np.ndarray, hi: np.ndarray, other_lo: np.ndarray, other_hi: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -953,7 +884,6 @@ class JointBodyDAT:
 
         body_faces_i32 = np.ascontiguousarray(body_faces, dtype=np.int32).reshape(-1, 3)
         self.body_faces = body_faces_i32.copy()
-        body_verts_f32 = np.ascontiguousarray(body_verts, dtype=np.float32).reshape(-1, 3)
         if len(body_faces_i32) > 0:
             body_edges_i32, _, _ = mesh_topology(body_faces_i32)
         else:
@@ -966,55 +896,17 @@ class JointBodyDAT:
             np.concatenate([deform_edges, body_edges_i32 + self.nv], axis=0), dtype=np.int32
         )
 
-        # Keep oversized collider primitives out of the fine spatial hash grid
-        cloth_ext = float(_primitive_extents(deform_rest, deform_faces).max()) if self.nf > 0 else 0.0
-        large_thresh = max(4.0 * cloth_ext, 0.08)
-        bf_large = _primitive_extents(body_verts_f32, body_faces_i32) > large_thresh if len(body_faces_i32) else np.empty(0, dtype=bool)
-        be_large = _primitive_extents(body_verts_f32, body_edges_i32) > large_thresh if len(body_edges_i32) else np.empty(0, dtype=bool)
-        self.has_large = bool(np.any(bf_large) or np.any(be_large))
-
-        if self.has_large:
-            small_bf_ids = np.nonzero(~bf_large)[0].astype(np.int32)
-            large_bf_ids = np.nonzero(bf_large)[0].astype(np.int32)
-            small_be_ids = np.nonzero(~be_large)[0].astype(np.int32)
-            large_be_ids = np.nonzero(be_large)[0].astype(np.int32)
-
-            self.det_faces = np.ascontiguousarray(
-                np.concatenate([deform_faces, body_faces_i32[small_bf_ids] + self.nv], axis=0), dtype=np.int32
-            )
-            self.det_edges = np.ascontiguousarray(
-                np.concatenate([deform_edges, body_edges_i32[small_be_ids] + self.nv], axis=0), dtype=np.int32
-            )
-            self.small_face_map = np.concatenate([
-                np.arange(self.nf, dtype=np.int32), (small_bf_ids + self.nf).astype(np.int32)
-            ])
-            self.small_edge_map = np.concatenate([
-                np.arange(self.ne, dtype=np.int32), (small_be_ids + self.ne).astype(np.int32)
-            ])
-            self.large_faces = np.ascontiguousarray(body_faces_i32[large_bf_ids] + self.nv, dtype=np.int32)
-            self.large_edges = np.ascontiguousarray(body_edges_i32[large_be_ids] + self.nv, dtype=np.int32)
-            self.large_face_map = (large_bf_ids + self.nf).astype(np.int32)
-            self.large_edge_map = (large_be_ids + self.ne).astype(np.int32)
-            self.deform_edges_i32 = np.ascontiguousarray(deform_edges, dtype=np.int32)
-            self.det_vt_filter = np.sort(_remap_filter_keys(deform_vt_filter, self.nf, len(self.det_faces)))
-            self.det_ee_filter = np.sort(_remap_filter_keys(deform_ee_filter, self.ne, len(self.det_edges)))
-        else:
-            self.det_faces = self.faces_comb
-            self.det_edges = self.edges_comb
-            body_vt, body_ee = build_contact_filter_keys(body_faces_i32, body_edges_i32, self.nb, filter_rings)
-            self.det_vt_filter = np.sort(np.concatenate([
-                _remap_filter_keys(deform_vt_filter, self.nf, len(self.faces_comb)),
-                _remap_filter_keys(body_vt, len(body_faces_i32), len(self.faces_comb), row_offset=self.nv, col_offset=self.nf),
-            ]))
-            self.det_ee_filter = np.sort(np.concatenate([
-                _remap_filter_keys(deform_ee_filter, self.ne, len(self.edges_comb)),
-                _remap_filter_keys(body_ee, len(body_edges_i32), len(self.edges_comb), row_offset=self.ne, col_offset=self.ne),
-            ]))
-
+        self.body_vertex_ids = (np.unique(body_faces_i32) + self.nv).astype(np.int32)
         self.body_surface = np.zeros(self.nb, dtype=bool)
-        if len(body_faces_i32):
-            self.body_surface[body_faces_i32.ravel()] = True
+        if len(self.body_vertex_ids):
+            self.body_surface[self.body_vertex_ids - self.nv] = True
         self.surface_vertices = np.concatenate([np.ones(self.nv, dtype=bool), self.body_surface])
+        self.vt_filter_comb = np.ascontiguousarray(
+            np.sort(_remap_filter_keys(deform_vt_filter, self.nf, len(self.faces_comb))), dtype=np.int64
+        )
+        self.ee_filter_comb = np.ascontiguousarray(
+            np.sort(_remap_filter_keys(deform_ee_filter, self.ne, len(self.edges_comb))), dtype=np.int64
+        )
 
         self.snapshot: ContactSnapshot | None = None
         self.cloth_snapshot: ContactSnapshot | None = None
@@ -1022,8 +914,23 @@ class JointBodyDAT:
         empty = np.empty(0, dtype=np.int32)
         self.cross_pairs = ContactPairs(empty, empty, empty, empty)
 
-    def matches_body(self, vertices: np.ndarray, faces: np.ndarray) -> bool:
-        return len(vertices) == self.nb and np.array_equal(faces, self.body_faces)
+    def matches_body(
+        self,
+        vertices: np.ndarray,
+        faces: np.ndarray,
+        query_radius: float | None = None,
+        gamma: float | None = None,
+        edge_eps: float | None = None,
+        enable_self_collision: bool | None = None,
+    ) -> bool:
+        return (
+            len(vertices) == self.nb
+            and (query_radius is None or self.query_radius == query_radius)
+            and (gamma is None or self.gamma == gamma)
+            and (edge_eps is None or self.edge_eps == edge_eps)
+            and (enable_self_collision is None or self.enable_self_collision == enable_self_collision)
+            and np.array_equal(faces, self.body_faces)
+        )
 
     def pin_sweep_is_clear(self, current: np.ndarray, proposed: np.ndarray, body: np.ndarray) -> bool:
         """Check the prescribed cloth motion against the current contact surfaces."""
@@ -1031,11 +938,57 @@ class JointBodyDAT:
         conflicts = _swept_cloth_conflicts(
             np.concatenate([current, body]), np.concatenate([proposed, body]),
             self.faces_comb, self.edges_comb,
-            _remap_filter_keys(self.deform_vt_filter, self.nf, len(self.faces_comb)),
-            _remap_filter_keys(self.deform_ee_filter, self.ne, len(self.edges_comb)),
+            self.vt_filter_comb, self.ee_filter_comb,
             4.0 * _DAT_SEPARATION_EPS, cross_only=cross_only,
         )
         return len(conflicts) == 0
+
+    def prepare(
+        self,
+        positions: np.ndarray,
+        target: np.ndarray,
+        body_prev: np.ndarray,
+        body_target: np.ndarray,
+        pinned: np.ndarray,
+        pin_indices: np.ndarray,
+        reuse_contacts: bool,
+        native=None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        candidate = positions.copy()
+        # Blender commits collider animation independently of the cloth solver.
+        # Advance translating surfaces before DAT so the contact solve uses the
+        # prescribed pose instead of a truncated collider that won't be displayed.
+        advanced = self.advance_translating_body(
+            candidate, body_prev, body_target, pinned,
+            enable_self_collision=self.enable_self_collision,
+        )
+        body_curr = body_target.copy() if advanced else body_prev.copy()
+        pins_moving = len(pin_indices) > 0 and not np.array_equal(
+            candidate[pin_indices], target[pin_indices],
+        )
+        if pins_moving:
+            prescribed = candidate.copy()
+            prescribed[pin_indices] = target[pin_indices]
+            # A clear sweep can reach the full target. Let DAT limit any blocked motion.
+            if self.pin_sweep_is_clear(candidate, prescribed, body_curr):
+                candidate = prescribed
+                if not advanced:
+                    # The original pins may have blocked the collider carry.
+                    advanced = self.advance_translating_body(
+                        candidate, body_prev, body_target, pinned,
+                        enable_self_collision=self.enable_self_collision,
+                    )
+                    if advanced:
+                        body_curr = body_target.copy()
+
+        if pins_moving or advanced or self.snapshot is None or not reuse_contacts:
+            self.detect(np.concatenate([candidate, body_curr], axis=0), native=native)
+
+        for _ in range(8):
+            candidate, body_curr, _ = self.project(candidate, body_curr, target, body_target, native=native)
+            if not self.last_refreshed:
+                break
+        return candidate, body_curr
 
     def advance_translating_body(
         self, deform: np.ndarray, body_prev: np.ndarray, body_target: np.ndarray, pinned: np.ndarray,
@@ -1136,61 +1089,99 @@ class JointBodyDAT:
 
     def detect(self, combined_pos: np.ndarray, native=None) -> ContactSnapshot:
         ref = np.ascontiguousarray(combined_pos, dtype=np.float32).copy()
-        if native is not None:
+        if native is not None and native.supports_surface_contacts:
             pairs = native.detect_self_contacts(
-                ref, self.det_faces, self.det_edges, self.det_vt_filter, self.det_ee_filter, self.query_radius
+                ref, self.faces_comb, self.edges_comb, self.vt_filter_comb, self.ee_filter_comb,
+                self.query_radius, surface_split=(self.nv, self.nf, self.ne, self.enable_self_collision),
             )
+            surface = self.surface_vertices[pairs.vertex_ids]
+            pairs = ContactPairs(pairs.vertex_ids[surface], pairs.face_ids[surface], pairs.edge_a, pairs.edge_b)
         else:
-            pairs = detect_self_contacts_numpy(
-                ref, self.det_faces, self.det_edges, self.det_vt_filter, self.det_ee_filter, self.query_radius
-            )
+            pairs = self._detect_numpy(ref, native)
 
-        cloth_vertex = pairs.vertex_ids < self.nv
-        cloth_face = pairs.face_ids < self.nf
-        cloth_edge_a = pairs.edge_a < self.ne
-        cloth_edge_b = pairs.edge_b < self.ne
-        if self.enable_self_collision:
-            keep_vt = cloth_vertex | cloth_face
-            keep_ee = cloth_edge_a | cloth_edge_b
-        else:
-            keep_vt = cloth_vertex ^ cloth_face
-            keep_ee = cloth_edge_a ^ cloth_edge_b
-        keep_vt &= self.surface_vertices[pairs.vertex_ids]
-
-        vt_v = pairs.vertex_ids[keep_vt]
-        vt_f = pairs.face_ids[keep_vt]
-        ee_a = pairs.edge_a[keep_ee]
-        ee_b = pairs.edge_b[keep_ee]
-
-        if self.has_large:
-            vt_f = self.small_face_map[vt_f] if len(vt_f) else vt_f
-            ee_a = self.small_edge_map[ee_a] if len(ee_a) else ee_a
-            ee_b = self.small_edge_map[ee_b] if len(ee_b) else ee_b
-            lv, lf, lea, leb = query_bipartite_numpy(
-                ref, self.nv, self.deform_edges_i32, self.large_faces, self.large_edges, self.query_radius
-            )
-            if len(lv):
-                vt_v = np.concatenate([vt_v, lv])
-                vt_f = np.concatenate([vt_f, self.large_face_map[lf]])
-            if len(lea):
-                ee_a = np.concatenate([ee_a, lea])
-                ee_b = np.concatenate([ee_b, self.large_edge_map[leb]])
-
-        all_pairs = ContactPairs(vt_v, vt_f, ee_a, ee_b)
-        self.snapshot = ContactSnapshot(ref, all_pairs)
-
-        c_vt = (vt_v < self.nv) & (vt_f < self.nf) if len(vt_v) else np.empty(0, dtype=bool)
-        c_ee = (ee_a < self.ne) & (ee_b < self.ne) if len(ee_a) else np.empty(0, dtype=bool)
+        cloth_vt = (pairs.vertex_ids < self.nv) & (pairs.face_ids < self.nf) if len(pairs.vertex_ids) else np.empty(0, dtype=bool)
+        cloth_ee = (pairs.edge_a < self.ne) & (pairs.edge_b < self.ne) if len(pairs.edge_a) else np.empty(0, dtype=bool)
         self.cloth_snapshot = ContactSnapshot(
             ref[:self.nv].copy(),
-            ContactPairs(vt_v[c_vt], vt_f[c_vt], ee_a[c_ee], ee_b[c_ee]),
+            ContactPairs(
+                pairs.vertex_ids[cloth_vt], pairs.face_ids[cloth_vt],
+                pairs.edge_a[cloth_ee], pairs.edge_b[cloth_ee],
+            ),
         )
-
-        # Cross pairs: body_vertex vs deform_face, and cross EE pairs
-        x_vt = (vt_v >= self.nv) & (vt_f < self.nf) if len(vt_v) else np.empty(0, dtype=bool)
-        x_ee = ((ee_a < self.ne) ^ (ee_b < self.ne)) if len(ee_a) else np.empty(0, dtype=bool)
-        self.cross_pairs = ContactPairs(vt_v[x_vt], vt_f[x_vt], ee_a[x_ee], ee_b[x_ee])
+        # Point contacts already cover cloth vertices against collider faces.
+        cross_vt = (pairs.vertex_ids >= self.nv) & (pairs.face_ids < self.nf) if len(pairs.vertex_ids) else np.empty(0, dtype=bool)
+        cross_ee = (pairs.edge_a < self.ne) ^ (pairs.edge_b < self.ne) if len(pairs.edge_a) else np.empty(0, dtype=bool)
+        self.cross_pairs = ContactPairs(
+            pairs.vertex_ids[cross_vt], pairs.face_ids[cross_vt],
+            pairs.edge_a[cross_ee], pairs.edge_b[cross_ee],
+        )
+        self.snapshot = ContactSnapshot(ref, pairs)
         return self.snapshot
+
+    def _detect_numpy(self, ref: np.ndarray, native=None) -> ContactPairs:
+        faces = ref[self.faces_comb]
+        edges = ref[self.edges_comb]
+        face_lo = faces.min(axis=1) if len(faces) else np.empty((0, 3), dtype=np.float32)
+        face_hi = faces.max(axis=1) if len(faces) else np.empty((0, 3), dtype=np.float32)
+        edge_lo = edges.min(axis=1) if len(edges) else np.empty((0, 3), dtype=np.float32)
+        edge_hi = edges.max(axis=1) if len(edges) else np.empty((0, 3), dtype=np.float32)
+        radius = np.float32(self.query_radius)
+        r2 = radius * radius
+
+        def filter_euclidean(
+            a_lo: np.ndarray, a_hi: np.ndarray, b_lo: np.ndarray, b_hi: np.ndarray,
+            idx_a: np.ndarray, idx_b: np.ndarray,
+        ) -> tuple[np.ndarray, np.ndarray]:
+            if len(idx_a) == 0:
+                return idx_a, idx_b
+            gap = np.maximum(
+                np.maximum(a_lo[idx_a] - b_hi[idx_b], b_lo[idx_b] - a_hi[idx_a]),
+                np.float32(0.0),
+            )
+            keep = np.sum(gap * gap, axis=-1) <= r2
+            return idx_a[keep], idx_b[keep]
+
+        # DAT needs cloth/cloth and cloth/body pairs. Collider interiors never
+        # interact with each other, so query the two surfaces directly.
+        cloth = ref[:self.nv]
+        body = ref[self.body_vertex_ids]
+        cloth_vertex, body_face = _query_aabb_pairs(
+            cloth, cloth, face_lo[self.nf:] - radius, face_hi[self.nf:] + radius,
+        )
+        cloth_vertex, body_face = filter_euclidean(
+            cloth, cloth, face_lo[self.nf:], face_hi[self.nf:], cloth_vertex, body_face,
+        )
+        body_vertex, cloth_face = _query_aabb_pairs(
+            body, body, face_lo[:self.nf] - radius, face_hi[:self.nf] + radius,
+        )
+        body_vertex, cloth_face = filter_euclidean(
+            body, body, face_lo[:self.nf], face_hi[:self.nf], body_vertex, cloth_face,
+        )
+        cloth_edge, body_edge = _query_aabb_pairs(
+            edge_lo[:self.ne], edge_hi[:self.ne],
+            edge_lo[self.ne:] - radius, edge_hi[self.ne:] + radius,
+        )
+        cloth_edge, body_edge = filter_euclidean(
+            edge_lo[:self.ne], edge_hi[:self.ne], edge_lo[self.ne:], edge_hi[self.ne:], cloth_edge, body_edge,
+        )
+        body_vertex = self.body_vertex_ids[body_vertex]
+        body_edge += self.ne
+
+        if self.enable_self_collision:
+            detect = native.detect_self_contacts if native is not None else detect_self_contacts_numpy
+            cloth_pairs = detect(
+                cloth, self.faces_comb[:self.nf], self.edges_comb[:self.ne],
+                self.deform_vt_filter, self.deform_ee_filter, self.query_radius,
+            )
+        else:
+            empty = np.empty(0, dtype=np.int32)
+            cloth_pairs = ContactPairs(empty, empty, empty, empty)
+        return ContactPairs(
+            np.concatenate([cloth_pairs.vertex_ids, cloth_vertex, body_vertex]),
+            np.concatenate([cloth_pairs.face_ids, body_face + self.nf, cloth_face]),
+            np.concatenate([cloth_pairs.edge_a, cloth_edge]),
+            np.concatenate([cloth_pairs.edge_b, body_edge]),
+        )
 
     def project(
         self,

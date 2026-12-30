@@ -12,7 +12,7 @@ Everything you need for 90% of simulations is right at the top of the **NeDO** s
    - **Collider**: Marks any static, keyframed, or armature-deformed mesh as a collision surface with friction.
    - **`×` (Remove)**: Removes the object from NeDO simulation.
 2. **Material Presets**:
-   - *Cloth*: **Cotton**, **Silk**, **Chiffon**, **Denim**, **Leather**, **Canvas**, or **Custom**.
+   - *Cloth*: **Cotton**, **Cotton jersey** (165 gsm), **Cotton twill** (265 gsm), **Cotton fleece** (380 gsm), **Silk**, **Chiffon**, **Denim**, **Leather**, **Canvas**, or **Custom**.
    - *Soft Body*: **Squishy Rubber**, **Soft Jelly**, **Firm Foam**, **Stiff Silicone**, or **Custom**.
 3. **Pin Group**:
    - Select any Blender **Vertex Group** to pin vertices with weight `>= 0.5`. Moving or keyframing the object moves pinned vertices live.
@@ -25,6 +25,7 @@ Everything you need for 90% of simulations is right at the top of the **NeDO** s
    - Baking gives each simulated object its own mesh data if it shares a mesh with another object. Discarding bake output restores the original mesh links.
    - Press Esc to stop a bake. If the bake has recorded frames, NeDO keeps those frames and their separate meshes.
    - Preview also gives simulated objects their own mesh data when needed. Reset restores their coordinates and keeps the separate meshes.
+   - **Weight (gsm)** sets surface mass. A mesh with a Solidify modifier also exposes **Visual thickness**. For two or more cloth objects, enable **Collide cloth layers** to include cloth-to-cloth contact. The physical contact distances are under Advanced.
    - **Demo Buttons**: One-click **Cloth**, **2-Layer**, and **Soft Body** test scenes.
 
 ---
@@ -49,7 +50,7 @@ Click **`▸ Advanced`** to unlock full solver control:
 - **Body Contact Thickness & Stiffness**: Distance margin and penalty stiffness against Collider meshes.
 - **Self-Collision**: Enables spatial-hash Vertex-Triangle (VT) and Edge-Edge (EE) collision across Cloth↔Cloth, SoftBody↔SoftBody, and Cloth↔SoftBody meshes while preserving each object's own material settings.
 - **Penetration-Free DAT**: Enables Divide-and-Truncate (DAT) step truncation to prevent layers from passing through each other.
-- **Joint Body DAT**: Enabled by default. With Penetration-Free DAT, it checks cloth faces and edges against colliders when NeDO solves the cloth object individually. It also handles translating colliders. Dense colliders can take longer to solve. The coupled solver for multiple objects uses point contacts against colliders.
+- **Joint Body DAT**: Enabled by default. With Penetration-Free DAT, it checks cloth faces and edges against colliders for both single garments and coupled cloth layers, including translating colliders. Mixed cloth and soft body groups use point contacts against colliders. Dense colliders can take longer to solve.
 - **Broad-Phase Radius / DAT Gamma / Filter Rings / Reuse Contacts**: Fine-tune contact query radius, truncation safety factor (`0.85`), topological k-ring exclusion (`2`), and snapshot reuse.
 - **Cache Folder**: Optional output directory when `Bake Mode` is `Point Cache (.pc2)`.
 
@@ -62,7 +63,12 @@ Click **`▸ Advanced`** to unlock full solver control:
 - **Solver Iterations**: Number of NeDO neural iterations per substep (`5–8` for fast cloth, `10–20` for stiff/volumetric precision).
 - **Initialization**: `Adaptive` (NeDO default), `Inertial`, or `Gravity`.
 - **Gradient Clip**: Limits each vertex gradient to this multiple of the object's median gradient before the neural optimizer. `0` (default) turns it off. Try `300` when a fast collider leaves cloth over-stretched; it acts in most iterations on a draped garment, so compare the result with the clip off.
-- **Compute Backend**: `Auto (Native C99 + BLAS)` or `Pure NumPy`.
+- **Auto** keeps meshes below 8,192 vertices on native CPU when available. Larger meshes get a one-time comparison of native CPU and GPU inference after warmup. The first step can take longer. Auto checks prediction agreement, chooses the lower median time and switches back to CPU after eight consecutive GPU predictions slower than the CPU baseline. Timings depend on power mode, concurrent workloads and mesh topology.
+- **Metal** runs FP32 neural inference on Apple Silicon using the macOS extension wheel. All bundled checkpoints work. Custom networks need width 96 and depth 1.
+- **CUDA** uses an optional CUDA-enabled PyTorch installation visible to Blender’s Python interpreter on an NVIDIA system. Choose a [PyTorch build](https://pytorch.org/get-started/locally/) compatible with the interpreter and driver. Check `import torch; print(torch.cuda.is_available())` in Blender’s Python console. Changing Cycles render devices has no effect on NeDO.
+- **CPU** uses the native accelerator with a NumPy fallback. **Pure NumPy** disables native and GPU execution. Choose a fixed device for repeatable bakes. Floating-point differences can accumulate across simulation steps.
+- The GPU handles the neural encoder, graph aggregation and direction prediction. Physics, contacts and the scale controller run on CPU. A failed GPU prediction is retried on CPU with unchanged history. The solver panel shows the fallback reason. Change the selection or reset to retry.
+- **Bundled Model** selects December 5 (default, used in upstream examples), December 8, or December 28 (latest upstream checkpoint trained with a 1-ring collision filter). A custom path overrides this menu. Changes apply at the next simulated frame. Reset and rebake to apply them from the start.
 - **Custom Weights (`.npz`)**: Load non-executable `.npz` weight files verified with `allow_pickle=False`. Convert upstream `.pt` checkpoints offline via `python3 scripts/convert_weights.py`.
 
 ### 6. Live Diagnostics

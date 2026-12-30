@@ -147,6 +147,33 @@ class LearnedOptimizer:
         graph: MeshGraph,
     ) -> tuple[np.ndarray, History]:
         """Predict per-vertex displacement update (N, 3) and next History."""
+        features, raw_grad = self.node_features(gradient, history, pinned)
+
+        # Input encoder
+        h = _silu(np.dot(features, self.enc_w0) + self.enc_b0)
+        h = np.dot(h, self.enc_w2) + self.enc_b2
+
+        # MeanGraphBlocks
+        for blk in self.blocks:
+            n1 = _layer_norm(h, blk["norm1_w"], blk["norm1_b"])
+            mean_nbr = graph.neighbor_mean(n1)
+            h = h + (np.dot(mean_nbr, blk["proj_w"]) + blk["proj_b"])
+            n2 = _layer_norm(h, blk["norm2_w"], blk["norm2_b"])
+            mlp_h = _gelu(np.dot(n2, blk["mlp_w0"]) + blk["mlp_b0"])
+            h = h + (np.dot(mlp_h, blk["mlp_w2"]) + blk["mlp_b2"])
+
+        normed = _layer_norm(h, self.out_norm_w, self.out_norm_b)
+
+        # Direction head
+        d = _silu(np.dot(normed, self.dir_w0) + self.dir_b0)
+        direction = np.tanh(np.dot(d, self.dir_w2) + self.dir_b2)
+
+        # Global mean-pooled scale controller
+        pooled = normed.mean(axis=0, keepdims=True)
+        return self.finish(raw_grad, history, direction, pooled)
+
+    @staticmethod
+    def node_features(gradient, history, pinned):
         mask = pinned[:, None]
         raw_grad = np.where(mask, np.float32(0.0), gradient).astype(np.float32, copy=False)
 
@@ -167,29 +194,11 @@ class LearnedOptimizer:
         features[:, 3:6] = _soft_clip(last_grad_masked / grad_rms)
         features[:, 6:9] = _soft_clip(last_upd_masked / update_scale)
 
-        # Input encoder
-        h = _silu(features @ self.enc_w0 + self.enc_b0)
-        h = h @ self.enc_w2 + self.enc_b2
+        return features, raw_grad
 
-        # MeanGraphBlocks
-        for blk in self.blocks:
-            n1 = _layer_norm(h, blk["norm1_w"], blk["norm1_b"])
-            mean_nbr = graph.neighbor_mean(n1)
-            h = h + (mean_nbr @ blk["proj_w"] + blk["proj_b"])
-            n2 = _layer_norm(h, blk["norm2_w"], blk["norm2_b"])
-            mlp_h = _gelu(n2 @ blk["mlp_w0"] + blk["mlp_b0"])
-            h = h + (mlp_h @ blk["mlp_w2"] + blk["mlp_b2"])
-
-        normed = _layer_norm(h, self.out_norm_w, self.out_norm_b)
-
-        # Direction head
-        d = _silu(normed @ self.dir_w0 + self.dir_b0)
-        direction = np.tanh(d @ self.dir_w2 + self.dir_b2)
-
-        # Global mean-pooled scale controller
-        pooled = normed.mean(axis=0, keepdims=True)
-        s = _silu(pooled @ self.scl_w0 + self.scl_b0)
-        controller = 2.0 * np.tanh((s @ self.scl_w2 + self.scl_b2) * 0.5) - 1.0
+    def finish(self, raw_grad, history, direction, pooled):
+        s = _silu(np.dot(pooled, self.scl_w0) + self.scl_b0)
+        controller = 2.0 * np.tanh((np.dot(s, self.scl_w2) + self.scl_b2) * 0.5) - 1.0
 
         log_scale = np.maximum(history.log_scale + controller, np.float32(MIN_LOG_SCALE))
         update = np.exp(log_scale) * direction

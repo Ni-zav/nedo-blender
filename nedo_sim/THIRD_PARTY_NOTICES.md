@@ -20,6 +20,10 @@ It adapts algorithms and bundles converted pretrained weights from the following
 - **Bundled Converted File**: `nedo_sim/weights/nedo_2026_12_05.npz`
   - Bundled SHA-256: `6665e3b9d8669491e8de8759cb71a579cd96b47b0b83cbb63806e889453727c1`
   - Converted via `scripts/convert_weights.py` (non-executable NumPy float32 archive, 24 tensors, 113,574 parameters).
+- The [December 8 checkpoint](https://github.com/zhojyu/nedo/blob/50b39c715a5ccbe2599a58eaea6a425e58de780c/checkpoints/2026-12-08.pt) has SHA-256 `5df65e05d5b5f9247aa3b35abc78bd22505d395375afcaa14f8263476f85762a`.
+  The same converter produced `nedo_sim/weights/nedo_2026_12_08.npz` with SHA-256 `f1252f1a0d71e7ddb4aa5246e161ed524d97d20b9a3e6fac110b3d69e4d1d666`.
+- The [December 28 checkpoint](https://github.com/zhojyu/nedo/blob/871eeb85da8ef64cb1a7c0185fdc4284a12ef8bf/checkpoints/2026-12-28.pt) has SHA-256 `28de72490a5ffe23f207f47d04ff5f2efb6c38c0ae7f6285b26b2703a34981cf`.
+  The same converter produced `nedo_sim/weights/nedo_2026_12_28.npz` with SHA-256 `31b9256f4461829b37678e5199d7372faa5de454179954a39d0541a5c2e8e6f4`.
 - **Licensing Note on Weights**: The upstream repository distributes `checkpoints/2026-12-05.pt` inside the repository under the repository-level Apache License 2.0 without a separate weight-specific restriction file as of 2026-12-07. If upstream later publishes separate weight licensing terms, those terms govern the upstream checkpoint.
 
 ---

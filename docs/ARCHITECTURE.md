@@ -22,7 +22,7 @@ This guarantees 100% parity with the pretrained weights.
 
 ## 3. Zero-Dependency Secure Weight Loader
 
-`nedo_sim/core/weights.py` exclusively loads non-executable `.npz` archives (`allow_pickle=False`) with strict schema/shape/finiteness validation and SHA-256 verification of the bundled weights (`nedo_sim/weights/nedo_2026_12_05.npz`). Upstream PyTorch `.pt` checkpoints are converted offline via the fail-closed converter `scripts/convert_weights.py` (no PyTorch dependency).
+`nedo_sim/core/weights.py` exclusively loads non-executable `.npz` archives (`allow_pickle=False`) with strict schema/shape/finiteness validation and SHA-256 verification of the bundled weights (December 5, December 8, and December 28, 2026). Upstream PyTorch `.pt` checkpoints are converted offline via the fail-closed converter `scripts/convert_weights.py` (no PyTorch dependency).
 
 ## 4. Cross-Platform Compute Backends (Native C99 + Multi-Core / Pure NumPy)
 
